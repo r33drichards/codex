@@ -815,6 +815,7 @@ async fn token_budget_context_injects_plain_thread_hint_text(cached_subagent: bo
                     startup_readiness: Default::default(),
                     events: false,
                     wake_on_event: false,
+                    subscriptions: Vec::new(),
                     supports_parallel_tool_calls: false,
                     tool_input_schema_max_bytes: None,
                     omit_tools_from: None,

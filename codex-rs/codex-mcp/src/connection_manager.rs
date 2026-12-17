@@ -415,6 +415,12 @@ impl McpConnectionSet {
         self.servers.values().any(McpServerView::retry_due)
     }
 
+    pub(crate) fn http_retry_due_for(&self, name: &str) -> bool {
+        self.resolve_server_name(name)
+            .and_then(|key| self.server(key))
+            .is_some_and(McpServerView::retry_due)
+    }
+
     pub(crate) fn needs_request_auth_refresh(&self) -> bool {
         self.servers.values().any(|view| {
             view.connection

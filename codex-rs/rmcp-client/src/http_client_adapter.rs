@@ -16,6 +16,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::AuthProviderResolver;
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
@@ -49,6 +51,9 @@ use rmcp::model::ProtocolVersion;
 use rmcp::model::RequestId;
 use rmcp::model::ServerJsonRpcMessage;
 use rmcp::model::ServerResult;
+use rmcp::transport::common::http_header::BASE64_HEADER_PREFIX;
+use rmcp::transport::common::http_header::BASE64_HEADER_SUFFIX;
+use rmcp::transport::common::http_header::HEADER_MCP_NAME;
 use rmcp::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 use rmcp::transport::streamable_http_client::AuthRequiredError;
 use rmcp::transport::streamable_http_client::InsufficientScopeError;
@@ -429,6 +434,19 @@ impl StreamableHttpClientAdapter {
             .get(HEADER_MCP_PROTOCOL_VERSION)
             .and_then(|value| value.to_str().ok())
             == Some(ProtocolVersion::V_2026_07_28.as_str());
+        // RMCP supplies Mcp-Method for custom requests, but only knows which
+        // core methods carry Mcp-Name. Proxies also require it for Events.
+        if is_event_stream_request
+            && uses_modern_protocol
+            && let Some(name) = body["params"]["name"].as_str()
+        {
+            let value = event_name_header(name).map_err(|error| {
+                StreamableHttpError::Client(StreamableHttpClientAdapterError::Header(
+                    error.to_string(),
+                ))
+            })?;
+            headers.insert(HEADER_MCP_NAME, value);
+        }
         let maximum_response_bytes = if is_event_stream_request {
             Some(MAX_EVENT_NOTIFICATION_BYTES)
         } else {
@@ -1144,6 +1162,20 @@ fn log_post_message_http_error(
         has_authorization_header = has_authorization_header,
         "streamable HTTP post_message failed"
     );
+}
+
+fn event_name_header(name: &str) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    // Mirror SEP-2243 encoding for non-ASCII, ambiguous and unsafe values.
+    if name.trim() != name
+        || name.bytes().any(|byte| !(0x20..=0x7e).contains(&byte))
+        || (name.starts_with(BASE64_HEADER_PREFIX) && name.ends_with(BASE64_HEADER_SUFFIX))
+    {
+        let encoded = BASE64_STANDARD.encode(name);
+        return HeaderValue::from_str(&format!(
+            "{BASE64_HEADER_PREFIX}{encoded}{BASE64_HEADER_SUFFIX}"
+        ));
+    }
+    HeaderValue::from_str(name)
 }
 
 fn insert_header<Error>(

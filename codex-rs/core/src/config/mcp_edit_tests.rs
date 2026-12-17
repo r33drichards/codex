@@ -612,3 +612,24 @@ fn replace_mcp_servers_blocking_clears_table_when_empty() {
     let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
     assert!(!contents.contains("mcp_servers"));
 }
+
+#[tokio::test]
+async fn automatic_mcp_subscription_filters_survive_a_config_edit() -> anyhow::Result<()> {
+    let server: McpServerConfig = toml::from_str(
+        r#"
+        command = "example"
+        enabled_tools = []
+        events = true
+        wake_on_event = true
+        [[subscriptions]]
+        name = "message.created"
+        arguments = {inbox = "dev"}
+        [[subscriptions]]
+        name = "other"
+        enabled = false
+        arguments = {filter = {tags = ["test", "build"], n = 2, active = true}}
+    "#,
+    )?;
+    round_trip_docs_server(server).await?;
+    Ok(())
+}

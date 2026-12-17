@@ -902,6 +902,75 @@ Both flags default to false. `events` permits explicit subscriptions.
 requests, which can incur costs. Enable it only for sources you trust to wake
 the thread. A plugin cannot opt itself in through its own MCP manifest.
 
+## Automatic subscriptions
+
+An interactive root thread can open streams directly from its effective MCP
+configuration. The client only needs to start or resume a thread. Each entry
+requires an enabled, explicitly configured server with both `events` and
+`wake_on_event` set to `true`. An empty list opens no automatic streams.
+
+For example, to listen for IRC mentions on a compatible streaming WeeChat server,
+set the bearer token in the Codex process environment and configure the following
+in `config.toml`.
+
+```toml
+[mcp_servers.weechat]
+url = "http://127.0.0.1:8000/mcp"
+bearer_token_env_var = "WEECHAT_MCP_TOKEN"
+events = true
+wake_on_event = true
+
+[[mcp_servers.weechat.subscriptions]]
+name = "message.created"
+arguments = { channel_id = "irc.railway.#wchat", trigger = "mention", nick = "codex" }
+enabled = true
+```
+
+To use the [WeeChat server's saved watches](https://github.com/r33drichards/weechat-mcp/pull/18),
+replace the `arguments` line with `arguments = { inbox = "codex" }`. The server
+operator must enable both streams and agent subscriptions. An agent can then
+manage watches in that inbox through the WeeChat subscription tools. The
+usual MCP tool approvals still apply. Approve the requested watch in an
+interactive turn before relying on it for unattended notifications. Codex treats
+these arguments as opaque filters. Persistence, catch-up and delivery guarantees
+depend on the server.
+
+With an Events-capable [mcp-js proxy](https://github.com/r33drichards/mcp-js/pull/473),
+enable `mcp_2026_07_28 = true` under `[features]`. Put both opt-ins and the
+subscription on the proxy's MCP server entry. For a source named `weechat`,
+use `name = "weechat__message.created"` and `arguments = { inbox = "codex" }`.
+That one connection can carry both tools and events. If your proxy only
+provides tools, keep the direct stream above and set `enabled_tools = []`
+under `[mcp_servers.weechat]` to hide duplicate tools. Use the same
+authenticated WeeChat owner and inbox on both connections.
+
+- Each entry has a nonempty `name`, optional object `arguments` (default `{}`)
+  and optional `enabled` (default `true`). Up to 64 distinct name/argument pairs
+  are allowed per server. Use the server's authentication settings for secrets.
+- Set an entry's `enabled = false` to pause it or set the server's
+  `wake_on_event = false` to stop automatic listening on that server. Apply
+  changes with `config/mcpServer/reload` or restart. Re-enabling opens a new
+  request. Disable both server flags to block explicit subscriptions as well.
+  Stopping Codex's listener leaves server-side watches unchanged. A server
+  with replay support may catch up on missed messages when Codex reconnects.
+  Use the WeeChat toggle tool to skip messages during a pause.
+- Every eligible user thread using the configuration attempts to listen. Scope
+  the configuration to the intended session to avoid competing for a single
+  inbox or producing duplicate model turns. Subagents, internal tasks and
+  `codex exec` do not open automatic subscriptions.
+- The thread owns these streams. It waits for activation, retries interrupted
+  connections and transient HTTP startup failures with backoff, and closes
+  streams when the thread ends, the principal changes, or effective policy
+  removes them. An explicit termination
+  from the server stops that stream. Automatic streams deliver eligible data as
+  `mcp.event` tool results under the same wake and approval rules as explicit
+  streams. Treat incoming data as untrusted.
+- Automatic streams have no App Server client subscription ID. Use the explicit
+  API below if the client needs raw lifecycle notifications or direct control.
+  Opening the same filter through both paths can deliver duplicate events.
+
+## Client-controlled subscriptions
+
 Start a subscription by supplying an event name and any filters the MCP server
 accepts. Choose a subscription ID that is unique on the App Server connection.
 

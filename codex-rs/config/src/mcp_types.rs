@@ -1,6 +1,7 @@
 //! MCP server configuration types.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -228,6 +229,20 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
 
+/// An event to subscribe to automatically on interactive root threads.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpEventSubscription {
+    /// Event name advertised by the server.
+    pub name: String,
+    /// Server-specific filters, sent only with the subscription request.
+    #[serde(default)]
+    pub arguments: BTreeMap<String, serde_json::Value>,
+    /// Set false to pause this subscription without removing it.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct McpServerConfig {
     #[serde(flatten)]
@@ -261,6 +276,10 @@ pub struct McpServerConfig {
     /// Submit subscribed events as untrusted tool output to start or steer a turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_on_event: bool,
+
+    /// Automatic subscriptions require both events and wake_on_event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<McpEventSubscription>,
 
     /// When `true`, every tool from this server is advertised as safe for parallel tool calls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -463,6 +482,9 @@ pub struct RawMcpServerConfig {
     /// Start or steer a turn on subscribed events. Requires events = true. Defaults to false.
     #[serde(default)]
     pub wake_on_event: Option<bool>,
+    /// Automatically listen on interactive root threads when events and wake_on_event are enabled.
+    #[serde(default)]
+    pub subscriptions: Vec<McpEventSubscription>,
     #[serde(default)]
     pub supports_parallel_tool_calls: Option<bool>,
     /// UTF-8 byte threshold for compacting each ordinary MCP tool input schema. Defaults to 5,000 bytes.
@@ -519,6 +541,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             startup_readiness,
             events,
             wake_on_event,
+            subscriptions,
             supports_parallel_tool_calls,
             tool_input_schema_max_bytes,
             omit_tools_from,
@@ -536,6 +559,25 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         let wake_on_event = wake_on_event.unwrap_or_default();
         if wake_on_event && !events {
             return Err("wake_on_event requires events = true".to_string());
+        }
+
+        if subscriptions.len() > 64 {
+            return Err(
+                "at most 64 automatic subscriptions are allowed per MCP server".to_string(),
+            );
+        }
+        for (index, subscription) in subscriptions.iter().enumerate() {
+            if subscription.name.trim().is_empty() {
+                return Err("MCP subscription name must not be empty".to_string());
+            }
+            if subscriptions[..index].iter().any(|other| {
+                other.name == subscription.name && other.arguments == subscription.arguments
+            }) {
+                return Err(format!(
+                    "duplicate MCP subscription for '{}'",
+                    subscription.name
+                ));
+            }
         }
 
         let startup_timeout_sec = match (startup_timeout_sec, startup_timeout_ms) {
@@ -664,6 +706,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             startup_readiness: startup_readiness.unwrap_or_default(),
             events,
             wake_on_event,
+            subscriptions,
             supports_parallel_tool_calls: supports_parallel_tool_calls.unwrap_or_default(),
             tool_input_schema_max_bytes,
             omit_tools_from,

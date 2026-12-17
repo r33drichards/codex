@@ -31,6 +31,7 @@ use std::time::Duration;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_channel::Sender;
+use codex_config::McpEventSubscription;
 use codex_config::types::McpServerDisabledReason;
 use codex_connectors::ConnectorRuntimeContextKey;
 use codex_connectors::ConnectorRuntimeManager;
@@ -150,11 +151,21 @@ pub struct McpRuntime {
     // Old bindings keep leases alive after publication; cancellation alone does not release them.
     superseded_connections: Mutex<Vec<Weak<McpConnectionSet>>>,
     event_stream_cancellation: Mutex<EventStreamCancellation>,
+    automatic_events: watch::Sender<Vec<AutomaticMcpSubscription>>,
     reconnect_pending: AtomicBool,
     resource_cache_generation: AtomicU64,
     elicitation_router: ElicitationRequestRouter,
     resource_origins: Mutex<ResourceOrigins>,
     ema_auth: OnceLock<crate::ema_auth::EmaAuthContext>,
+}
+
+/// A watch bound to the exact connection that supplied its effective policy.
+/// A weak connection key makes reconnects visible without keeping retired clients alive.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutomaticMcpSubscription {
+    pub server: String,
+    pub subscription: McpEventSubscription,
+    connection: McpResourceServerCacheKey,
 }
 
 /// The requested registration does not grant access to event subscriptions.
@@ -360,6 +371,7 @@ impl McpRuntime {
             }),
             catalog_publication: Mutex::new(0),
             superseded_connections: Mutex::default(),
+            automatic_events: watch::channel(Vec::new()).0,
             event_stream_cancellation: Mutex::new(EventStreamCancellation {
                 configured: HashMap::new(),
                 event_server_available: false,
@@ -465,7 +477,17 @@ impl McpRuntime {
         }
     }
 
-    /// Called under the host's refresh permit before the first model binding of a turn.
+    /// Only retry handshakes for an automatic listener that still owns this connection.
+    pub fn subscription_startup_retry_due(&self, watch: &AutomaticMcpSubscription) -> bool {
+        self.automatic_events.borrow().contains(watch)
+            && self
+                .current
+                .load()
+                .connections
+                .http_retry_due_for(&watch.server)
+    }
+
+    /// Called under the host's refresh permit before a turn or on a subscription retry.
     pub async fn retry_failed_http_startups(&self) {
         let current = self.current.load_full();
         if let Some(input) = &current.startup_input
@@ -600,6 +622,29 @@ impl McpRuntime {
             }
             retained && sender.receiver_count() > 0
         });
+        let mut automatic = Vec::new();
+        for (key, server) in config.mcp_server_catalog.servers() {
+            let name = server.name();
+            if name == CODEX_APPS_MCP_SERVER_NAME
+                || server.config().subscriptions.is_empty()
+                || !server.config().wake_on_event
+                || configured_event_server(&config, name).map(ResolvedMcpServer::key) != Some(key)
+            {
+                continue;
+            }
+            let Some(connection) = connections.resource_cache_key(name, /*generation*/ 0) else {
+                continue;
+            };
+            for subscription in &server.config().subscriptions {
+                if subscription.enabled {
+                    automatic.push(AutomaticMcpSubscription {
+                        server: name.to_owned(),
+                        subscription: subscription.clone(),
+                        connection: connection.clone(),
+                    });
+                }
+            }
+        }
         self.current.store(Arc::new(PublishedMcpRuntime {
             startup_input,
             connections,
@@ -615,6 +660,13 @@ impl McpRuntime {
             ready_environments,
             cached_binding: Mutex::new(None),
         }));
+        self.automatic_events.send_if_modified(|current| {
+            if *current == automatic {
+                return false;
+            }
+            *current = automatic;
+            true
+        });
         drop(publication);
         let _ = publish.send(true);
         cancellation.event_server_available = hosted_event_server_retained;
@@ -1233,15 +1285,27 @@ impl McpRuntime {
         Ok(Arc::clone(&current.connections))
     }
 
+    /// Includes the current effective subscriptions as well as subsequent reloads.
+    pub fn automatic_event_subscriptions(&self) -> watch::Receiver<Vec<AutomaticMcpSubscription>> {
+        self.automatic_events.subscribe()
+    }
+
     pub(crate) fn latest_connections_for_event_server(
         &self,
         server: &str,
+        expected: Option<&AutomaticMcpSubscription>,
     ) -> anyhow::Result<EventServerBinding> {
         let mut cancellation = self
             .event_stream_cancellation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.current.load();
+        // An automatic retry must never send filters to a replacement server.
+        if let Some(expected) = expected
+            && !self.automatic_events.borrow().contains(expected)
+        {
+            return Err(McpEventsDisabled(server.to_owned()).into());
+        }
         let connections = Arc::clone(&current.connections);
         if server == CODEX_APPS_MCP_SERVER_NAME {
             ensure_host_owned_apps_registration(&current, server)?;
@@ -1563,6 +1627,7 @@ mod tests {
             startup_readiness: Default::default(),
             events: false,
             wake_on_event: false,
+            subscriptions: Vec::new(),
             supports_parallel_tool_calls: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,

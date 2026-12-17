@@ -130,6 +130,11 @@ pub(super) fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Re
     if config.wake_on_event {
         entry["wake_on_event"] = value(true);
     }
+    if !config.subscriptions.is_empty() {
+        // Preserve nested JSON-compatible filters when an unrelated MCP setting is edited.
+        let subscriptions = toml::Value::try_from(&config.subscriptions)?;
+        entry["subscriptions"] = value(subscriptions.to_string().parse::<TomlValue>()?);
+    }
     if config.supports_parallel_tool_calls {
         entry["supports_parallel_tool_calls"] = value(true);
     }
@@ -153,9 +158,8 @@ pub(super) fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Re
             AppToolApproval::Approve => "approve",
         });
     }
-    if let Some(enabled_tools) = &config.enabled_tools
-        && !enabled_tools.is_empty()
-    {
+    // An empty allowlist keeps an event-only connection from exposing tools.
+    if let Some(enabled_tools) = &config.enabled_tools {
         entry["enabled_tools"] = array_from_iter(enabled_tools.iter().cloned());
     }
     if let Some(disabled_tools) = &config.disabled_tools

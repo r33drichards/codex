@@ -349,6 +349,53 @@ async fn modern_mode_uses_sdk_discovery_and_self_contained_request_metadata() ->
 }
 
 #[tokio::test]
+async fn modern_event_stream_sends_the_qualified_name_to_http_proxies() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().expect("valid JSON-RPC request");
+            if body["method"] == "server/discover" {
+                return modern_discover_response(&body);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "resultType": "complete",
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": body["id"]},
+                },
+            }))
+        })
+        .mount(&server)
+        .await;
+    let client = create_client(&server, McpProtocolMode::V20260728).await?;
+    initialize_client(&client).await?;
+    for (name, encoded) in [
+        ("weechat__message.created", "weechat__message.created"),
+        ("é", "=?base64?w6k=?="),
+    ] {
+        let stream = client
+            .send_event_stream_request(Some(json!({"name": name, "arguments": {"inbox": "dev"}})))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), stream.handle.await_response()).await??;
+        let requests = server.received_requests().await.unwrap();
+        let request = requests.last().unwrap();
+        assert_eq!(request.headers["mcp-method"], "events/stream");
+        assert_eq!(
+            request
+                .headers
+                .get("mcp-name")
+                .and_then(|h| h.to_str().ok()),
+            Some(encoded)
+        );
+        assert_eq!(request.body_json::<Value>()?["params"]["name"], name);
+    }
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn modern_discovery_does_not_follow_redirects_with_sensitive_headers() -> anyhow::Result<()> {
     let redirect_target = MockServer::start().await;
     Mock::given(method("POST"))
