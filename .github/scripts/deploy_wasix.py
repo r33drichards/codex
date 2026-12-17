@@ -92,14 +92,37 @@ def stage():
     return version, release["url"]
 
 
+def active_version():
+    result = subprocess.run(
+        ["wasmer", "app", "get", APP_ID],
+        stdout=subprocess.PIPE, text=True, check=True,
+    )
+    match = re.search(r"active_version:\s*\n\s*id: (dav_[A-Za-z0-9]+)", result.stdout)
+    return match.group(1) if match else None
+
+
 def main():
     if not os.environ.get("WASMER_TOKEN"):
         raise SystemExit("Configure the WASMER_TOKEN Actions secret in the wasmer-edge environment")
-    version, preview = stage()
-    print(f"Checking staged version {version} before activation")
-    wait_for_version(preview, version)
+    previous = active_version()
+    version, _preview = stage()
+    # Wasmer returns the live domain as the release URL even for a
+    # --no-default staged version, so the staged version cannot be
+    # health-checked before activation (run 50140731145: /health kept
+    # serving the previous version ID). Activate, verify the live
+    # domain serves the new version, and roll back on failure.
+    print(f"Activating staged version {version} (previous: {previous})")
     subprocess.run(["wasmer", "app", "version", "activate", version], check=True)
-    wait_for_version(LIVE_URL, version)
+    try:
+        wait_for_version(LIVE_URL, version)
+    except SystemExit:
+        if previous and previous != version:
+            print(f"Rolling back to {previous}")
+            subprocess.run(
+                ["wasmer", "app", "version", "activate", previous], check=True
+            )
+            wait_for_version(LIVE_URL, previous)
+        raise
 
 
 if __name__ == "__main__":
