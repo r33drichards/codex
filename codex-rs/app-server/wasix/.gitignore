@@ -1,4 +1,6 @@
 /target/
+/fixture/target/
+.heartbeat-*.yaml
 .env*
 *.webc
 __pycache__/

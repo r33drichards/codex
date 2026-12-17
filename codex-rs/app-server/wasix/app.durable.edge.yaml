@@ -18,10 +18,10 @@ env:
   OPENAI_MODEL: fixture
   # The server requires a nonempty key. The synthetic fixture ignores it.
   OPENAI_API_KEY: synthetic-test-only
-# deploy_wasix.py adds a private Authorization header and matching runtime token.
+# deploy_wasix.py adds a private request body and matching runtime token.
 jobs:
   - name: heartbeat
-    trigger: 1m
+    trigger: "* * * * *"
     retries: 0
     timeout: 240s
     action:

@@ -1,0 +1,10 @@
+kind: wasmer.io/App.v0
+name: codex-store-fx-f8330fbf7c
+package: .
+env:
+  PORT: '8080'
+owner: r33drichards
+locality:
+  regions:
+  - fr-roub1
+app_id: da_KgYIZt9UDQly

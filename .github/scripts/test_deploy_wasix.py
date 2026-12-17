@@ -88,7 +88,7 @@ class RolloutTests(unittest.TestCase):
         self.assertFalse(self.env_file.exists())
         self.assertFalse(self.private_manifest.exists())
 
-    def test_private_header_matches_rotated_runtime_token_only_on_pinned_job(self):
+    def test_private_body_matches_rotated_runtime_token_only_on_pinned_job(self):
         source = deploy.MANIFEST.read_text()
         old = "b" * 64
         self.config["env"]["CODEX_HEARTBEAT_TOKEN"] = old
@@ -103,14 +103,12 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(deploy.MANIFEST.read_text(), source)
         expected = yaml.safe_load(source)
         self.assertEqual(expected["jobs"], [{
-            "name": "heartbeat", "trigger": "1m", "timeout": "240s", "retries": 0,
+            "name": "heartbeat", "trigger": "* * * * *", "timeout": "240s", "retries": 0,
             "action": {"fetch": {
                 "path": "/internal/heartbeat", "method": "POST", "expect": {"status_codes": [200]},
             }},
         }])
-        expected["jobs"][0]["action"]["fetch"]["headers"] = [
-            {"name": "Authorization", "value": "Bearer " + self.heartbeat}
-        ]
+        expected["jobs"][0]["action"]["fetch"]["body"] = self.heartbeat
         self.assertEqual(self.rendered, expected)
 
     def test_token_collision_stops_before_upload(self):
@@ -139,7 +137,7 @@ class RolloutTests(unittest.TestCase):
         self.check.assert_not_called()
 
     def test_active_parse_errors_hide_private_configuration(self):
-        private = "Authorization: Bearer " + TOKEN + " ["
+        private = "body: " + TOKEN + " ["
         for raw in (b"bad JSON", json.dumps({
             "id": deploy.APP_ID, "url": deploy.LIVE_URL,
             "active_version": {"id": PREVIOUS, "user_yaml_config": "[" + private},
@@ -159,6 +157,7 @@ class RolloutTests(unittest.TestCase):
     def test_misconfigured_heartbeat_rejected_before_reading_secrets(self):
         for bad in (
             [], [deploy.heartbeat_job()] * 2, [deploy.heartbeat_job("embedded")],
+            [{**deploy.heartbeat_job(), "trigger": "1m"}],
             [{**deploy.heartbeat_job(), "trigger": "2m"}],
             [{**deploy.heartbeat_job(), "retries": False}],
             [{**deploy.heartbeat_job(), "timeout": "60s"}],
@@ -169,6 +168,7 @@ class RolloutTests(unittest.TestCase):
             ("path", "https://elsewhere.invalid/internal/heartbeat"),
             ("path", "//elsewhere.invalid"), ("path", "/other"), ("method", "GET"),
             ("body", "extra"), ("expect", {"status_codes": [204]}),
+            ("headers", [{"name": "Authorization", "value": "Bearer embedded"}]),
         ):
             job = deploy.heartbeat_job()
             job["action"]["fetch"][key] = value
@@ -264,7 +264,7 @@ class RolloutTests(unittest.TestCase):
 
 class LiveCheckTests(unittest.TestCase):
     @patch("deploy_wasix.build_opener")
-    def test_heartbeat_requires_candidate_and_uses_private_job_header(self, opener):
+    def test_heartbeat_requires_candidate_and_uses_private_job_body(self, opener):
         response = opener.return_value.open.return_value.__enter__.return_value
         response.status = 200
         response.headers = {"X-Edge-App-Version-Id": PREVIOUS}
@@ -275,8 +275,9 @@ class LiveCheckTests(unittest.TestCase):
         request = opener.return_value.open.call_args.args[0]
         self.assertEqual(request.full_url, deploy.LIVE_URL + "/internal/heartbeat")
         self.assertEqual(request.method, "POST")
-        self.assertEqual(request.get_header("Authorization"), "Bearer " + TOKEN)
-
+        self.assertEqual(request.data, TOKEN.encode("ascii"))
+        self.assertEqual(request.header_items(), [])
+        opener.assert_called_with(deploy.NoRedirect)
 
     @patch("deploy_wasix.time.sleep")
     @patch("deploy_wasix.build_opener")

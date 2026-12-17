@@ -17,31 +17,34 @@ independent tasks.
 3. Configure one [Wasmer job](https://docs.wasmer.io/edge/configuration/jobs/)
    for the app. Use the following block in a **private** deployment manifest.
    Replace the placeholder with the matching secret before deploying. Wasmer
-   stores literal job headers. Treat the configuration and CLI output as
+   stores the literal request body. Treat the configuration and CLI output as
    sensitive.
 
 ```yaml
 jobs:
   - name: heartbeat
-    trigger: 1m
+    trigger: "* * * * *"
     retries: 0
     timeout: 240s
     action:
       fetch:
         path: /internal/heartbeat
         method: POST
-        headers:
-          - name: Authorization
-            value: "Bearer REPLACE_WITH_DEDICATED_TOKEN"
+        body: "REPLACE_WITH_DEDICATED_TOKEN"
         expect:
           status_codes: [200]
 ```
 
 For the repository's [Edge test app](app.durable.edge.yaml),
 [deploy_wasix.py](../../../.github/scripts/deploy_wasix.py) generates the
-private header and matching environment variable on each release. Keep the
-checked-in manifest free of secrets. The synthetic provider only understands
-its test prompts. Use a configured model for real follow-ups.
+private request body and matching environment variable on each release.
+The entire body is the dedicated token, with a limit of 128 bytes. For
+manual checks, an `Authorization: Bearer` header takes precedence over the
+body. Keep both values out of source control and logs.
+
+The [synthetic provider](fixture/README.md#verify-live-scheduled-recall)
+can verify two scheduled turns that recall a random value from history.
+Use a configured model for real follow-ups.
 
 ## Schedule a turn
 

@@ -39,7 +39,7 @@ schemars = "0.8.22"
 
 # Keep the WASIX registry overlay and lockfile separate from native Codex.
 [workspace]
-members = ["../../codex-api/wasix", "../../core/wasix", "../../hooks/wasix", "../../protocol/wasix"]
+members = ["fixture", "../../codex-api/wasix", "../../core/wasix", "../../hooks/wasix", "../../protocol/wasix"]
 default-members = ["."]
 
 [workspace.package]

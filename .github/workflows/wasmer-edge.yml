@@ -49,6 +49,14 @@ jobs:
           WASM=target/codex-mcp.webc python test.py
           WASM=target/codex-mcp.webc python test_resume.py
           WASM=target/codex-mcp.webc python test_heartbeat.py
+      - name: Verify scheduled recall with the synthetic provider
+        working-directory: codex-rs/app-server/wasix
+        run: |
+          cargo wasix build --release --locked -p durable-fixture
+          mkdir -p fixture/target/wasm32-wasmer-wasi/release
+          cp target/wasm32-wasmer-wasi/release/durable-fixture.wasm fixture/target/wasm32-wasmer-wasi/release/
+          (cd fixture && wasmer package build -o target/durable-fixture.webc)
+          WASM=target/codex-mcp.webc python test_fixture.py
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codex-wasix-${{ github.sha }}

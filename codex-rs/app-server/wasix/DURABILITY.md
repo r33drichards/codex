@@ -23,6 +23,11 @@ It keeps `threads` mounted at `/data` in `fr-roub1` and sets
 and deterministic replies for model `fixture` at `/responses`. Use only
 synthetic messages. The fixture needs no provider credentials.
 
+The workflow tests [the provider](fixture/README.md) locally and deploys
+the durable server. To verify delivery by Wasmer's clock after deployment,
+run the separate [scheduled recall test](fixture/README.md#verify-live-scheduled-recall).
+It waits for two automatic turns and deletes its test schedule.
+
 The [deployment script](../../../.github/scripts/deploy_wasix.py) uses
 `WASMER_TOKEN` with the Wasmer CLI to read the active version's
 `user_yaml_config` privately. It passes the existing app-specific `APP_TOKEN`

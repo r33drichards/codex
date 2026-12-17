@@ -8,7 +8,11 @@ mod turn;
 use anyhow::{Result, ensure};
 use axum::{
     Router,
-    extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -74,15 +78,23 @@ async fn main() -> Result<()> {
         )?;
         app = app.route(
             "/internal/heartbeat",
-            post(move |headers: HeaderMap| async move {
-                if !authorized(&headers, &token) {
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                // Edge fetch jobs can lose their Authorization header in transit.
+                // Accept the dedicated credential as the entire POST body instead.
+                let valid = if headers.contains_key("authorization") {
+                    authorized(&headers, &token)
+                } else {
+                    body.as_ref() == token.as_bytes()
+                };
+                if !valid {
                     return StatusCode::UNAUTHORIZED;
                 }
                 match scheduler.tick().await {
                     Ok(()) => StatusCode::OK,
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 }
-            }),
+            })
+            .layer(DefaultBodyLimit::max(128)),
         );
     }
     let app = app.route(
