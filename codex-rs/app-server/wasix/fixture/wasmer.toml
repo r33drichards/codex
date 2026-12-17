@@ -1,0 +1,14 @@
+[package]
+version = "0.1.0"
+description = "Stateless synthetic history verification fixture for WASIX"
+entrypoint = "durable-fixture"
+
+[[module]]
+name = "durable-fixture"
+source = "target/wasm32-wasmer-wasi/release/durable-fixture.wasm"
+abi = "wasi"
+
+[[command]]
+name = "durable-fixture"
+module = "durable-fixture"
+runner = "wasi"

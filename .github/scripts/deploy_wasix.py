@@ -84,10 +84,10 @@ def heartbeat_job(token=None):
         "expect": {"status_codes": [200]},
     }
     if token is not None:
-        fetch["headers"] = [{"name": "Authorization", "value": f"Bearer {token}"}]
+        fetch["body"] = token
     return {
         "name": "heartbeat",
-        "trigger": "1m",
+        "trigger": "* * * * *",
         "retries": 0,
         "timeout": "240s",
         "action": {"fetch": fetch},
@@ -122,7 +122,7 @@ def active_release():
         version = release["id"]
         config = yaml.safe_load(release["user_yaml_config"])
     except Exception:
-        # A parser diagnostic can include the source line with a private header.
+        # A parser diagnostic can include the source line with a private credential.
         raise RuntimeError("Invalid active app configuration") from None
     if app.get("id") != APP_ID or app.get("url") not in (LIVE_URL, LIVE_URL + "/"):
         raise RuntimeError("Unexpected Wasmer app")
@@ -182,9 +182,9 @@ def stage(manifest, token, previous_heartbeat):
 def verify_heartbeat(version, heartbeat):
     """Exercise the installed HTTP handler using the job's exact request."""
     fetch = heartbeat_job(heartbeat)["action"]["fetch"]
-    request = Request(LIVE_URL + fetch["path"], data=b"", method=fetch["method"])
-    for header in fetch["headers"]:
-        request.add_unredirected_header(header["name"], header["value"])
+    request = Request(
+        LIVE_URL + fetch["path"], data=fetch["body"].encode("ascii"), method=fetch["method"]
+    )
     try:
         with build_opener(NoRedirect).open(request, timeout=240) as response:
             if response.status == 200 and response.headers.get("X-Edge-App-Version-Id") == version:

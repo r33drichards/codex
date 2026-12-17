@@ -20,11 +20,11 @@ TOKEN = secrets.token_hex(32)
 INSTRUCTIONS = "Check the previous tool result.\nReport any changes."
 
 
-def tick(url, token=TOKEN):
-    headers = {} if token is None else {"Authorization": "Bearer " + token}
+def tick(url, body=TOKEN.encode("ascii"), *, bearer=None):
+    headers = {} if bearer is None else {"Authorization": "Bearer " + bearer}
     connection = HTTPConnection("127.0.0.1", urlsplit(url).port, timeout=30)
     try:
-        connection.request("POST", "/internal/heartbeat", headers=headers)
+        connection.request("POST", "/internal/heartbeat", body=body, headers=headers)
         response = connection.getresponse()
         body = response.read()
         for private in (TOKEN, test.TEST_TOKEN, INSTRUCTIONS, "opaque-reasoning"):
@@ -79,10 +79,17 @@ def configure(server, volume):
             paused = heartbeat(client, "set", tid, **fields, enabled=False)
             assert paused["enabled"] is False
             assert tick(url) == 200
+            assert tick(url, b"", bearer=TOKEN) == 200
             saved = heartbeat(client, "set", tid, **fields, enabled=True)
             assert saved["enabled"] is True and saved.get("lastRun") is None
             assert all(saved[key] == value for key, value in fields.items())
-            assert tick(url, None) == tick(url, test.TEST_TOKEN) == 401
+            assert tick(url, b"") == 401
+            assert tick(url, test.TEST_TOKEN.encode("ascii")) == 401
+            assert tick(url, b"", bearer=test.TEST_TOKEN) == 401
+            # A supplied Authorization header takes precedence over the correct job body.
+            assert tick(url, bearer=test.TEST_TOKEN) == 401
+            assert tick(url, b"x" * 128) == 401
+            assert tick(url, b"x" * 129) == 413
             assert len(server.samples) == 2
     return tid, first, saved
 
