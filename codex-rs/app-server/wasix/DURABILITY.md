@@ -12,6 +12,42 @@ the store. Treat stored conversations and tool output as sensitive. Anyone
 with the app's bearer token can act as the same client. Thread IDs do not
 provide tenant isolation.
 
+## Automated persistence test
+
+The [release workflow](README.md#automatic-deployment) uses
+[app.durable.edge.yaml](app.durable.edge.yaml) for
+[r33drichards/codex-store-f8330fbf7c](https://wasmer.io/apps/r33drichards/codex-store-f8330fbf7c).
+It keeps `threads` mounted at `/data` in `fr-roub1` and sets
+`CODEX_STATE_DIR=/data`. The separate stateless service
+`codex-store-fx-f8330fbf7c.wasmer.app` serves an empty tool list at `/mcp`
+and deterministic replies for model `fixture` at `/responses`. Use only
+synthetic messages. The fixture needs no provider credentials.
+
+The [deployment script](../../../.github/scripts/deploy_wasix.py) uses
+`WASMER_TOKEN` with the Wasmer CLI to read the active version's
+`user_yaml_config` privately. It passes the existing app-specific `APP_TOKEN`
+through a temporary `--env-file`. Authorized Wasmer app administrators can
+read this test token in version configuration. Keep it exclusive to this app
+and keep raw CLI output out of logs.
+
+1. Before staging, the workflow writes a random value into a durable thread
+   and reconnects to verify the saved turn on the active version. It checks
+   that a separate ephemeral thread cannot be resumed.
+2. It stages a release with a random generation value to force a distinct
+   version, activates it and verifies the version on `/health` and WebSocket
+   connections.
+3. It resumes the thread and asks for the value without repeating it.
+   The fixture answers only when the previous exchange is present.
+4. The [WebSocket test](../../../.github/scripts/wasix_persistence.py)
+   races two writers on another thread. Exactly one must commit. Resuming
+   with `excludeTurns` must still let the fixture recall the winning value.
+
+If verification fails after activation, the workflow reactivates the
+previous version and checks its health. If rollback fails, use the Wasmer
+dashboard to activate the previous version and confirm its
+`X-Edge-App-Version-Id` on [`/health`](https://codex-store-f8330fbf7c.wasmer.app/health).
+Version changes preserve the volume. Test threads accumulate across runs.
+
 ## Test a restart locally
 
 Run the [build steps](README.md#build-and-verify) in this directory first.

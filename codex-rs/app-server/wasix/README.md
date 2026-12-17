@@ -140,8 +140,9 @@ By default threads live only on the WebSocket. To keep them across restarts,
 mount a [private Wasmer volume](DURABILITY.md) at `CODEX_STATE_DIR`.
 With this option, `thread/start` creates a durable thread unless you send
 `{"ephemeral":true}`. The response reports `thread.ephemeral`. Save
-`thread.id`. Treat thread and turn IDs as opaque strings. On a fresh authenticated connection, initialize as above and
-use this request in place of `thread/start`.
+`thread.id`. Treat thread and turn IDs as opaque strings. On a fresh
+authenticated connection, initialize as above and use this request in place
+of `thread/start`.
 
 ```jsonl
 {"id":3,"method":"thread/resume","params":{"threadId":"THREAD_ID"}}
@@ -201,53 +202,32 @@ spawn commands, dispatch hooks through MCP or accept handlers over the socket.
 
 ## Wasmer Edge
 
-The manifest uses a local package. Configure the variables above in Wasmer,
-keeping credentials in app secrets. Set the owner on the CLI. Confirm that
-the chosen Edge deployment supports WebSocket upgrades and outbound HTTPS.
-Verify the live endpoint with a read-only tool before granting write access.
+| Manifest | Use |
+| --- | --- |
+| [app.yaml](app.yaml) | New stateless app. Choose a unique name before deploying. |
+| [app.durable.yaml](app.durable.yaml) | [New single-tenant app with persistent threads](DURABILITY.md#deploy-a-separate-app). |
+| [app.edge.yaml](app.edge.yaml) | [Existing read-only demo](https://codex-wasix-test-21bdc670.wasmer.app/health). Manual releases only, with `list_openai_docs` and no inference or thread storage. |
+| [app.durable.edge.yaml](app.durable.edge.yaml) | [Automated persistence test](DURABILITY.md#automated-persistence-test) with synthetic turns. |
 
-```sh
-wasmer login
-wasmer deploy --owner "$WASMER_OWNER" --app-name "$WASMER_APP"
-```
-
-Use the [Wasmer Edge configuration reference](https://docs.wasmer.io/edge/configuration)
-for deployment settings. The local package tests do not verify Edge routing.
+Each manifest uses the local build. For your own app, keep credentials in
+[Wasmer app secrets](https://docs.wasmer.io/edge/learn/secrets) and verify
+WebSocket upgrades and outbound HTTPS on the deployed version.
 
 ## Automatic deployment
 
-[Wasmer Edge](../../../.github/workflows/wasmer-edge.yml) targets the existing
-[read-only test app](https://codex-wasix-test-21bdc670.wasmer.app/health)
-in `r33drichards/codex`. Its [Edge manifest](app.edge.yaml) permits
-`list_openai_docs` on the public documentation server. Model inference stays
-disabled. Keep the Wasmer deployment credential separate from the bearer
-token clients use to reach the app.
+The [Wasmer Edge workflow](../../../.github/workflows/wasmer-edge.yml) in
+`r33drichards/codex` deploys to
+[r33drichards/codex-store-f8330fbf7c](https://codex-store-f8330fbf7c.wasmer.app/health).
+Pull requests touching the port run the build, rollout tests and local
+integration tests without deployment secrets.
 
-Before the first merge, configure the
-[GitHub Actions environment](https://github.com/r33drichards/codex/settings/environments)
-named `wasmer-edge`. Restrict it to the `main` branch. Add these environment
-secrets in GitHub.
+Restrict the [`wasmer-edge` GitHub environment](https://github.com/r33drichards/codex/settings/environments)
+to `main`. Its only required secret is `WASMER_TOKEN`, with permission to
+read the active app configuration, deploy versions and activate them.
+The workflow preserves the app's existing test bearer token in Wasmer.
 
-| Name | Purpose |
-| --- | --- |
-| `WASMER_TOKEN` | A fresh Wasmer access token authorized to deploy this app under `r33drichards`. |
-| `WASMER_APP_TOKEN` | The test app's client bearer token. Use the current value to keep clients connected or generate a new one with `openssl rand -hex 32` and update the clients. Omit only when Wasmer already supplies `APP_TOKEN` as an app secret. |
-
-The test deployment uses a temporary `--env-file` to supply `APP_TOKEN`
-when `WASMER_APP_TOKEN` is set. That value becomes part of the app's
-configuration in Wasmer. Use a dedicated test token. Keep provider keys
-and MCP credentials in Wasmer's secret store.
-
-Pull requests touching the port run the locked build, unit tests and local
-WebC integration tests without access to deployment secrets. Every push to
-`main`, including a merge, runs the build and hands the tested artifacts to
-a separate deployment job. The job rebuilds the WebC from the downloaded
-WASM and requires a byte-for-byte match. It stages a non-default version,
-checks the status, body and version ID on `/health`, activates that version,
-then checks the live domain again.
-
-For a manual release after merge, choose **Actions → Wasmer Edge → Run workflow**
-on `main`. A failed staging check leaves the previous version active. If the
-final live check fails after activation, inspect the
-[Wasmer app](https://wasmer.io/apps/r33drichards/codex-wasix-test-21bdc670)
-and switch back to the last healthy version if needed.
+Push to `main` or choose **Actions → Wasmer Edge → Run workflow** on `main`.
+The deploy job rebuilds the WebC from the tested WASM and requires a
+byte-for-byte match with the tested package. It then checks that a
+conversation survives a version change. See the
+[release checks and rollback steps](DURABILITY.md#automated-persistence-test).
