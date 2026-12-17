@@ -53,6 +53,7 @@ pub(crate) fn start(thread: &Arc<CodexThread>) {
                     client.clone(),
                     watch.clone(),
                     configured.clone(),
+                    auth.clone(),
                 ));
                 active.push((watch, AbortOnDropHandle::new(task)));
             }
@@ -66,15 +67,16 @@ pub(crate) fn start(thread: &Arc<CodexThread>) {
     });
 }
 
+/// Only explicit termination is final. Losing the transport before activation is retryable.
 async fn activate(
     client: &McpResourceClient,
     watch: &AutomaticMcpSubscription,
-) -> anyhow::Result<McpEventStream> {
+) -> anyhow::Result<Option<McpEventStream>> {
     let mut stream = client.open_automatic_event_stream(watch).await?;
     while let Some(notification) = stream.recv().await? {
         match notification.method.as_str() {
-            "notifications/events/active" if stream.wake_on_event() => return Ok(stream),
-            "notifications/events/terminated" => break,
+            "notifications/events/active" if stream.wake_on_event() => return Ok(Some(stream)),
+            "notifications/events/terminated" => return Ok(None),
             _ => {}
         }
     }
@@ -86,17 +88,26 @@ async fn listen(
     client: McpResourceClient,
     watch: AutomaticMcpSubscription,
     mut configured: watch::Receiver<Vec<AutomaticMcpSubscription>>,
+    mut auth: McpEventStreamAuthChanges,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
-        // Cancel before sending filters or submitting input after a policy change.
-        if !configured.borrow().contains(&watch) {
-            return;
-        }
-        if let Ok(Ok(mut stream)) =
-            tokio::time::timeout(ACTIVATION_TIMEOUT, activate(&client, &watch)).await
-        {
-            while let Ok(Some(notification)) = stream.recv().await {
+        // A listener may run before the supervisor processes a change of owner or policy.
+        let activation = tokio::select! {
+            biased;
+            () = auth.changed() => return,
+            _ = configured.wait_for(|current| !current.contains(&watch)) => return,
+            result = tokio::time::timeout(ACTIVATION_TIMEOUT, activate(&client, &watch)) => result,
+        };
+        if let Ok(Ok(stream)) = activation {
+            let Some(mut stream) = stream else {
+                return;
+            };
+            while let Ok(Some(notification)) = tokio::select! {
+                biased;
+                () = auth.changed() => return,
+                result = stream.recv() => result,
+            } {
                 if notification.method == "notifications/events/terminated" {
                     return;
                 }
@@ -111,6 +122,7 @@ async fn listen(
                 delay = Duration::from_secs(1);
                 let submitted = tokio::select! {
                     biased;
+                    () = auth.changed() => return,
                     _ = configured.wait_for(|current| !current.contains(&watch)) => return,
                     () = stream.wait_for_access_change() => return,
                     result = thread.start_or_steer_turn(request) => result,
@@ -127,7 +139,20 @@ async fn listen(
             }
         }
         tracing::warn!(server = %watch.server, ?delay, "retrying automatic MCP subscription");
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            biased;
+            () = auth.changed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        let Some(session) = thread.upgrade().map(|thread| Arc::clone(&thread.session)) else {
+            return;
+        };
+        tokio::select! {
+            biased;
+            () = auth.changed() => return,
+            _ = configured.wait_for(|current| !current.contains(&watch)) => return,
+            () = session.retry_mcp_subscription_startup(&watch) => {}
+        }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
 }
@@ -173,6 +198,7 @@ pub fn mcp_event_turn_input(
 }
 
 /// Ends event subscriptions when the signed-in principal changes.
+#[derive(Clone)]
 pub struct McpEventStreamAuthChanges {
     manager: Arc<AuthManager>,
     receiver: watch::Receiver<u64>,

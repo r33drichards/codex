@@ -954,8 +954,9 @@ authenticated WeeChat owner and inbox on both connections.
   inbox or producing duplicate model turns. Subagents, internal tasks and
   `codex exec` do not open automatic subscriptions.
 - The thread owns these streams. It waits for activation, retries interrupted
-  connections with backoff and closes streams when the thread ends, the
-  principal changes, or effective policy removes them. An explicit termination
+  connections and transient HTTP startup failures with backoff, and closes
+  streams when the thread ends, the principal changes, or effective policy
+  removes them. An explicit termination
   from the server stops that stream. Automatic streams deliver eligible data as
   `mcp.event` tool results under the same wake and approval rules as explicit
   streams. Treat incoming data as untrusted.

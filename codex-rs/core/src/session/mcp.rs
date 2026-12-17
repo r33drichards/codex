@@ -83,6 +83,23 @@ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
 }
 
 impl Session {
+    /// An idle thread has no regular turn to retry a transient HTTP initialization
+    /// failure. Reuse the normal refresh gate and backoff before reopening the stream.
+    pub(crate) async fn retry_mcp_subscription_startup(
+        &self,
+        watch: &codex_mcp::AutomaticMcpSubscription,
+    ) {
+        let Ok(_permit) = self.mcp_refresh.acquire("subscription_retry").await else {
+            return;
+        };
+        let runtime = &self.services.mcp_runtime;
+        if runtime.subscription_startup_retry_due(watch) {
+            AuthStorageOriginator::from_client_name(&self.originator().await)
+                .scope(runtime.retry_failed_http_startups())
+                .await;
+        }
+    }
+
     pub(crate) async fn runtime_mcp_config(&self, config: &Config) -> McpConfig {
         self.runtime_mcp_config_and_context(config).await.0
     }

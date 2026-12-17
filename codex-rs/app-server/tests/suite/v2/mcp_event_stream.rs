@@ -1,5 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -51,7 +53,16 @@ struct HttpEvents {
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
-async fn start_http_events(server: &str, finish_before_reload: bool) -> Result<HttpEvents> {
+#[derive(Clone, Copy)]
+enum StreamEnd {
+    Pending,
+    Complete,
+    TerminateBeforeActivation,
+    TerminateAfterActivation,
+}
+
+async fn start_http_events(server: &str, end: StreamEnd, unavailable: usize) -> Result<HttpEvents> {
+    let attempts = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let apps_url = format!("http://{}", listener.local_addr()?);
     let (stream_started_tx, stream_started_rx) = mpsc::unbounded_channel::<Value>();
@@ -64,11 +75,17 @@ async fn start_http_events(server: &str, finish_before_reload: bool) -> Result<H
             "/mcp"
         },
         post(move |Json(message): Json<Value>| {
+            let attempts = Arc::clone(&attempts);
             let stream_started_tx = stream_started_tx.clone();
             let allow_activation = Arc::clone(&activation_gate);
 
             async move {
                 match message["method"].as_str() {
+                    Some("initialize")
+                        if attempts.fetch_add(1, Ordering::Relaxed) < unavailable =>
+                    {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
                     Some("initialize") => (
                         [("mcp-session-id", "event-test-session")],
                         Json(json!({
@@ -116,7 +133,17 @@ async fn start_http_events(server: &str, finish_before_reload: bool) -> Result<H
                                 "data": { "issue": 42 },
                             },
                         });
-                        let finish = finish_before_reload.then(|| {
+                        let terminated = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/events/terminated",
+                            "params": { "_meta": metadata },
+                        });
+                        let (active, event) = match end {
+                            StreamEnd::TerminateBeforeActivation => (terminated, event),
+                            StreamEnd::TerminateAfterActivation => (active, terminated),
+                            _ => (active, event),
+                        };
+                        let finish = matches!(end, StreamEnd::Complete).then(|| {
                             // End the stream after activation to enter the reconnect delay.
                             let result =
                                 json!({"jsonrpc": "2.0", "id": message["id"], "result": {}});
@@ -170,7 +197,16 @@ async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
         started: mut stream_started_rx,
         activate: allow_activation,
         task: mcp_server,
-    } = start_http_events(server, finish_before_reload).await?;
+    } = start_http_events(
+        server,
+        if finish_before_reload {
+            StreamEnd::Complete
+        } else {
+            StreamEnd::Pending
+        },
+        /*unavailable*/ 0,
+    )
+    .await?;
     let codex_home = TempDir::new()?;
     let config = MockResponsesConfig::new(&responses_server.uri());
     if server == "codex_apps" {
@@ -575,7 +611,7 @@ enabled = false
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_mcp_event_stream_retries_only_while_waking_is_enabled() -> Result<()> {
-    let mut http = start_http_events("chat", /*finish_before_reload*/ true).await?;
+    let mut http = start_http_events("chat", StreamEnd::Complete, /*unavailable*/ 0).await?;
     let model = responses::start_mock_server().await;
     let home = TempDir::new()?;
     let configure = |wake: bool| {
@@ -635,6 +671,56 @@ arguments = {{ inbox = "code" }}
             .await
             .is_err(),
         "disabled automatic streams must not reconnect"
+    );
+    app.assert_no_notification("turn/started", Duration::from_millis(100))
+        .await?;
+    timeout(wait, app.shutdown_gracefully()).await??;
+    http.task.abort();
+    let _ = http.task.await;
+    Ok(())
+}
+
+#[test_case::test_case(StreamEnd::TerminateBeforeActivation; "before activation")]
+#[test_case::test_case(StreamEnd::TerminateAfterActivation; "after activation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_mcp_event_stream_recovers_startup_and_honors_termination(
+    end: StreamEnd,
+) -> Result<()> {
+    // Reject the initial handshake and both HTTP retries. An idle thread must
+    // initiate a fresh startup without waiting for a user turn or config reload.
+    let mut http = start_http_events("chat", end, /*unavailable*/ 3).await?;
+    let model = responses::start_mock_server().await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&model.uri())
+        .disable_feature(Feature::Apps)
+        .with_extra_config(&format!(
+            r#"
+[mcp_servers.chat]
+url = "{}/mcp"
+events = true
+wake_on_event = true
+[[mcp_servers.chat.subscriptions]]
+name = "issue.updated"
+"#,
+            http.url
+        ))
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    app.start_thread(ThreadStartParams::default()).await?;
+    let wait = Duration::from_secs(15);
+    let request = timeout(wait, http.started.recv())
+        .await?
+        .context("expected automatic subscription after HTTP startup recovered")?;
+    assert_eq!(request["params"]["name"], "issue.updated");
+    http.activate.notify_one();
+    assert!(
+        timeout(Duration::from_millis(2300), http.started.recv())
+            .await
+            .is_err(),
+        "a server-terminated subscription must stay stopped"
     );
     app.assert_no_notification("turn/started", Duration::from_millis(100))
         .await?;

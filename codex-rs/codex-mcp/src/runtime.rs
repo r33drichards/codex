@@ -477,7 +477,17 @@ impl McpRuntime {
         }
     }
 
-    /// Called under the host's refresh permit before the first model binding of a turn.
+    /// Only retry handshakes for an automatic listener that still owns this connection.
+    pub fn subscription_startup_retry_due(&self, watch: &AutomaticMcpSubscription) -> bool {
+        self.automatic_events.borrow().contains(watch)
+            && self
+                .current
+                .load()
+                .connections
+                .http_retry_due_for(&watch.server)
+    }
+
+    /// Called under the host's refresh permit before a turn or on a subscription retry.
     pub async fn retry_failed_http_startups(&self) {
         let current = self.current.load_full();
         if let Some(input) = &current.startup_input
