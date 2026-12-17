@@ -58,6 +58,10 @@ def stage():
         str(Path("app.edge.yaml").resolve()),
         "--non-interactive",
         "--no-default",
+        # The CLI reachability wait fails for non-default staged versions
+        # (first main deploy, run 50133929636); wait_for_version below
+        # performs the health check instead.
+        "--no-wait",
         "--no-persist-id",
         "--quiet",
         "--format",
