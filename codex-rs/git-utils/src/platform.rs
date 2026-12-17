@@ -33,5 +33,15 @@ pub fn create_symlink(
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-compile_error!("codex-git symlink support is only implemented for Unix and Windows");
+#[cfg(all(target_os = "wasi", target_vendor = "wasmer"))]
+pub fn create_symlink(
+    _source: &Path,
+    link_target: &Path,
+    destination: &Path,
+) -> Result<(), GitToolingError> {
+    std::os::wasi::fs::symlink_path(link_target, destination)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows, all(target_os = "wasi", target_vendor = "wasmer"))))]
+compile_error!("codex-git symlink support requires Unix, Windows, or WASIX");

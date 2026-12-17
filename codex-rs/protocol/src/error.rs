@@ -18,11 +18,20 @@ use chrono::Local;
 use chrono::Utc;
 use codex_async_utils::CancelErr;
 use codex_async_utils::backoff;
+#[cfg(not(target_os = "wasi"))]
 use codex_http_client::HttpError;
+#[cfg(not(target_os = "wasi"))]
 use codex_http_client::RetryAfter;
+#[cfg(target_os = "wasi")]
+#[path = "../../http-client/src/retry_after.rs"]
+mod retry_after;
 use codex_utils_string::truncate_middle_chars;
 use codex_utils_string::truncate_middle_with_token_budget;
 use http::StatusCode;
+#[cfg(target_os = "wasi")]
+use reqwest::Error as HttpError;
+#[cfg(target_os = "wasi")]
+pub use retry_after::RetryAfter;
 use serde_json;
 use std::fmt;
 use std::io;

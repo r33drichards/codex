@@ -1,5 +1,7 @@
 use crate::bespoke_event_handling::apply_bespoke_event_handling;
+#[cfg(not(target_os = "wasi"))]
 use crate::command_exec::CommandExecManager;
+#[cfg(not(target_os = "wasi"))]
 use crate::command_exec::StartCommandExecParams;
 use crate::config_manager::ConfigManager;
 use crate::error_code::INPUT_TOO_LARGE_ERROR_CODE;
@@ -49,9 +51,13 @@ use codex_app_server_protocol::ClientResponsePayload;
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::CollaborationModeListParams;
 use codex_app_server_protocol::CollaborationModeListResponse;
+#[cfg(not(target_os = "wasi"))]
 use codex_app_server_protocol::CommandExecParams;
+#[cfg(not(target_os = "wasi"))]
 use codex_app_server_protocol::CommandExecResizeParams;
+#[cfg(not(target_os = "wasi"))]
 use codex_app_server_protocol::CommandExecTerminateParams;
+#[cfg(not(target_os = "wasi"))]
 use codex_app_server_protocol::CommandExecWriteParams;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::ConsumeAccountRateLimitResetCreditOutcome;
@@ -497,6 +503,7 @@ use codex_thread_store::ThreadSortKey as StoreThreadSortKey;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 use codex_utils_absolute_path::AbsolutePathBuf;
+#[cfg(not(target_os = "wasi"))]
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -532,6 +539,7 @@ pub(crate) mod account_processor;
 mod apps_processor;
 mod bedrock_auth;
 mod catalog_processor;
+#[cfg(not(target_os = "wasi"))]
 mod command_exec_processor;
 pub(crate) mod config_processor;
 #[cfg(test)]
@@ -552,6 +560,7 @@ mod mcp_processor;
 mod memory_status;
 mod persisted_resume_settings;
 mod plugins;
+#[cfg(not(target_os = "wasi"))]
 mod process_exec_processor;
 mod projects;
 mod remote_control_processor;
@@ -574,6 +583,7 @@ mod windows_sandbox_processor;
 pub(crate) use account_processor::AccountRequestProcessor;
 pub(crate) use apps_processor::AppsRequestProcessor;
 pub(crate) use catalog_processor::CatalogRequestProcessor;
+#[cfg(not(target_os = "wasi"))]
 pub(crate) use command_exec_processor::CommandExecRequestProcessor;
 pub(crate) use config_processor::ConfigRequestProcessor;
 pub(crate) use diagnostics::read_server_diagnostics;
@@ -587,6 +597,7 @@ pub(crate) use mcp_event_stream::McpEventStreamReady;
 pub(crate) use mcp_event_stream::McpEventStreams;
 pub(crate) use mcp_processor::McpRequestProcessor;
 pub(crate) use plugins::PluginRequestProcessor;
+#[cfg(not(target_os = "wasi"))]
 pub(crate) use process_exec_processor::ProcessExecRequestProcessor;
 pub(crate) use projects::ProjectRequestProcessor;
 pub(crate) use remote_control_processor::RemoteControlRequestProcessor;

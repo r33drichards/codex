@@ -15,6 +15,11 @@ use crate::parse_turn_item;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_loop::AssistantText;
+use crate::session::turn_loop::assistant_message_is_final;
+pub(crate) use crate::session::turn_loop::last_assistant_message_from_item;
+pub(crate) use crate::session::turn_loop::raw_assistant_output_text_from_item;
+pub(crate) use crate::session::turn_loop::response_input_to_response_item;
 use crate::tools::call_trace;
 use crate::tools::parallel::ToolCallRuntime;
 use codex_memories_read::citations::parse_memory_citation;
@@ -24,8 +29,6 @@ use codex_protocol::error::Result;
 use codex_protocol::memory_citation::MemoryCitation;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::McpOutputMode;
-use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_rollout::state_db;
@@ -34,15 +37,6 @@ use futures::Future;
 use tracing::debug;
 use tracing::instrument;
 use tracing::warn;
-
-fn strip_hidden_assistant_markup(text: &str, plan_mode: bool) -> String {
-    let (without_citations, _) = strip_citations(text);
-    if plan_mode {
-        strip_proposed_plan_blocks(&without_citations)
-    } else {
-        without_citations
-    }
-}
 
 fn strip_hidden_assistant_markup_and_parse_memory_citation(
     text: &str,
@@ -58,22 +52,6 @@ fn strip_hidden_assistant_markup_and_parse_memory_citation(
         without_citations
     };
     (visible_text, parse_memory_citation(citations))
-}
-
-pub(crate) fn raw_assistant_output_text_from_item(item: &ResponseItem) -> Option<String> {
-    if let ResponseItem::Message { role, content, .. } = item
-        && role == "assistant"
-    {
-        let combined = content
-            .iter()
-            .filter_map(|ci| match ci {
-                codex_protocol::models::ContentItem::OutputText { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        return Some(combined);
-    }
-    None
 }
 
 /// Persist a completed model response item and record any cited memory usage.
@@ -228,13 +206,6 @@ async fn record_stage1_output_usage_for_memory_citation(
 
 pub(crate) type InFlightFuture<'f> =
     Pin<Box<dyn Future<Output = Result<ResponseItemEnvelope>> + Send + 'f>>;
-
-/// Text the harness actually accepted, together with the phase of that message.
-#[derive(Clone, Debug)]
-pub(crate) struct AssistantText {
-    pub(crate) text: String,
-    pub(crate) is_final_answer: bool,
-}
 
 #[derive(Default)]
 pub(crate) struct OutputItemResult {
@@ -569,23 +540,6 @@ pub(crate) async fn finalize_turn_item(
     }
 }
 
-pub(crate) fn last_assistant_message_from_item(
-    item: &ResponseItem,
-    plan_mode: bool,
-) -> Option<String> {
-    if let Some(combined) = raw_assistant_output_text_from_item(item) {
-        if combined.is_empty() {
-            return None;
-        }
-        let stripped = strip_hidden_assistant_markup(&combined, plan_mode);
-        if stripped.trim().is_empty() {
-            return None;
-        }
-        return Some(stripped);
-    }
-    None
-}
-
 fn completed_item_defers_mailbox_delivery_to_next_turn(
     item: &ResponseItem,
     plan_mode: bool,
@@ -597,69 +551,6 @@ fn completed_item_defers_mailbox_delivery_to_next_turn(
             })
         }
         _ => false,
-    }
-}
-
-fn assistant_message_is_final(
-    phase: Option<&MessagePhase>,
-    has_visible_text: impl FnOnce() -> bool,
-) -> bool {
-    match phase {
-        Some(MessagePhase::FinalAnswer) => true,
-        Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => false,
-        // Without an explicit phase, keep treating visible assistant text as a final answer.
-        None => has_visible_text(),
-    }
-}
-
-pub(crate) fn response_input_to_response_item(input: &ResponseInputItem) -> Option<ResponseItem> {
-    match input {
-        ResponseInputItem::FunctionCallOutput { call_id, output } => {
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: Some(call_id.clone()),
-                name: None,
-                namespace: None,
-                output: output.clone(),
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::CustomToolCallOutput {
-            call_id,
-            name,
-            output,
-        } => Some(ResponseItem::CustomToolCallOutput {
-            id: None,
-            call_id: call_id.clone(),
-            name: name.clone(),
-            output: output.clone(),
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        ResponseInputItem::McpToolCallOutput { call_id, output } => {
-            let output = output.as_function_call_output_payload(McpOutputMode::PreferStructured);
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: Some(call_id.clone()),
-                name: None,
-                namespace: None,
-                output,
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::ToolSearchOutput {
-            call_id,
-            status,
-            execution,
-            tools,
-        } => Some(ResponseItem::ToolSearchOutput {
-            id: None,
-            call_id: Some(call_id.clone()),
-            status: status.clone(),
-            execution: execution.clone(),
-            tools: tools.clone(),
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        _ => None,
     }
 }
 

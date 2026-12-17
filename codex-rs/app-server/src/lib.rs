@@ -104,6 +104,7 @@ mod auth_mode;
 mod bespoke_event_handling;
 mod code_mode_host;
 mod codex_home_metrics;
+#[cfg(not(target_os = "wasi"))]
 mod command_exec;
 mod config_layer;
 mod plugin_mcp_launch;
@@ -229,6 +230,12 @@ enum ShutdownSignal {
 }
 
 async fn shutdown_signal() -> IoResult<ShutdownSignal> {
+    // WASIX hosts control the lifetime of the instance without console signals.
+    #[cfg(target_os = "wasi")]
+    {
+        std::future::pending().await
+    }
+
     #[cfg(unix)]
     {
         use tokio::signal::unix::SignalKind;

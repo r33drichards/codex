@@ -4,14 +4,16 @@ use std::io;
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::RawFd;
+#[cfg(not(target_os = "wasi"))]
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 use anyhow::anyhow;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "wasi")))]
 use portable_pty::MasterPty;
+#[cfg(not(target_os = "wasi"))]
 use portable_pty::PtySize;
 #[cfg(windows)]
 use portable_pty::SlavePty;
@@ -39,6 +41,7 @@ pub(crate) fn unsupported_signal(signal: ProcessSignal) -> io::Error {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
@@ -78,6 +81,7 @@ impl Default for TerminalSize {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl From<TerminalSize> for PtySize {
     fn from(value: TerminalSize) -> Self {
         Self {
@@ -92,7 +96,7 @@ impl From<TerminalSize> for PtySize {
 pub struct PtyHandles {
     #[cfg(windows)]
     pub _slave: Box<dyn SlavePty + Send>,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "wasi")))]
     pub master: Box<dyn MasterPty + Send>,
     #[cfg(unix)]
     pub master: std::fs::File,
@@ -192,6 +196,7 @@ impl ProcessHandle {
 
     /// Resize the PTY in character cells.
     pub fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+        #[cfg(not(target_os = "wasi"))]
         {
             let handles = self
                 ._pty_handles

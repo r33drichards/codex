@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "wasi", target_vendor = "wasmer"), feature(wasi_ext))]
+
 mod apply;
 mod baseline;
 mod branch;

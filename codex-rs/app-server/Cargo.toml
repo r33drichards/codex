@@ -72,7 +72,6 @@ codex-skills = { workspace = true }
 codex-skills-extension = { workspace = true }
 codex-utils-cli = { workspace = true }
 codex-user-verification = { workspace = true }
-codex-utils-pty = { workspace = true }
 codex-backend-client = { workspace = true }
 codex-file-search = { workspace = true }
 codex-chatgpt = { workspace = true }
@@ -120,15 +119,17 @@ toml_edit = { workspace = true }
 tokio = { workspace = true, features = [
     "io-std",
     "macros",
-    "process",
     "rt-multi-thread",
-    "signal",
 ] }
 tokio-util = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "json"] }
 url = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v7"] }
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+codex-utils-pty = { workspace = true }
+tokio = { workspace = true, features = ["process", "signal"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 tikv-jemallocator = { workspace = true }

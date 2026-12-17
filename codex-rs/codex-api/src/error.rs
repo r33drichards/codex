@@ -1,9 +1,13 @@
 use crate::rate_limits::RateLimitError;
+#[cfg(not(target_os = "wasi"))]
 use codex_client::TransportError;
+#[cfg(not(target_os = "wasi"))]
 use codex_http_client::RetryAfter;
 use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::error::ResponseIncompleteError;
+#[cfg(target_os = "wasi")]
+use codex_protocol::error::RetryAfter;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::MisalignmentErrorDetails;
 use http::StatusCode;
@@ -12,6 +16,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ApiError {
+    #[cfg(not(target_os = "wasi"))]
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error("api error {status}: {message}")]
@@ -255,6 +260,7 @@ pub(crate) fn parse_terminal_provider_error(
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl From<crate::AuthError> for ApiError {
     fn from(error: crate::AuthError) -> Self {
         Self::Transport(error.into())

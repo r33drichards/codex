@@ -78,14 +78,6 @@ impl TurnWork {
         Ok(WorkCheckpoint)
     }
 
-    pub(crate) fn assistant_message(
-        &mut self,
-        final_answer: Option<String>,
-        commentary: Option<String>,
-    ) -> Option<String> {
-        commentary.or(final_answer)
-    }
-
     pub(crate) fn after_stop_hook(&self) -> Result<WorkCheckpoint> {
         Ok(WorkCheckpoint)
     }

@@ -1,0 +1,179 @@
+//! Translate Codex Responses events into visible items and a single accepted
+//! model step. Defer all tool execution until a terminal event is accepted.
+use crate::TurnEvent;
+use crate::assistant_stream::AssistantMessageStreamParsers;
+use crate::turn_loop::{
+    AssistantText, SamplingState, assistant_message_is_final, last_assistant_message_from_item,
+    raw_assistant_output_text_from_item,
+};
+use anyhow::{Context, Result, bail, ensure};
+use codex_api::ResponseEvent;
+use codex_protocol::models::ResponseItem;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use tokio::sync::mpsc;
+
+pub(crate) struct Sample<'a> {
+    events: &'a mpsc::Sender<TurnEvent>,
+    step: usize,
+    output: Vec<ResponseItem>,
+    state: SamplingState,
+    parsers: AssistantMessageStreamParsers,
+    active_message: Option<String>,
+    call_ids: &'a mut HashSet<String>,
+    calls_in_step: usize,
+    completed: bool,
+}
+
+impl<'a> Sample<'a> {
+    pub(crate) fn new(
+        events: &'a mpsc::Sender<TurnEvent>,
+        step: usize,
+        call_ids: &'a mut HashSet<String>,
+    ) -> Self {
+        Self {
+            events,
+            step,
+            output: Vec::new(),
+            state: SamplingState::default(),
+            parsers: AssistantMessageStreamParsers::new(false),
+            active_message: None,
+            call_ids,
+            calls_in_step: 0,
+            completed: false,
+        }
+    }
+
+    async fn start_message(&mut self, item: &ResponseItem) -> Result<String> {
+        let id = item
+            .id()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("msg-{}-{}", self.step, self.output.len()));
+        self.events
+            .send(TurnEvent::Started(
+                json!({"type":"agentMessage","id":id,"text":""}),
+            ))
+            .await?;
+        Ok(id)
+    }
+
+    async fn delta(&self, id: &str, text: String) -> Result<()> {
+        if !text.is_empty() {
+            self.events
+                .send(TurnEvent::Delta {
+                    id: id.into(),
+                    text,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn item_done(&mut self, item: ResponseItem) -> Result<()> {
+        match &item {
+            ResponseItem::Message { role, phase, .. } if role == "assistant" => {
+                let id = match self.active_message.take() {
+                    Some(id) => id,
+                    None => self.start_message(&item).await?,
+                };
+                let tail = self.parsers.finish_item(&id);
+                self.delta(&id, tail.visible_text).await?;
+                let text = last_assistant_message_from_item(&item, false);
+                self.events.send(TurnEvent::Completed(json!({
+                    "type":"agentMessage","id":id,"text":text.as_deref().unwrap_or_default(),"phase":phase
+                }))).await?;
+                self.state.record_item(
+                    text.map(|text| AssistantText {
+                        is_final_answer: assistant_message_is_final(phase.as_ref(), || {
+                            !text.trim().is_empty()
+                        }),
+                        text,
+                    }),
+                    false,
+                );
+            }
+            ResponseItem::FunctionCall {
+                call_id, namespace, ..
+            } => {
+                ensure!(
+                    namespace.is_none() && !call_id.is_empty(),
+                    "invalid function call"
+                );
+                ensure!(self.call_ids.insert(call_id.clone()), "duplicate call ID");
+                self.calls_in_step += 1;
+                ensure!(self.calls_in_step <= 32, "too many tool calls");
+                self.state.record_item(None, true);
+            }
+            ResponseItem::Reasoning { .. } => {}
+            _ => bail!("unsupported model output"),
+        }
+        self.output.push(item);
+        Ok(())
+    }
+
+    pub(crate) async fn receive(&mut self, event: ResponseEvent) -> Result<bool> {
+        match event {
+            ResponseEvent::OutputItemAdded(item) => {
+                if let Some(text) = raw_assistant_output_text_from_item(&item) {
+                    let id = self.start_message(&item).await?;
+                    let chunk = self.parsers.seed_item_text(&id, &text);
+                    self.delta(&id, chunk.visible_text).await?;
+                    self.active_message = Some(id);
+                }
+            }
+            ResponseEvent::OutputTextDelta(text) => {
+                if let Some(id) = &self.active_message {
+                    let chunk = self.parsers.parse_delta(id, &text);
+                    self.delta(id, chunk.visible_text).await?;
+                }
+            }
+            ResponseEvent::OutputItemDone(item) => self.item_done(item).await?,
+            ResponseEvent::Completed {
+                end_turn,
+                interrupted,
+                ..
+            } => {
+                ensure!(!interrupted, "response interrupted");
+                self.state.record_completion(end_turn);
+                self.completed = true;
+            }
+            _ => {}
+        }
+        Ok(self.completed)
+    }
+
+    // A Responses-compatible provider may return application/json despite stream=true.
+    pub(crate) async fn receive_json(&mut self, mut response: reqwest::Response) -> Result<()> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 8 * 1024 * 1024,
+                "model response too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut data: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            data.get("status").is_none_or(|s| s == "completed") && data["error"].is_null(),
+            "incomplete response"
+        );
+        let output = data.get_mut("output").context("missing output")?.take();
+        for item in serde_json::from_value::<Vec<ResponseItem>>(output)? {
+            self.item_done(item).await?;
+        }
+        let event = serde_json::from_value(json!({"type":"response.completed","response":data}))?;
+        let terminal = codex_api::process_responses_event(event)
+            .map_err(|err| err.into_api_error())?
+            .context("missing completion")?;
+        self.receive(terminal).await?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<(Vec<ResponseItem>, SamplingState)> {
+        ensure!(
+            self.completed && self.active_message.is_none(),
+            "response ended before completion"
+        );
+        Ok((self.output, self.state))
+    }
+}

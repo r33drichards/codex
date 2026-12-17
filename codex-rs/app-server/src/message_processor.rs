@@ -26,6 +26,7 @@ use crate::plugin_config_reload::PluginStartupConfig;
 use crate::request_processors::AccountRequestProcessor;
 use crate::request_processors::AppsRequestProcessor;
 use crate::request_processors::CatalogRequestProcessor;
+#[cfg(not(target_os = "wasi"))]
 use crate::request_processors::CommandExecRequestProcessor;
 use crate::request_processors::ConfigRequestProcessor;
 use crate::request_processors::EnvironmentRequestProcessor;
@@ -38,6 +39,7 @@ use crate::request_processors::McpEventStreamReady;
 use crate::request_processors::McpEventStreams;
 use crate::request_processors::McpRequestProcessor;
 use crate::request_processors::PluginRequestProcessor;
+#[cfg(not(target_os = "wasi"))]
 use crate::request_processors::ProcessExecRequestProcessor;
 use crate::request_processors::ProjectRequestProcessor;
 use crate::request_processors::RemoteControlRequestProcessor;
@@ -167,7 +169,9 @@ pub(crate) struct MessageProcessor {
     account_processor: Arc<AccountRequestProcessor>,
     apps_processor: AppsRequestProcessor,
     catalog_processor: CatalogRequestProcessor,
+    #[cfg(not(target_os = "wasi"))]
     command_exec_processor: CommandExecRequestProcessor,
+    #[cfg(not(target_os = "wasi"))]
     process_exec_processor: ProcessExecRequestProcessor,
     config_processor: ConfigRequestProcessor,
     environment_processor: EnvironmentRequestProcessor,
@@ -533,6 +537,7 @@ impl MessageProcessor {
             config_manager.clone(),
             model_catalog,
         );
+        #[cfg(not(target_os = "wasi"))]
         let command_exec_processor = CommandExecRequestProcessor::new(
             arg0_paths.clone(),
             Arc::clone(&config),
@@ -540,6 +545,7 @@ impl MessageProcessor {
             config_manager.clone(),
             Arc::clone(&environment_manager_for_requests),
         );
+        #[cfg(not(target_os = "wasi"))]
         let process_exec_processor = ProcessExecRequestProcessor::new(
             outgoing.clone(),
             Arc::clone(&environment_manager_for_requests),
@@ -692,7 +698,9 @@ impl MessageProcessor {
             account_processor,
             apps_processor,
             catalog_processor,
+            #[cfg(not(target_os = "wasi"))]
             command_exec_processor,
+            #[cfg(not(target_os = "wasi"))]
             process_exec_processor,
             config_processor,
             environment_processor,
@@ -985,9 +993,11 @@ impl MessageProcessor {
         }
         self.outgoing.connection_closed(connection_id).await;
         self.fs_processor.connection_closed(connection_id).await;
+        #[cfg(not(target_os = "wasi"))]
         self.command_exec_processor
             .connection_closed(connection_id)
             .await;
+        #[cfg(not(target_os = "wasi"))]
         self.process_exec_processor
             .connection_closed(connection_id)
             .await;
@@ -1771,6 +1781,19 @@ impl MessageProcessor {
             ClientRequest::ThreadImageRead { params, .. } => {
                 self.thread_processor.thread_image_read(params).await
             }
+            #[cfg(target_os = "wasi")]
+            ClientRequest::ThreadShellCommand { .. }
+            | ClientRequest::OneOffCommandExec { .. }
+            | ClientRequest::CommandExecWrite { .. }
+            | ClientRequest::CommandExecResize { .. }
+            | ClientRequest::CommandExecTerminate { .. }
+            | ClientRequest::ProcessSpawn { .. }
+            | ClientRequest::ProcessWriteStdin { .. }
+            | ClientRequest::ProcessKill { .. }
+            | ClientRequest::ProcessResizePty { .. } => Err(crate::error_code::method_not_found(
+                "Local commands and terminals are disabled on WASI",
+            )),
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::ThreadShellCommand { params, .. } => {
                 self.thread_processor
                     .thread_shell_command(&request_id, params)
@@ -2145,41 +2168,49 @@ impl MessageProcessor {
                 .fuzzy_file_search_session_stop(params)
                 .await
                 .map(|response| Some(response.into())),
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::OneOffCommandExec { params, .. } => {
                 self.command_exec_processor
                     .one_off_command_exec(&request_id, params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::CommandExecWrite { params, .. } => {
                 self.command_exec_processor
                     .command_exec_write(request_id.clone(), params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::CommandExecResize { params, .. } => {
                 self.command_exec_processor
                     .command_exec_resize(request_id.clone(), params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::CommandExecTerminate { params, .. } => {
                 self.command_exec_processor
                     .command_exec_terminate(request_id.clone(), params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::ProcessSpawn { params, .. } => self
                 .process_exec_processor
                 .process_spawn(request_id.clone(), params)
                 .await
                 .map(|()| None),
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::ProcessWriteStdin { params, .. } => {
                 self.process_exec_processor
                     .process_write_stdin(request_id.clone(), params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::ProcessKill { params, .. } => {
                 self.process_exec_processor
                     .process_kill(request_id.clone(), params)
                     .await
             }
+            #[cfg(not(target_os = "wasi"))]
             ClientRequest::ProcessResizePty { params, .. } => {
                 self.process_exec_processor
                     .process_resize_pty(request_id.clone(), params)

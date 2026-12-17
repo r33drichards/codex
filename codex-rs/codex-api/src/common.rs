@@ -568,6 +568,7 @@ pub enum ResponseInterrupt {
 
 pub struct ResponseStream {
     /// Routing pin from the connection that produced these responses. Never model metadata.
+    #[cfg(not(target_os = "wasi"))]
     pub routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub rx_event: mpsc::Receiver<Result<ResponseEvent, ApiError>>,
     /// Server-assigned request ID from the response headers.
