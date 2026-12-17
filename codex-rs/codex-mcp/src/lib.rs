@@ -34,6 +34,7 @@ pub use resource_client::McpResourceServerCacheKey;
 pub use resource_origin::set_resource_target;
 pub use rmcp::model::ReadResourceRequestParams;
 pub use rmcp_client::MCP_NETWORK_POLICY_META_CAPABILITY;
+pub use runtime::AutomaticMcpSubscription;
 pub use runtime::McpEventsDisabled;
 pub use runtime::McpRuntime;
 pub use runtime::McpRuntimeContext;

@@ -205,6 +205,7 @@ pub use mcp_ema::McpServerIdpOAuthConfig;
 pub use mcp_header_helper::resolve_http_headers_helper_env;
 pub use mcp_types::AppToolApproval;
 pub use mcp_types::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
+pub use mcp_types::McpEventSubscription;
 pub use mcp_types::McpHttpHeadersHelper;
 pub use mcp_types::McpServerAuth;
 pub use mcp_types::McpServerConfig;

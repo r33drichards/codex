@@ -6,6 +6,12 @@ For advanced configuration instructions, see [this documentation](https://develo
 
 For a full configuration reference, see [this documentation](https://developers.openai.com/codex/config-reference).
 
+## Automatic MCP event subscriptions
+
+For opt-in server events, subscription filters and pause controls, see
+[Automatic subscriptions](../codex-rs/app-server/README.md#automatic-subscriptions).
+Incoming events can trigger billable model turns. The feature is off by default.
+
 ## Lifecycle hooks
 
 Admins can set top-level `allow_managed_hooks_only = true` in

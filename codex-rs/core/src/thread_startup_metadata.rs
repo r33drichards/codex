@@ -80,6 +80,11 @@ impl From<&SessionConfiguredEvent> for ThreadStartupMetadata {
 }
 
 impl ThreadStartupMetadata {
+    pub(crate) fn is_user_thread(&self) -> bool {
+        self.parent_thread_id.is_none()
+            && matches!(self.thread_source, None | Some(ThreadSource::User))
+    }
+
     pub(crate) fn to_session_configured_event(&self) -> SessionConfiguredEvent {
         SessionConfiguredEvent {
             session_id: self.session_id,

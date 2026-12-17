@@ -792,6 +792,7 @@ trust_level = "trusted"
             startup_readiness: Default::default(),
             events: false,
             wake_on_event: false,
+            subscriptions: Vec::new(),
             supports_parallel_tool_calls: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
@@ -835,4 +836,49 @@ approval_mode = "approve"
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn automatic_mcp_subscriptions_validate_identity_and_default_to_enabled() {
+    let config = r#"
+        command = "example"
+        [[subscriptions]]
+        name = "message.created"
+        arguments = {channel_id = "irc.example.#dev", trigger = "mention", nick = "codex"}
+        [[subscriptions]]
+        name = "message.created"
+        enabled = false
+        arguments = {inbox = "alerts"}
+    "#;
+    let server: McpServerConfig = toml::from_str(config).unwrap();
+    assert_eq!(server.subscriptions.len(), 2);
+    assert!(server.subscriptions[0].enabled);
+    assert!(!server.subscriptions[1].enabled);
+    assert_eq!(server.subscriptions[0].arguments["nick"], "codex");
+    for invalid in [
+        "name = '  '",
+        "name = 'm'\narguments = ['a']",
+        "name = 'm'\nunknown = true",
+        "name = 'message.created'\narguments = {inbox = 'alerts'}",
+    ] {
+        let extra = format!("{config}\n[[subscriptions]]\n{invalid}");
+        assert!(
+            toml::from_str::<McpServerConfig>(&extra).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn automatic_mcp_subscriptions_limit_is_per_server() {
+    let mut config = "command = 'example'\n".to_string();
+    for index in 0..64 {
+        config.push_str(&format!("[[subscriptions]]\nname = 'event.{index}'\n"));
+    }
+    let server = toml::from_str::<McpServerConfig>(&config).unwrap();
+    assert_eq!(server.subscriptions.len(), 64);
+    assert!(server.subscriptions[0].arguments.is_empty());
+    config.push_str("[[subscriptions]]\nname = 'extra'\n");
+    let error = toml::from_str::<McpServerConfig>(&config).unwrap_err();
+    assert!(error.to_string().contains("at most 64"));
 }

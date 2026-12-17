@@ -594,7 +594,8 @@ impl CodexThread {
         );
     }
 
-    pub(crate) async fn emit_thread_ready_lifecycle(&self) {
+    pub(crate) async fn emit_thread_ready_lifecycle(self: &Arc<Self>) {
+        crate::mcp_subscriptions::start(self);
         let contributors = self
             .session
             .services
