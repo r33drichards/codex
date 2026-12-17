@@ -503,7 +503,7 @@ pub struct ListToolsWithConnectorIdResult {
     pub tools: Vec<ToolWithConnectorId>,
 }
 
-/// An active Plugin Runtime event request and its request-scoped notifications.
+/// An active MCP event request and its request-scoped notifications.
 pub struct CancellableEventStreamRequest {
     pub handle: RequestHandle<RoleClient>,
     pub notifications: crate::EventNotificationReceiver,
@@ -1572,7 +1572,7 @@ impl RmcpClient {
         Ok(response)
     }
 
-    /// Starts a Plugin Runtime event stream without waiting for its final response.
+    /// Starts an MCP event stream without waiting for its final response.
     pub async fn send_event_stream_request(
         &self,
         params: Option<serde_json::Value>,
@@ -1969,7 +1969,7 @@ impl RmcpClient {
             client_service()
                 .serve_with_lifecycle(
                     track_tool_list_changes(
-                        OrderedByteTransport::new(transport),
+                        capture_event_notifications(OrderedByteTransport::new(transport)),
                         Arc::clone(&self.tool_list_revision),
                     ),
                     lifecycle,
@@ -1982,9 +1982,9 @@ impl RmcpClient {
                 client_service()
                     .serve_with_lifecycle(
                         track_tool_list_changes(
-                            OrderedByteTransport::new(
+                            capture_event_notifications(OrderedByteTransport::new(
                                 IntoTransport::<RoleClient, _, _>::into_transport(transport),
-                            ),
+                            )),
                             Arc::clone(&self.tool_list_revision),
                         ),
                         lifecycle,
@@ -2010,7 +2010,7 @@ impl RmcpClient {
             } => (
                 serve_http_transport(
                     client_service(),
-                    capture_event_notifications(transport),
+                    transport,
                     Arc::clone(&self.tool_list_revision),
                     lifecycle,
                     session_expired.clone(),

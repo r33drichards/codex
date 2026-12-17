@@ -59,6 +59,8 @@ use tracing::warn;
 
 use crate::McpConfig;
 use crate::McpServerKey;
+use crate::McpServerSource;
+use crate::ResolvedMcpServer;
 use crate::binding::McpBinding;
 use crate::binding::McpBindingCatalog;
 use crate::binding::PreparedMcpCall;
@@ -155,7 +157,20 @@ pub struct McpRuntime {
     ema_auth: OnceLock<crate::ema_auth::EmaAuthContext>,
 }
 
+/// The requested registration does not grant access to event subscriptions.
+#[derive(Debug, thiserror::Error)]
+#[error("MCP events are not enabled for server '{0}'")]
+pub struct McpEventsDisabled(String);
+
+/// Take the connection, notification policy and revocation signal from one publication.
+pub(crate) struct EventServerBinding {
+    pub connections: Arc<McpConnectionSet>,
+    pub cancellation: watch::Receiver<()>,
+    pub wake_on_event: bool,
+}
+
 struct EventStreamCancellation {
+    configured: HashMap<String, watch::Sender<()>>,
     event_server_available: bool,
     cancel_event_streams_on_server_removal: watch::Sender<()>,
     retained_subscription_cancellation: Option<watch::Sender<()>>,
@@ -192,6 +207,17 @@ impl AuthOwner {
             is_fedramp: auth.is_fedramp_account(),
         })
     }
+}
+
+fn configured_event_server<'a>(config: &'a McpConfig, name: &str) -> Option<&'a ResolvedMcpServer> {
+    config
+        .mcp_server_catalog
+        .server_by_name(name)
+        .filter(|server| {
+            matches!(server.source(), McpServerSource::Config)
+                && server.config().enabled
+                && server.config().events
+        })
 }
 
 fn ensure_host_owned_apps_registration(
@@ -335,6 +361,7 @@ impl McpRuntime {
             catalog_publication: Mutex::new(0),
             superseded_connections: Mutex::default(),
             event_stream_cancellation: Mutex::new(EventStreamCancellation {
+                configured: HashMap::new(),
                 event_server_available: false,
                 cancel_event_streams_on_server_removal: watch::channel(()).0,
                 retained_subscription_cancellation: None,
@@ -554,6 +581,25 @@ impl McpRuntime {
                 .connections
                 .revoke_retired_ema(&connections);
         }
+        // Configured subscriptions belong to the exact connection and wake policy
+        // the client selected. Revoke them independently of the hosted Apps server.
+        let previous = self.current.load();
+        cancellation.configured.retain(|name, sender| {
+            let retained = previous
+                .config
+                .as_ref()
+                .and_then(|old| configured_event_server(old, name))
+                .zip(configured_event_server(&config, name))
+                .is_some_and(|(old, new)| {
+                    old.key() == new.key()
+                        && old.config().wake_on_event == new.config().wake_on_event
+                        && connections.shares_server_connection(&previous.connections, new.key())
+                });
+            if !retained {
+                sender.send_replace(());
+            }
+            retained && sender.receiver_count() > 0
+        });
         self.current.store(Arc::new(PublishedMcpRuntime {
             startup_input,
             connections,
@@ -1190,22 +1236,38 @@ impl McpRuntime {
     pub(crate) fn latest_connections_for_event_server(
         &self,
         server: &str,
-    ) -> anyhow::Result<(Arc<McpConnectionSet>, watch::Receiver<()>)> {
-        let cancellation = self
+    ) -> anyhow::Result<EventServerBinding> {
+        let mut cancellation = self
             .event_stream_cancellation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cancel_event_streams_on_server_removal = cancellation
-            .cancel_event_streams_on_server_removal
-            .subscribe();
         let current = self.current.load();
+        let connections = Arc::clone(&current.connections);
         if server == CODEX_APPS_MCP_SERVER_NAME {
             ensure_host_owned_apps_registration(&current, server)?;
+            return Ok(EventServerBinding {
+                connections,
+                cancellation: cancellation
+                    .cancel_event_streams_on_server_removal
+                    .subscribe(),
+                wake_on_event: false,
+            });
         }
-        Ok((
-            Arc::clone(&current.connections),
-            cancel_event_streams_on_server_removal,
-        ))
+        let registration = current
+            .config
+            .as_ref()
+            .and_then(|config| configured_event_server(config, server))
+            .filter(|_| connections.contains_server(server))
+            .ok_or_else(|| McpEventsDisabled(server.to_owned()))?;
+        Ok(EventServerBinding {
+            connections,
+            cancellation: cancellation
+                .configured
+                .entry(server.to_owned())
+                .or_insert_with(|| watch::channel(()).0)
+                .subscribe(),
+            wake_on_event: registration.config().wake_on_event,
+        })
     }
 
     pub(crate) fn event_stream_opener(&self) -> anyhow::Result<McpEventStreamOpener> {
@@ -1499,6 +1561,8 @@ mod tests {
             enabled: true,
             required: false,
             startup_readiness: Default::default(),
+            events: false,
+            wake_on_event: false,
             supports_parallel_tool_calls: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
@@ -1514,6 +1578,35 @@ mod tests {
             oauth_resource: None,
             tools: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn event_server_requires_an_enabled_config_registration() {
+        let mut server = stdio_server(DEFAULT_MCP_SERVER_ENVIRONMENT_ID);
+        server.events = true;
+        server.wake_on_event = true;
+        let mut catalog = crate::ResolvedMcpCatalog::builder();
+        catalog.register(crate::McpServerRegistration::from_plugin(
+            "plugin".to_string(),
+            crate::McpPluginAttribution::new("issues@test".to_string(), "issues".to_string()),
+            /*plugin_order*/ 0,
+            server.clone(),
+        ));
+        catalog.register(crate::McpServerRegistration::from_config(
+            "configured".to_string(),
+            server.clone(),
+        ));
+        server.enabled = false;
+        catalog.register(crate::McpServerRegistration::from_config(
+            "disabled".to_string(),
+            server,
+        ));
+        let mut config = crate::mcp::tests::test_mcp_config(Default::default());
+        config.mcp_server_catalog = catalog.build();
+
+        assert!(configured_event_server(&config, "configured").is_some());
+        assert!(configured_event_server(&config, "plugin").is_none());
+        assert!(configured_event_server(&config, "disabled").is_none());
     }
 
     #[tokio::test]

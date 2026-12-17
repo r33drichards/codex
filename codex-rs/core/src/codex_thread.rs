@@ -1929,6 +1929,22 @@ impl CodexThread {
         arguments: serde_json::Value,
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<codex_mcp::McpEventStream> {
+        self.start_mcp_event_stream_for_server(
+            codex_mcp::CODEX_APPS_MCP_SERVER_NAME,
+            name,
+            arguments,
+            meta,
+        )
+        .await
+    }
+
+    pub async fn start_mcp_event_stream_for_server(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        meta: Option<serde_json::Value>,
+    ) -> anyhow::Result<codex_mcp::McpEventStream> {
         let meta = match meta.as_ref() {
             Some(serde_json::Value::Object(meta)) => Some(meta),
             Some(other) => {
@@ -1939,7 +1955,7 @@ impl CodexThread {
         let _ = self.session.services.auth_manager.auth().await;
         self.session.refresh_mcp_if_dirty().await;
         codex_mcp::McpResourceClient::new(Arc::clone(&self.session.services.mcp_runtime))
-            .open_event_stream(name, &arguments, meta)
+            .open_event_stream_for_server(server, name, &arguments, meta)
             .await
     }
 

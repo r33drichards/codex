@@ -4855,6 +4855,11 @@
           "default": null,
           "type": "string"
         },
+        "events": {
+          "default": null,
+          "description": "Allow explicit MCP event subscriptions from App Server clients. Defaults to false.",
+          "type": "boolean"
+        },
         "http_headers": {
           "additionalProperties": {
             "type": "string"
@@ -4952,6 +4957,11 @@
         },
         "url": {
           "type": "string"
+        },
+        "wake_on_event": {
+          "default": null,
+          "description": "Start or steer a turn on subscribed events. Requires events = true. Defaults to false.",
+          "type": "boolean"
         }
       },
       "type": "object"

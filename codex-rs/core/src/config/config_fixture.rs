@@ -142,6 +142,8 @@ pub(super) fn mcp_server(transport: McpServerTransportConfig) -> McpServerConfig
         enabled: true,
         required: false,
         startup_readiness: Default::default(),
+        events: false,
+        wake_on_event: false,
         supports_parallel_tool_calls: false,
         tool_input_schema_max_bytes: None,
         omit_tools_from: None,
