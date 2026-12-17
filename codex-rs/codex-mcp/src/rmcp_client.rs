@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env;
+#[cfg(not(target_os = "wasi"))]
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -85,11 +86,14 @@ use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_rmcp_client::EmaAuthFailure;
 use codex_rmcp_client::EmaTokenSourceError;
+#[cfg(not(target_os = "wasi"))]
 use codex_rmcp_client::ExecutorStdioServerLauncher;
+#[cfg(not(target_os = "wasi"))]
 use codex_rmcp_client::LocalStdioServerLauncher;
 use codex_rmcp_client::McpOAuthRefreshMode;
 use codex_rmcp_client::McpProtocolMode;
 use codex_rmcp_client::RmcpClient;
+#[cfg(not(target_os = "wasi"))]
 use codex_rmcp_client::StdioServerLauncher;
 use codex_rmcp_client::StreamableHttpBearerToken;
 use codex_rmcp_client::StreamableHttpRedirectMode;
@@ -1683,6 +1687,11 @@ pub(crate) async fn make_rmcp_client(
     let McpServerConfig { transport, .. } = config;
 
     match transport {
+        #[cfg(target_os = "wasi")]
+        McpServerTransportConfig::Stdio { .. } => Err(StartupOutcomeError::from(anyhow!(
+            "MCP server `{server_name}` requires a Streamable HTTP URL on WASI. Stdio launch is disabled."
+        ))),
+        #[cfg(not(target_os = "wasi"))]
         McpServerTransportConfig::Stdio {
             command,
             args,

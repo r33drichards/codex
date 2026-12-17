@@ -5,7 +5,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(not(target_os = "wasi"))]
 use codex_utils_image::PromptImageMode;
+#[cfg(not(target_os = "wasi"))]
 use codex_utils_image::load_for_prompt_bytes;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -26,6 +28,7 @@ use crate::permissions::RawFileSystemSandboxEntry;
 use crate::permissions::has_workspace_root_rules;
 use crate::protocol::SandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
+#[cfg(not(target_os = "wasi"))]
 use codex_utils_image::ImageProcessingError;
 use schemars::JsonSchema;
 
@@ -1930,6 +1933,7 @@ fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn local_image_error_placeholder(
     path: &std::path::Path,
     error: impl std::fmt::Display,
@@ -2049,6 +2053,7 @@ pub fn is_closing_media_label(text: &str, media: &ContentItem) -> bool {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn invalid_image_error_placeholder(
     path: &std::path::Path,
     error: impl std::fmt::Display,
@@ -2062,6 +2067,7 @@ fn invalid_image_error_placeholder(
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn unsupported_image_error_placeholder(path: &std::path::Path, mime: &str) -> ContentItem {
     ContentItem::InputText {
         text: format!(
@@ -2072,6 +2078,7 @@ fn unsupported_image_error_placeholder(path: &std::path::Path, mime: &str) -> Co
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub fn local_image_content_items_with_label_number(
     path: &std::path::Path,
     file_bytes: Vec<u8>,

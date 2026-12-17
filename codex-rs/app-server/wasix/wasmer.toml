@@ -1,0 +1,14 @@
+[package]
+version = "0.1.0"
+description = "MCP-only subset of the Codex app-server WebSocket protocol"
+entrypoint = "codex-mcp-wasix"
+
+[[module]]
+name = "codex-mcp-wasix"
+source = "target/wasm32-wasmer-wasi/release/codex-mcp-wasix.wasm"
+abi = "wasi"
+
+[[command]]
+name = "codex-mcp-wasix"
+module = "codex-mcp-wasix"
+runner = "wasi"

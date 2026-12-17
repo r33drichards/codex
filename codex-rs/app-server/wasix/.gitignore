@@ -1,0 +1,4 @@
+/target/
+.env*
+*.webc
+__pycache__/

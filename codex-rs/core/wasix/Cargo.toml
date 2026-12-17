@@ -1,0 +1,22 @@
+# Build the shared turn driver without the native session's platform services.
+[package]
+name = "codex-core"
+edition = "2024"
+version = "0.0.0"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "../src/wasix.rs"
+doctest = false
+
+[dependencies]
+anyhow = "1"
+codex-api = { path = "../../codex-api/wasix" }
+codex-protocol = { path = "../../protocol/wasix" }
+codex-utils-stream-parser = { path = "../../utils/stream-parser" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[workspace]

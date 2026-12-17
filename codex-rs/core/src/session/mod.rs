@@ -254,6 +254,7 @@ use codex_protocol::error::Result as CodexResult;
 #[cfg(test)]
 use codex_protocol::exec_output::StreamOutput;
 
+pub(crate) mod assistant_stream;
 pub(crate) mod async_compaction;
 mod audio_transcript_capture;
 pub(crate) mod file_audio;
@@ -314,8 +315,11 @@ mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
+pub(crate) mod turn_loop;
 mod turn_suspension;
 mod world_state;
+#[cfg(test)]
+use self::assistant_stream::AssistantMessageStreamParsers;
 use self::code_mode_warning::unsupported_code_mode_warning;
 use self::compaction_replacement::CompactedHistoryReplacement;
 pub(crate) use self::compaction_replacement::PrefixCompactionInstallation;
@@ -342,8 +346,6 @@ pub(crate) use self::session::SessionSettingsUpdate;
 pub(crate) use self::step_activation::LiveTurn;
 pub(crate) use self::step_activation::ProposedSettings;
 pub(crate) use self::step_activation::SettingsOutcome;
-#[cfg(test)]
-use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
 use self::turn::RealtimeEventText;
 use self::turn::agent_message_text;

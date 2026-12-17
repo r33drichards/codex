@@ -1,0 +1,12 @@
+[package]
+name = "codex-wasix-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("wasmer"))'] }
+
+[dependencies]
+tokio = { version = "=1.47.0", features = ["process", "signal", "rt-multi-thread", "net", "io-std", "macros"] }
+codex-utils-pty = { path = "../../codex-rs/utils/pty" }

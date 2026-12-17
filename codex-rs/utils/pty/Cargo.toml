@@ -9,8 +9,10 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-portable-pty = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+portable-pty = { workspace = true }
 
 [dev-dependencies]
 codex-utils-cargo-bin = { workspace = true }

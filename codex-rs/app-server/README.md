@@ -844,6 +844,11 @@ switching models. Setting `friendly` or `pragmatic` can replace a previous
 thread's existing instructions or change explicitly supplied base instructions.
 The old `features.personality` flag is ignored.
 
+# WebAssembly on Wasmer
+
+For text turns with remote MCP tools and no local processes, see the
+[WASIX build and Wasmer deployment guide](wasix/README.md).
+
 # MCP server startup
 
 `mcpServer/startupStatus/updated` reports each server's startup state. On

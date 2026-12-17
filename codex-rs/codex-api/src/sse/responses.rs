@@ -7,11 +7,21 @@ use crate::common::SafetyBuffering;
 use crate::common::SafetyBufferingTreatment;
 use crate::error::ApiError;
 use crate::guardian_assessment::parse_guardian_assessment;
+#[cfg(target_os = "wasi")]
+use crate::header_map::CodexHeaderMap;
 use crate::rate_limits::parse_all_rate_limits;
 use crate::safety_buffering::treatment_from_headers;
+#[cfg(not(target_os = "wasi"))]
 use crate::telemetry::SseTelemetry;
+#[cfg(target_os = "wasi")]
+use crate::transport::ByteStream;
+#[cfg(target_os = "wasi")]
+use crate::transport::StreamResponse;
+#[cfg(not(target_os = "wasi"))]
 use codex_client::ByteStream;
+#[cfg(not(target_os = "wasi"))]
 use codex_client::StreamResponse;
+#[cfg(not(target_os = "wasi"))]
 use codex_http_client::CodexHeaderMap;
 use codex_protocol::ResponseUsageMetadata;
 use codex_protocol::error::ResponseIncompleteError;
@@ -29,6 +39,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
+#[cfg(not(target_os = "wasi"))]
 use tokio::time::Instant;
 use tokio::time::timeout;
 use tracing::debug;
@@ -44,7 +55,7 @@ const FINAL_CHUNK_TIMEOUT: Duration = Duration::from_millis(100);
 pub fn spawn_response_stream(
     stream_response: StreamResponse,
     idle_timeout: Duration,
-    telemetry: Option<Arc<dyn SseTelemetry>>,
+    #[cfg(not(target_os = "wasi"))] telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
 ) -> ResponseStream {
     let rate_limit_snapshots = parse_all_rate_limits(&stream_response.headers);
@@ -99,6 +110,7 @@ pub fn spawn_response_stream(
             stream_response.bytes,
             tx_event,
             idle_timeout,
+            #[cfg(not(target_os = "wasi"))]
             telemetry,
             safety_buffering_treatment,
             chunked,
@@ -107,6 +119,7 @@ pub fn spawn_response_stream(
     });
 
     ResponseStream {
+        #[cfg(not(target_os = "wasi"))]
         routing_affinity: None,
         rx_event,
         upstream_request_id,
@@ -633,7 +646,7 @@ async fn process_sse_with_treatment(
     mut body: ByteStream,
     tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
     idle_timeout: Duration,
-    telemetry: Option<Arc<dyn SseTelemetry>>,
+    #[cfg(not(target_os = "wasi"))] telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
     chunked: bool,
 ) {
@@ -641,12 +654,14 @@ async fn process_sse_with_treatment(
     let mut last_server_model: Option<String> = None;
 
     loop {
+        #[cfg(not(target_os = "wasi"))]
         let start = Instant::now();
         let response = tokio::select! {
             biased;
             _ = tx_event.closed() => return,
             response = timeout(idle_timeout, stream.next()) => response,
         };
+        #[cfg(not(target_os = "wasi"))]
         if let Some(t) = telemetry.as_ref() {
             t.on_sse_poll(&response, start.elapsed());
         }
@@ -655,6 +670,7 @@ async fn process_sse_with_treatment(
             Ok(Some(Err(e))) => {
                 debug!("SSE Error: {e:#}");
                 let error = match e {
+                    #[cfg(not(target_os = "wasi"))]
                     eventsource_stream::EventStreamError::Transport(
                         error @ codex_client::TransportError::Policy(_),
                     ) => ApiError::Transport(error),

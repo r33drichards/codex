@@ -17,6 +17,7 @@ use std::process::Stdio as TokioStdio;
 use winapi::um::winbase::CREATE_NO_WINDOW;
 
 use crate::child::Child;
+#[cfg(not(target_os = "wasi"))]
 use crate::child::ChildKind;
 
 /// Relationship between a child and its parent's session and process group.
@@ -52,6 +53,7 @@ pub enum SpawnFallback {
     ReturnError,
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// Cleanup performed when a child handle is dropped before its exit is collected.
 #[derive(Clone, Copy)]
 pub(crate) enum ChildDropPolicy {
@@ -80,6 +82,7 @@ pub struct Command {
     pub(crate) descriptor_policy: DescriptorPolicy,
     pub(crate) fallback: SpawnFallback,
     pub(crate) stdin: ChildStdin,
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) drop_policy: ChildDropPolicy,
     #[cfg(unix)]
     pub(crate) inherited_fds: Vec<std::os::fd::RawFd>,
@@ -113,6 +116,7 @@ impl Command {
             descriptor_policy: DescriptorPolicy::Inherit,
             fallback: SpawnFallback::Compatible,
             stdin: ChildStdin::Piped,
+            #[cfg(not(target_os = "wasi"))]
             drop_policy: ChildDropPolicy::KillAndReap,
             #[cfg(unix)]
             inherited_fds: Vec::new(),
@@ -173,6 +177,7 @@ impl Command {
         self
     }
 
+    #[cfg(not(target_os = "wasi"))]
     /// Choose who owns termination when the child handle is dropped.
     pub(crate) fn drop_policy(&mut self, policy: ChildDropPolicy) -> &mut Self {
         self.drop_policy = policy;
@@ -272,7 +277,13 @@ impl Command {
         Ok(())
     }
 
+    #[cfg(target_os = "wasi")]
+    pub fn spawn(self) -> io::Result<Child> {
+        Err(crate::wasi::unsupported())
+    }
+
     /// Launch with native platform settings and the existing compatibility fallback.
+    #[cfg(not(target_os = "wasi"))]
     pub fn spawn(mut self) -> io::Result<Child> {
         #[cfg(unix)]
         self.validate()?;

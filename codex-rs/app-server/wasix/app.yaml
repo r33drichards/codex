@@ -1,0 +1,5 @@
+kind: wasmer.io/App.v0
+name: codex-mcp-wasix
+package: .
+env:
+  PORT: "8080"

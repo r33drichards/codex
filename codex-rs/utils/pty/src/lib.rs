@@ -8,12 +8,34 @@ pub use child_command::ProcessMode;
 pub use child_command::SpawnFallback;
 #[cfg(target_os = "linux")]
 mod linux_fds;
+#[cfg(not(target_os = "wasi"))]
 pub mod pipe;
+#[cfg(target_os = "wasi")]
+mod wasi;
+#[cfg(target_os = "wasi")]
+pub use wasi::{pipe, pty};
 mod process;
 pub mod process_group;
+#[cfg(not(target_os = "wasi"))]
 pub mod pty;
-pub use pty::ChildFds;
-#[cfg(test)]
+/// Extra descriptors accompanying a process launch.
+#[derive(Clone, Copy)]
+pub enum ChildFds<'a> {
+    /// Existing escalation sockets, with the legacy PTY I/O and status behavior.
+    Inherited(&'a [i32]),
+    /// Launch attachments, including CLOEXEC files, with ordinary PTY behavior.
+    Attached(&'a [i32]),
+}
+
+impl<'a> ChildFds<'a> {
+    pub fn as_slice(self) -> &'a [i32] {
+        match self {
+            Self::Inherited(fds) | Self::Attached(fds) => fds,
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
 mod tests;
 #[cfg(unix)]
 mod unix_io;
