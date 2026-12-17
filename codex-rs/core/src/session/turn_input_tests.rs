@@ -814,6 +814,72 @@ async fn start_only_rejects_empty_user_input_in_plan_mode() {
 }
 
 #[tokio::test]
+async fn mcp_event_can_steer_but_cannot_start_an_idle_plan_turn() {
+    let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings)
+            .collaboration_mode
+            .mode = ModeKind::Plan;
+    }
+    let output: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "function_call_output",
+        "namespace": "mcp",
+        "name": "event",
+        "output": "issue updated",
+    }))
+    .expect("valid standalone MCP output");
+    let request = TurnInputRequest::new(SubmittedTurnInput::ResponseItem(output)).on_start(
+        TurnStartOptions {
+            turn_trigger: Some("mcp_event".to_string()),
+            ..Default::default()
+        },
+    );
+    let idle = handle(
+        &session,
+        request.clone(),
+        TurnInputMode::StartOrSteer,
+        "idle-event".to_string(),
+    )
+    .await
+    .expect("check automatic wake admission");
+    assert_eq!(
+        idle,
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::PlanMode,
+        }
+    );
+    assert!(session.active_turn.lock().await.is_none());
+
+    session
+        .spawn_task(
+            Arc::clone(&turn_context),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let active = handle(
+        &session,
+        request,
+        TurnInputMode::StartOrSteer,
+        "active-event".to_string(),
+    )
+    .await
+    .expect("steer an active turn");
+    assert_eq!(
+        active,
+        TurnInputSubmission::Steered {
+            turn_id: turn_context.sub_id.clone(),
+            root_turn_id: turn_context.sub_id.clone(),
+        }
+    );
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
 async fn start_only_rejects_pending_trigger_turn_without_injecting() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
     {

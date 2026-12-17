@@ -570,6 +570,27 @@ async fn start_or_steer(
                 root_turn_id,
             })
         }
+        Err(NotSubmittedReason::NoActiveTurn)
+            if settings.start_options.turn_trigger.as_deref() == Some("mcp_event")
+                && matches!(input, SubmittedTurnInput::ResponseItem(_))
+                && settings.thread_settings_update.is_none() =>
+        {
+            // MCP subscriptions can steer an active turn, but an idle wake must
+            // pass automatic admission, including the commit-time Plan check.
+            let mut request = TurnInputRequest::new(input)
+                .on_start(settings.start_options)
+                .with_additional_context(additional_context);
+            request.responsesapi_client_metadata = responsesapi_client_metadata;
+            start_if_idle(
+                session,
+                request.into(),
+                submission_id,
+                TurnStartKind::Automatic,
+                /*expected_previous_turn_id*/ None,
+                realtime_admission,
+            )
+            .await
+        }
         Err(NotSubmittedReason::NoActiveTurn) => {
             // MAv1 sends explicit input to spawned agents as part of an existing
             // parent's work. Client RPCs are gated separately by the host.

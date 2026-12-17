@@ -911,8 +911,10 @@ App Server forwards lifecycle and data notifications to the subscribing client
 as `mcpServer/event/stream/notification` with the chosen `subscriptionId`.
 
 With waking enabled, a matching `notifications/events/event` carrying `name`
-and `data` after activation starts an idle turn or steers a running turn that
-accepts input. The model receives a standalone `mcp.event` tool result with the
+and `data` after activation can start an idle turn or steer a running turn that
+accepts input. Idle starts follow Core's automatic turn rules. In Plan mode
+the client can receive an event without starting a new model turn.
+The model receives a standalone `mcp.event` tool result with the
 server, event name, data, and optional event ID and timestamp. Transport
 metadata and subscription arguments stay out of model input. The thread keeps
 its existing approval and sandbox settings. Heartbeats and lifecycle messages
