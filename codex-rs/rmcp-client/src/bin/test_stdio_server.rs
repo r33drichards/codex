@@ -14,9 +14,11 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResult;
 use rmcp::model::ContentBlock;
+use rmcp::model::CustomNotification;
 use rmcp::model::ElicitRequest;
 use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitationSchema;
+use rmcp::model::GetMeta;
 use rmcp::model::Implementation;
 use rmcp::model::InputRequest;
 use rmcp::model::InputRequiredResult;
@@ -33,6 +35,7 @@ use rmcp::model::ResourceContents;
 use rmcp::model::ResourceTemplate;
 use rmcp::model::ServerCapabilities;
 use rmcp::model::ServerConfig;
+use rmcp::model::ServerNotification;
 use rmcp::model::Tool;
 use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
@@ -744,6 +747,48 @@ impl ServerHandler for TestToolServer {
         request: rmcp::model::CustomRequest,
         context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<rmcp::model::CustomResult, McpError> {
+        if request.method == "events/stream" {
+            let name = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| McpError::invalid_params("missing event name", None))?;
+            // Only the last data event is eligible to wake the thread.
+            for (method, params) in [
+                (
+                    "notifications/events/event",
+                    json!({"name": name, "data": "early"}),
+                ),
+                ("notifications/events/active", json!({})),
+                (
+                    "notifications/events/event",
+                    json!({"name": "unrelated", "data": "other"}),
+                ),
+                ("notifications/events/event", json!({"name": name})),
+                (
+                    "notifications/events/event",
+                    json!({
+                        "name": name,
+                        "eventId": "fixture-1",
+                        "data": { "issue": 42 },
+                    }),
+                ),
+                ("notifications/events/heartbeat", json!({})),
+            ] {
+                let mut notification = CustomNotification::new(method, Some(params));
+                notification
+                    .get_meta_mut()
+                    .set_subscription_id(context.id.clone());
+                context
+                    .peer
+                    .send_notification(ServerNotification::CustomNotification(notification))
+                    .await
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            }
+            context.ct.cancelled().await;
+            return Ok(rmcp::model::CustomResult(json!({})));
+        }
         if std::env::var_os(LEASE_EVENTS_FILE_ENV).is_none()
             || !matches!(
                 request.method.as_str(),

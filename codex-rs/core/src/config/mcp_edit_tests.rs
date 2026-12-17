@@ -364,6 +364,8 @@ async fn blocking_replace_mcp_servers_round_trips() -> anyhow::Result<()> {
     servers.insert(
         "stdio".to_string(),
         McpServerConfig {
+            events: true,
+            wake_on_event: true,
             supports_parallel_tool_calls: true,
             enabled_tools: Some(vec!["one".to_string(), "two".to_string()]),
             ..mcp_server(McpServerTransportConfig::Stdio {
@@ -441,6 +443,8 @@ callback_port = 9876
 command = "cmd"
 args = ["--flag"]
 env_vars = ["FOO"]
+events = true
+wake_on_event = true
 supports_parallel_tool_calls = true
 enabled_tools = ["one", "two"]
 

@@ -107,6 +107,7 @@ impl McpEventStreamOpener {
                 McpEventStream::open(
                     client,
                     self.cancellation_receiver.clone(),
+                    /*wake_on_event*/ false,
                     event_name,
                     arguments,
                     request_meta,

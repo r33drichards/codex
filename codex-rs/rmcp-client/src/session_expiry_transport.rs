@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::elicitation_client_service::ElicitationClientService;
+use crate::event_notification_transport::capture_event_notifications;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
 use crate::tool_list_changes::track_tool_list_changes;
 
@@ -109,7 +110,7 @@ where
         service,
         track_tool_list_changes(
             SessionExpiryTransport {
-                inner: transport,
+                inner: capture_event_notifications(transport),
                 session_expired,
                 service_cancellation: service_cancellation.clone(),
             },

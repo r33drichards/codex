@@ -88,7 +88,7 @@ impl Drop for EventNotificationReceiver {
     }
 }
 
-/// Consumes Plugin Runtime event notifications before rmcp can log their payloads.
+/// Routes MCP event notifications to their subscription before rmcp can log their payloads.
 pub(crate) fn capture_event_notifications<T, E, A>(
     transport: T,
 ) -> impl Transport<RoleClient, Error = E> + 'static

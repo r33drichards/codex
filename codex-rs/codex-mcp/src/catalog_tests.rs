@@ -46,6 +46,8 @@ fn server(url: &str) -> McpServerConfig {
         enabled: true,
         required: true,
         startup_readiness: Default::default(),
+        events: false,
+        wake_on_event: false,
         supports_parallel_tool_calls: true,
         tool_input_schema_max_bytes: None,
         omit_tools_from: None,

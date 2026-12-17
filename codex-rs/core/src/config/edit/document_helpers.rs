@@ -124,6 +124,12 @@ pub(super) fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Re
         McpStartupReadiness::Connection => {}
         McpStartupReadiness::Catalog => entry["startup_readiness"] = value("catalog"),
     }
+    if config.events {
+        entry["events"] = value(true);
+    }
+    if config.wake_on_event {
+        entry["wake_on_event"] = value(true);
+    }
     if config.supports_parallel_tool_calls {
         entry["supports_parallel_tool_calls"] = value(true);
     }
