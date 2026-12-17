@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(not(target_os = "wasi"))]
 use crate::events::common::SubagentHookContext;
 
 const GENERATED_DIR: &str = "generated";
@@ -73,6 +74,7 @@ pub(crate) struct SubagentCommandInputFields {
     pub agent_type: Option<String>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl From<Option<&SubagentHookContext>> for SubagentCommandInputFields {
     fn from(value: Option<&SubagentHookContext>) -> Self {
         match value {
@@ -676,6 +678,7 @@ pub(crate) struct InterruptCommandInput {
     pub permission_mode: String,
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub fn write_schema_fixtures(schema_root: &Path) -> anyhow::Result<()> {
     let generated_dir = schema_root.join(GENERATED_DIR);
     ensure_empty_dir(&generated_dir)?;

@@ -1,0 +1,26 @@
+# Share the native in-process hook API without process or shell dependencies.
+[package]
+name = "codex-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+workspace = "../../app-server/wasix"
+
+[lints]
+workspace = true
+
+[lib]
+path = "lib.rs"
+doctest = false
+test = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4.43", features = ["serde"] }
+codex-protocol = { path = "../../protocol/wasix" }
+codex-utils-absolute-path = { path = "../../utils/absolute-path" }
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+schemars = "0.8.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

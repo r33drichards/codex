@@ -1,5 +1,7 @@
 //! Reduced app-server protocol for a single remote MCP server per connection.
 mod mcp;
+mod storage;
+mod thread;
 mod turn;
 use anyhow::{Result, ensure};
 use axum::{
@@ -47,6 +49,10 @@ async fn main() -> Result<()> {
         builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?);
     }
     let client = builder.build()?;
+    let storage = env::var_os("CODEX_STATE_DIR")
+        .map(|dir| storage::Store::new(dir.into()))
+        .transpose()?;
+    let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
@@ -60,7 +66,7 @@ async fn main() -> Result<()> {
                 }
                 ws.max_message_size(256 * 1024)
                     .on_upgrade(move |socket| async move {
-                        let _ = serve(socket, client).await;
+                        let _ = serve(socket, client, storage, hooks).await;
                     })
             }),
         );
@@ -76,12 +82,34 @@ async fn send(ws: &mut WebSocket, v: V) -> Result<()> {
 fn error(id: &V, code: i32, message: &str) -> V {
     json!({"id":id,"error":{"code":code,"message":message}})
 }
-async fn serve(mut ws: WebSocket, client: Client) -> Result<()> {
-    let mut remote = None;
-    let mut session = codex_core::CodexThread::default();
+async fn serve(
+    ws: WebSocket,
+    client: Client,
+    storage: Option<storage::Store>,
+    hooks: codex_hooks::Hooks,
+) -> Result<()> {
     let model = env::var("OPENAI_MODEL").unwrap_or_default();
     let mut thread = None;
-    let mut count = 0;
+    let result = serve_requests(ws, client, storage.as_ref(), &hooks, &model, &mut thread).await;
+    if let Some(thread) = thread {
+        hooks
+            .lifecycle
+            .session(thread.core.id, &model)
+            .end()
+            .await?;
+    }
+    result
+}
+
+async fn serve_requests(
+    mut ws: WebSocket,
+    client: Client,
+    storage: Option<&storage::Store>,
+    hooks: &codex_hooks::Hooks,
+    model: &str,
+    thread: &mut Option<thread::Thread>,
+) -> Result<()> {
+    let mut remote = None;
     while let Some(frame) = ws.recv().await {
         let Message::Text(text) = frame? else {
             continue;
@@ -121,18 +149,40 @@ async fn serve(mut ws: WebSocket, client: Client) -> Result<()> {
             "mcpServerStatus/list" => {
                 json!({"data":[{"name":"remote","tools":m.tools,"resources":[],"resourceTemplates":[],"authStatus":if env::var_os("MCP_TOKEN").is_some(){"bearerToken"}else{"unsupported"}}],"nextCursor":null})
             }
-            "thread/start" => {
+            "thread/resume" if storage.is_none() => {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            }
+            "thread/start" | "thread/resume" => {
                 if thread.is_some() {
                     send(&mut ws, error(id, -32600, "One thread per connection")).await?;
                     continue;
                 }
-                let now = millis() / 1000;
-                let tid = format!("{:032x}", rand::random::<u128>());
-                thread = Some(json!(tid));
-                json!({"thread":{"id":tid,"sessionId":tid,"ephemeral":true,"preview":"","projectId":null,"modelProvider":"openai","createdAt":now,"updatedAt":now,"status":{"type":"idle"},"cwd":"/","cliVersion":"0.1.0","source":"appServer","turns":[]},"model":model,"modelProvider":"openai","cwd":"/","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly"}})
+                let resume = method == "thread/resume";
+                match thread::Thread::open(resume, params, storage, model, hooks.clone()).await {
+                    Ok((opened, response)) => {
+                        *thread = Some(opened);
+                        response
+                    }
+                    Err(_) => {
+                        let failure = if resume {
+                            error(
+                                id,
+                                -32602,
+                                "Unknown thread or unsupported resume parameters",
+                            )
+                        } else {
+                            error(id, -32000, "Unable to create thread")
+                        };
+                        send(&mut ws, failure).await?;
+                        continue;
+                    }
+                }
             }
             "turn/start" | "mcpServer/tool/call"
-                if thread.as_ref() != Some(&params["threadId"]) =>
+                if thread
+                    .as_ref()
+                    .is_none_or(|t| params["threadId"] != t.core.id.to_string()) =>
             {
                 send(&mut ws, error(id, -32602, "Unknown thread")).await?;
                 continue;
@@ -174,19 +224,20 @@ async fn serve(mut ws: WebSocket, client: Client) -> Result<()> {
                 };
                 let provider = codex_core::ModelClient {
                     http: client.clone(),
-                    model: model.clone(),
+                    model: model.to_owned(),
                     api_key,
                     endpoint,
                 };
-                count += 1;
+                let Some(active) = thread.as_mut() else {
+                    continue;
+                };
                 turn::run(
                     &mut ws,
-                    &mut session,
+                    active,
                     &provider,
                     m,
                     input,
                     &params["threadId"],
-                    count.to_string(),
                     id,
                 )
                 .await?;

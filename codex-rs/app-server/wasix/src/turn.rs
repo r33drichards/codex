@@ -1,9 +1,10 @@
 //! Pump the shared core turn and the WebSocket on the same task. Dropping the
 //! future on disconnect or interrupt also discards the staged history.
+use crate::thread::Thread;
 use crate::{error, mcp::Mcp, millis, send};
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
-use codex_core::{CodexThread, ModelClient, TurnEvent};
+use codex_core::{ModelClient, TurnEvent};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -71,15 +72,17 @@ impl ActiveTurn<'_> {
 
 pub async fn run(
     ws: &mut WebSocket,
-    thread: &mut CodexThread,
+    thread: &mut Thread,
     model: &ModelClient,
     remote: &mut Mcp,
     input: Vec<String>,
     thread_id: &Value,
-    turn_id: String,
     request_id: &Value,
 ) -> Result<()> {
-    let mut turn = json!({"id":turn_id,"items":[],"status":"inProgress"});
+    // Attempts on different sockets must remain distinguishable even when
+    // only one succeeds in publishing the next storage revision.
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let mut turn = json!({"id":turn_id,"items":[],"status":"inProgress","startedAt":millis()/1000});
     send(ws, json!({"id":request_id,"result":{"turn":turn}})).await?;
     send(
         ws,
@@ -87,13 +90,13 @@ pub async fn run(
     )
     .await?;
     let mut active = ActiveTurn {
-        id: turn_id,
+        id: turn_id.clone(),
         thread_id,
         items: vec![],
     };
     let (tx, mut events) = mpsc::channel(16);
     let result = {
-        let running = thread.run_turn(model, remote, input, tx);
+        let running = thread.core.stage_turn(&turn_id, model, remote, input, tx);
         tokio::pin!(running);
         loop {
             tokio::select! {
@@ -113,9 +116,27 @@ pub async fn run(
         active.notify(ws, event).await?;
     }
     turn["items"] = Value::Array(active.items);
+    turn["completedAt"] = json!(millis() / 1000);
     turn["status"] = match result {
-        None => json!("interrupted"),
-        Some(Ok(())) => json!("completed"),
+        None => {
+            thread
+                .core
+                .hooks
+                .lifecycle
+                .session(thread.core.id, &model.model)
+                .interrupt(&turn_id)
+                .await?;
+            json!("interrupted")
+        }
+        Some(Ok(staged)) => {
+            turn["status"] = json!("completed");
+            if thread.commit(staged, &turn).await.is_ok() {
+                json!("completed")
+            } else {
+                turn["error"] = json!({"message":"Turn could not be committed. Reconnect and verify thread state before retrying."});
+                json!("failed")
+            }
+        }
         Some(Err(_)) => {
             // Transport errors may carry upstream URLs or sensitive response text.
             turn["error"] = json!({"message":"Unable to complete the model turn"});

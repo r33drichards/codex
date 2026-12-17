@@ -2,10 +2,14 @@
 # Native HTTP transports and local image conversion are unavailable on WASIX.
 [package]
 name = "codex-protocol"
-edition = "2024"
-version = "0.0.0"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
+workspace = "../../app-server/wasix"
+
+[lints]
+workspace = true
 
 [lib]
 path = "../src/lib.rs"
@@ -49,5 +53,3 @@ tracing = "0.1.44"
 ts-rs = { version = "11", features = ["uuid-impl", "serde-json-impl", "no-serde-warnings"] }
 uuid = { version = "1", features = ["serde", "v7", "v4"] }
 wildmatch = "2.6.1"
-
-[workspace]
