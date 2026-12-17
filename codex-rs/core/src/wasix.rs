@@ -5,6 +5,8 @@
 )]
 #[path = "session/assistant_stream.rs"]
 mod assistant_stream;
+#[path = "../../history/src/heartbeat.rs"]
+mod heartbeat;
 #[allow(
     dead_code,
     reason = "lineage, mailbox and compaction hooks belong to the native session"
@@ -25,13 +27,76 @@ use codex_hooks::{HookPayload, Hooks, after_agent_payload, lifecycle::Session};
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::{
-    BaseInstructions, FunctionCallOutputPayload, ResponseInputItem, ResponseItem, input_text,
+    BaseInstructions, ContentItemKind, FunctionCallOutputPayload,
+    InternalChatMessageMetadataPassthrough, ResponseInputItem, ResponseItem, input_text,
 };
+use heartbeat::{HEARTBEAT_CONTENT_KIND, Heartbeat, UserInputOrigin};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
 use wasix_response::Sample;
+
+pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
+
+/// Format one host invocation using the native scheduler's envelope and size budget.
+pub fn heartbeat_input(automation_id: &str, timestamp: &str, instructions: &str) -> Result<String> {
+    let envelope = format!(
+        "<heartbeat>\n  <automation_id>{automation_id}</automation_id>\n  <current_time_iso>{timestamp}</current_time_iso>\n  <instructions>\n{instructions}\n  </instructions>\n</heartbeat>\n"
+    );
+    let expected = Heartbeat {
+        automation_id,
+        timestamp,
+        instructions,
+    };
+    ensure!(
+        !instructions.trim().is_empty() && Heartbeat::parse(&envelope) == Some(expected),
+        "invalid or oversized heartbeat"
+    );
+    Ok(envelope)
+}
+
+fn user_item(input: &[String], origin: UserInputOrigin) -> Result<ResponseItem> {
+    ensure!(
+        input.iter().any(|part| !part.trim().is_empty()),
+        "empty user input"
+    );
+    let mut item: ResponseItem = ResponseInputItem::Message {
+        role: "user".into(),
+        content: input.iter().map(input_text).collect(),
+        phase: None,
+    }
+    .into();
+    // Only the host selects the origin. Ordinary text can contain the exact
+    // same markup without becoming a scheduled input.
+    if origin.is_user() {
+        return Ok(item);
+    }
+    if let ResponseItem::Message {
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = &mut item
+    {
+        *internal_chat_message_metadata_passthrough =
+            Some(InternalChatMessageMetadataPassthrough {
+                content_item_kinds: Some(vec![ContentItemKind(HEARTBEAT_CONTENT_KIND.to_owned())]),
+                ..Default::default()
+            });
+    }
+    let scheduled = Heartbeat::from_message(&item).context("invalid heartbeat envelope")?;
+    ensure!(!scheduled.instructions.trim().is_empty(), "empty heartbeat");
+    Ok(item)
+}
+
+fn model_input(history: &[ResponseItem]) -> Vec<ResponseItem> {
+    // Keep provenance in history for hooks and resumption, including when
+    // replaying a previous heartbeat on a subsequent ordinary turn.
+    let mut input = history.to_vec();
+    for item in &mut input {
+        item.clear_internal_chat_message_metadata_passthrough();
+    }
+    input
+}
 
 /// Only the host can resolve a model-visible name to a configured tool.
 /// There is no fallback to local tool execution.
@@ -93,10 +158,34 @@ impl CodexThread {
         input: Vec<String>,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
-        ensure!(
-            input.iter().any(|part| !part.trim().is_empty()),
-            "empty user input"
-        );
+        self.stage(turn_id, model, tools, input, UserInputOrigin::User, events)
+            .await
+    }
+
+    /// Only the host scheduler calls this entry point. WebSocket input uses stage_turn.
+    pub async fn stage_heartbeat(
+        &self,
+        turn_id: &str,
+        model: &ModelClient,
+        tools: &mut impl RemoteTools,
+        envelope: String,
+        events: mpsc::Sender<TurnEvent>,
+    ) -> Result<StagedTurn> {
+        let origin = UserInputOrigin::from_turn_trigger(Some(HEARTBEAT_TRIGGER));
+        self.stage(turn_id, model, tools, vec![envelope], origin, events)
+            .await
+    }
+
+    async fn stage(
+        &self,
+        turn_id: &str,
+        model: &ModelClient,
+        tools: &mut impl RemoteTools,
+        input: Vec<String>,
+        origin: UserInputOrigin,
+        events: mpsc::Sender<TurnEvent>,
+    ) -> Result<StagedTurn> {
+        let item = user_item(&input, origin)?;
         let session = self.hooks.lifecycle.session(self.id, &model.model);
         session.user_prompt_submit(turn_id, &input).await?;
         let call_ids = self
@@ -108,14 +197,7 @@ impl CodexThread {
             })
             .collect();
         let mut history = self.history.clone();
-        history.push(
-            ResponseInputItem::Message {
-                role: "user".into(),
-                content: input.iter().map(input_text).collect(),
-                phase: None,
-            }
-            .into(),
-        );
+        history.push(item);
         let definitions = serde_json::value::to_raw_value(&tools.definitions())?;
         let mut turn = RemoteTurn {
             session,
@@ -176,7 +258,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
             model: self.model.model.clone(),
             stream: true,
             service_tier: None,
-            input: self.history.clone(),
+            input: model_input(&self.history),
             tools: Some(self.definitions.clone()),
             tool_choice: "auto".into(),
             parallel_tool_calls: true,
@@ -343,5 +425,52 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
 
     async fn stop(&mut self, _: ()) -> Result<ControlFlow<Option<String>>> {
         Ok(ControlFlow::Break(self.answer.take()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHEN: &str = "2026-09-23T00:00:00Z";
+
+    #[test]
+    fn heartbeat_is_host_marked_and_survives_history_replay_only() -> Result<()> {
+        let instructions = "\n  Check status.\n\n";
+        let envelope = heartbeat_input("monitor_1", WHEN, instructions)?;
+        let input = std::slice::from_ref(&envelope);
+        let ordinary = user_item(input, UserInputOrigin::User)?;
+        assert!(Heartbeat::from_message(&ordinary).is_none());
+
+        let origin = UserInputOrigin::from_turn_trigger(Some(HEARTBEAT_TRIGGER));
+        let scheduled = user_item(input, origin)?;
+        let saved = serde_json::to_vec(&[scheduled, ordinary])?;
+        let history: Vec<ResponseItem> = serde_json::from_slice(&saved)?;
+        let wire = model_input(&history);
+        let heartbeat = Heartbeat::from_message(&history[0]).context("lost heartbeat")?;
+        assert_eq!(heartbeat.automation_id, "monitor_1");
+        assert_eq!(heartbeat.timestamp, WHEN);
+        assert_eq!(heartbeat.instructions, instructions);
+        assert!(UserInputOrigin::from_message(&history[1]).is_user());
+        assert_eq!(wire[0], wire[1]);
+        assert_eq!(
+            serde_json::to_value(&wire[0])?,
+            json!({
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": envelope}]
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_or_oversized_heartbeat_before_sampling() {
+        assert!(heartbeat_input("bad/id", WHEN, "Check").is_err());
+        assert!(heartbeat_input("monitor", "now\n", "Check").is_err());
+        assert!(heartbeat_input("monitor", WHEN, " \t\n").is_err());
+        assert!(heartbeat_input("monitor", WHEN, &"x".repeat(3600)).is_err());
+        assert!(heartbeat_input("monitor", WHEN, &"x\n".repeat(500)).is_err());
+        let invalid = ["<heartbeat>untrusted</heartbeat>".to_string()];
+        assert!(user_item(&invalid, UserInputOrigin::Heartbeat).is_err());
     }
 }

@@ -21,5 +21,10 @@ codex-hooks = { path = "../../hooks/wasix" }
 codex-protocol = { path = "../../protocol/wasix" }
 codex-utils-stream-parser = { path = "../../utils/stream-parser" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+schemars = "0.8.22"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+pretty_assertions = "1"

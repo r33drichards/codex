@@ -1,0 +1,430 @@
+//! Wasmer supplies the clock tick. Every other decision comes from the durable
+//! schedule for an authenticated thread, including which occurrence to claim.
+use crate::storage::{Store, directory, positive_id, read_record};
+use crate::{mcp::Mcp, model_client, recurrence, thread::Thread, turn};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, SecondsFormat, Utc};
+use codex_core::heartbeat_input;
+use codex_hooks::Hooks;
+use codex_protocol::ThreadId;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+use tokio::time::{Duration, Instant, timeout_at};
+
+const TICK_BUDGET: Duration = Duration::from_secs(180);
+const CLAIM_SECONDS: i64 = 300;
+const MAX_RUNS_PER_TICK: usize = 8;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Schedule {
+    thread_id: ThreadId,
+    instructions: String,
+    rrule: String,
+    #[serde(default = "minute")]
+    start_at: i64,
+    #[serde(default = "enabled")]
+    enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn minute() -> i64 {
+    Utc::now().timestamp().div_euclid(60) * 60
+}
+
+fn timestamp(seconds: i64) -> Result<String> {
+    ensure!((0..=253402300799).contains(&seconds), "invalid UTC time");
+    Ok(DateTime::from_timestamp(seconds, 0)
+        .context("invalid timestamp")?
+        .to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+enum Status {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Run {
+    due_at: i64,
+    claimed_at: i64,
+    turn_id: String,
+    status: Status,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    schedule: Option<Schedule>,
+    // Keep the watermark even on deletion, so recreating a schedule cannot
+    // execute the same occurrence twice after a tool has already run.
+    last_run: Option<Run>,
+}
+
+impl State {
+    fn busy(&self, now: i64) -> bool {
+        self.last_run.as_ref().is_some_and(|run| {
+            run.status == Status::Running && now < run.claimed_at.saturating_add(CLAIM_SECONDS)
+        })
+    }
+
+    fn due(&self, now: i64) -> Result<Option<i64>> {
+        let Some(schedule) = self.schedule.as_ref().filter(|s| s.enabled) else {
+            return Ok(None);
+        };
+        if self.busy(now) {
+            return Ok(None);
+        }
+        let due = recurrence::latest(&schedule.rrule, schedule.start_at, now.div_euclid(60) * 60)?;
+        Ok(due.filter(|due| self.last_run.as_ref().is_none_or(|run| *due > run.due_at)))
+    }
+
+    fn response(&self) -> Value {
+        let mut heartbeat = json!(self.schedule);
+        if self.schedule.is_some() {
+            heartbeat["lastRun"] = json!(self.last_run);
+        }
+        json!({"heartbeat":heartbeat})
+    }
+}
+
+/// The same atomic directory publication as thread storage orders concurrent
+/// schedule edits, cancellations, run claims and outcomes across Edge instances.
+struct Journal {
+    path: PathBuf,
+    revision: usize,
+    state: State,
+}
+
+impl Journal {
+    fn open(store: &Store, id: ThreadId) -> Result<Self> {
+        let path = store.heartbeat_root().join(id.to_string());
+        let mut revision = 0;
+        if path.try_exists()? {
+            directory(&path)?;
+            for entry in fs::read_dir(&path)? {
+                let name = entry?.file_name();
+                revision = revision.max(positive_id(name.to_str().context("invalid revision")?)?);
+            }
+        }
+        let state: State = if revision == 0 {
+            State::default()
+        } else {
+            let bytes = read_record(&path.join(revision.to_string()), 32 * 1024)?;
+            serde_json::from_slice(&bytes)?
+        };
+        ensure!(
+            state.schedule.as_ref().is_none_or(|s| s.thread_id == id),
+            "misplaced schedule"
+        );
+        Ok(Self {
+            path,
+            revision,
+            state,
+        })
+    }
+
+    /// A losing writer must reload before changing anything or calling tools.
+    fn publish(&mut self, store: &Store) -> Result<bool> {
+        if self.revision == 0 {
+            fs::create_dir_all(&self.path)?;
+            directory(&self.path)?;
+        }
+        let next = self.path.join((self.revision + 1).to_string());
+        if let Err(err) = store.publish(&next, &serde_json::to_vec(&self.state)?) {
+            if next.try_exists()? {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        self.revision += 1;
+        Ok(true)
+    }
+}
+
+pub fn check_interactive(store: &Store, thread: &Thread) -> Result<()> {
+    let journal = Journal::open(store, thread.core.id)?;
+    if journal.revision != 0 {
+        ensure!(
+            !journal.state.busy(Utc::now().timestamp()),
+            "heartbeat active"
+        );
+        thread.check_writable()?;
+    }
+    Ok(())
+}
+
+pub fn manage(store: &Store, id: ThreadId, method: &str, params: &Value) -> Result<Value> {
+    let mut journal = Journal::open(store, id)?;
+    if method != "heartbeat/set" {
+        ensure!(params == &json!({"threadId":id}), "invalid parameters");
+    }
+    if method == "heartbeat/get" {
+        return Ok(journal.state.response());
+    }
+    ensure!(
+        !journal.state.busy(Utc::now().timestamp()),
+        "run in progress"
+    );
+    journal.state.schedule = match method {
+        "heartbeat/set" => {
+            let schedule: Schedule = serde_json::from_value(params.clone())?;
+            ensure!(
+                schedule.thread_id == id && schedule.start_at % 60 == 0,
+                "invalid start"
+            );
+            recurrence::validate(&schedule.rrule)?;
+            heartbeat_input(
+                &id.to_string(),
+                &timestamp(schedule.start_at)?,
+                &schedule.instructions,
+            )?;
+            Some(schedule)
+        }
+        "heartbeat/delete" => None,
+        _ => anyhow::bail!("unknown method"),
+    };
+    ensure!(journal.publish(store)?, "schedule changed");
+    Ok(journal.state.response())
+}
+
+#[derive(Clone)]
+pub struct Scheduler {
+    store: Store,
+    client: Client,
+    hooks: Hooks,
+}
+
+impl Scheduler {
+    pub fn new(store: Store, client: Client, hooks: Hooks) -> Result<Self> {
+        let root = store.heartbeat_root();
+        fs::create_dir_all(&root)?;
+        directory(&root)?;
+        Ok(Self {
+            store,
+            client,
+            hooks,
+        })
+    }
+
+    pub async fn tick(&self) -> Result<()> {
+        let deadline = Instant::now() + TICK_BUDGET;
+        let store = self.store.clone();
+        let now = Utc::now().timestamp();
+        let (mut due, mut failed) =
+            tokio::task::spawn_blocking(move || scan(&store, now, deadline)).await??;
+        // Give threads that have waited longest a chance before frequent jobs.
+        due.sort_by_key(|(_, journal)| journal.state.last_run.as_ref().map(|run| run.claimed_at));
+        for (due_at, mut journal) in due.into_iter().take(MAX_RUNS_PER_TICK) {
+            if Instant::now() + Duration::from_secs(5) >= deadline {
+                failed = true;
+                break;
+            }
+            if self.run(&mut journal, due_at, deadline).await.is_err() {
+                failed = true;
+            }
+        }
+        ensure!(!failed, "heartbeat scan or run failed");
+        Ok(())
+    }
+
+    async fn run(&self, journal: &mut Journal, due_at: i64, deadline: Instant) -> Result<()> {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let claimed_at = Utc::now().timestamp();
+        journal.state.last_run = Some(Run {
+            due_at,
+            claimed_at,
+            turn_id: turn_id.clone(),
+            status: Status::Running,
+        });
+        if !journal.publish(&self.store)? {
+            return Ok(());
+        }
+        let task = journal
+            .state
+            .schedule
+            .as_ref()
+            .context("missing schedule")?;
+        let work = self.invoke(task, &turn_id, claimed_at);
+        let success = matches!(timeout_at(deadline, work).await, Ok(Ok(())));
+        let run = journal.state.last_run.as_mut().context("missing claim")?;
+        run.status = if success {
+            Status::Completed
+        } else {
+            Status::Failed
+        };
+        ensure!(journal.publish(&self.store)?, "stale claim");
+        ensure!(success, "heartbeat failed");
+        Ok(())
+    }
+
+    async fn invoke(&self, task: &Schedule, turn_id: &str, now: i64) -> Result<()> {
+        let envelope = heartbeat_input(
+            &task.thread_id.to_string(),
+            &timestamp(now)?,
+            &task.instructions,
+        )?;
+        let model = model_client(&self.client, &std::env::var("OPENAI_MODEL")?)?;
+        let mut remote = Mcp::open(self.client.clone()).await?;
+        let (mut thread, _) = Thread::open(
+            true,
+            &json!({"threadId":task.thread_id, "excludeTurns":true}),
+            Some(&self.store),
+            &model.model,
+            self.hooks.clone(),
+        )
+        .await?;
+        let result = match thread.check_writable() {
+            Ok(()) => turn::heartbeat(&mut thread, &model, &mut remote, turn_id, envelope).await,
+            Err(error) => Err(error),
+        };
+        // A teardown callback cannot roll back a turn already committed to storage.
+        let _ = self
+            .hooks
+            .lifecycle
+            .session(task.thread_id, &model.model)
+            .end()
+            .await;
+        result
+    }
+}
+
+fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal)>, bool)> {
+    let mut due = Vec::new();
+    let mut failed = false;
+    for entry in fs::read_dir(store.heartbeat_root())? {
+        if Instant::now() >= deadline {
+            failed = true;
+            break;
+        }
+        let result = (|| -> Result<()> {
+            let name = entry?.file_name();
+            let name = name.to_str().context("invalid schedule name")?;
+            let id = ThreadId::from_string(name)?;
+            ensure!(id.to_string() == name, "noncanonical thread ID");
+            let mut journal = Journal::open(store, id)?;
+            // A crash between committing the thread and writing the outcome
+            // leaves an uncertain claim. Reconcile it without replaying tools.
+            if !journal.state.busy(now)
+                && let Some(run) = &mut journal.state.last_run
+                && run.status == Status::Running
+            {
+                run.status = if store
+                    .load(id)?
+                    .turns
+                    .iter()
+                    .any(|turn| turn["id"] == run.turn_id)
+                {
+                    Status::Completed
+                } else {
+                    Status::Failed
+                };
+                if !journal.publish(store)? {
+                    return Ok(());
+                }
+            }
+            if let Some(at) = journal.state.due(now)? {
+                due.push((at, journal));
+            }
+            Ok(())
+        })();
+        failed |= result.is_err();
+    }
+    Ok((due, failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::{completed, messages, with_store};
+
+    fn set(id: ThreadId) -> Value {
+        json!({"threadId":id,"instructions":"check status","rrule":"FREQ=DAILY","startAt":60})
+    }
+
+    #[test]
+    fn cancelling_after_scan_wins_against_a_stale_claim() -> Result<()> {
+        with_store(|store, id| {
+            manage(store, id, "heartbeat/set", &set(id))?;
+            let mut stale = Journal::open(store, id)?;
+            assert_eq!(stale.state.due(60)?, Some(60));
+            manage(store, id, "heartbeat/delete", &json!({"threadId":id}))?;
+            assert!(!stale.publish(store)?);
+            assert!(Journal::open(store, id)?.state.schedule.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn abandoned_claim_is_never_replayed_even_after_recreation() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            manage(store, id, "heartbeat/set", &set(id))?;
+            let mut journal = Journal::open(store, id)?;
+            journal.state.last_run = Some(Run {
+                due_at: 60,
+                claimed_at: 61,
+                turn_id: uuid::Uuid::new_v4().to_string(),
+                status: Status::Running,
+            });
+            assert!(journal.publish(store)?);
+            let deadline = Instant::now() + TICK_BUDGET;
+            assert!(scan(store, 60 + CLAIM_SECONDS, deadline)?.0.is_empty());
+            assert!(scan(store, 61 + CLAIM_SECONDS, deadline)?.0.is_empty());
+            let journal = Journal::open(store, id)?;
+            assert_eq!(journal.state.last_run.unwrap().status, Status::Failed);
+            manage(store, id, "heartbeat/delete", &json!({"threadId":id}))?;
+            manage(store, id, "heartbeat/set", &set(id))?;
+            let state = Journal::open(store, id)?.state;
+            assert_eq!(state.due(600)?, None);
+            assert_eq!(state.due(60 + 86400)?, Some(60 + 86400));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn committed_turn_reconciles_after_crash_before_acknowledgement() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            manage(store, id, "heartbeat/set", &set(id))?;
+            let mut journal = Journal::open(store, id)?;
+            let turn = completed(123);
+            journal.state.last_run = Some(Run {
+                due_at: 60,
+                claimed_at: 60,
+                turn_id: turn["id"].as_str().unwrap().to_owned(),
+                status: Status::Running,
+            });
+            assert!(journal.publish(store)?);
+            store.append(id, 0, &messages()?, &turn)?;
+            let (due, failed) = scan(store, 60 + CLAIM_SECONDS, Instant::now() + TICK_BUDGET)?;
+            assert!(!failed && due.is_empty());
+            let state = Journal::open(store, id)?.state;
+            assert_eq!(state.last_run.unwrap().status, Status::Completed);
+            assert!(store.check_writable(id, 0, 0).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn invalid_entry_does_not_starve_another_thread() -> Result<()> {
+        with_store(|store, id| {
+            manage(store, id, "heartbeat/set", &set(id))?;
+            fs::create_dir(store.heartbeat_root().join("invalid"))?;
+            let (due, failed) = scan(store, 60, Instant::now() + TICK_BUDGET)?;
+            assert!(failed);
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].0, 60);
+            Ok(())
+        })
+    }
+}

@@ -1,5 +1,7 @@
 //! Reduced app-server protocol for a single remote MCP server per connection.
 mod mcp;
+mod recurrence;
+mod scheduler;
 mod storage;
 mod thread;
 mod turn;
@@ -9,7 +11,7 @@ use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use mcp::Mcp;
 use reqwest::Client;
@@ -53,28 +55,78 @@ async fn main() -> Result<()> {
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;
     let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route(
-            "/",
-            get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
-                if headers
-                    .get("authorization")
-                    .is_none_or(|x| x.as_bytes() != format!("Bearer {auth}").as_bytes())
-                {
-                    return StatusCode::UNAUTHORIZED.into_response();
+    let mut app = Router::new().route("/health", get(|| async { "ok" }));
+    // The Edge job can only request a scan. Neither the clock nor the
+    // instructions are accepted from the HTTP caller.
+    let heartbeat_enabled = env::var_os("CODEX_HEARTBEAT_TOKEN").is_some();
+    if heartbeat_enabled {
+        let token = env::var("CODEX_HEARTBEAT_TOKEN")?;
+        ensure!(
+            token.len() >= 32 && token != auth && !token.chars().any(char::is_whitespace),
+            "configure a distinct private CODEX_HEARTBEAT_TOKEN"
+        );
+        let scheduler = scheduler::Scheduler::new(
+            storage
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("heartbeats require storage"))?,
+            client.clone(),
+            hooks.clone(),
+        )?;
+        app = app.route(
+            "/internal/heartbeat",
+            post(move |headers: HeaderMap| async move {
+                if !authorized(&headers, &token) {
+                    return StatusCode::UNAUTHORIZED;
                 }
-                ws.max_message_size(256 * 1024)
-                    .on_upgrade(move |socket| async move {
-                        let _ = serve(socket, client, storage, hooks).await;
-                    })
+                match scheduler.tick().await {
+                    Ok(()) => StatusCode::OK,
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                }
             }),
         );
+    }
+    let app = app.route(
+        "/",
+        get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
+            if !authorized(&headers, &auth) {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            ws.max_message_size(256 * 1024)
+                .on_upgrade(move |socket| async move {
+                    let _ = serve(socket, client, storage, hooks).await;
+                })
+        }),
+    );
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     println!("Ready on {port}");
     axum::serve(listener, app).await?;
     Ok(())
 }
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get("authorization")
+        .is_some_and(|value| value.as_bytes() == format!("Bearer {token}").as_bytes())
+}
+
+fn model_client(client: &Client, model: &str) -> Result<codex_core::ModelClient> {
+    let api_key = env::var("OPENAI_API_KEY")?;
+    ensure!(
+        !model.is_empty() && !api_key.is_empty(),
+        "model not configured"
+    );
+    let endpoint = if env::var_os("RESPONSES_URL").is_some() {
+        mcp::endpoint("RESPONSES_URL")?
+    } else {
+        "https://api.openai.com/v1/responses".parse()?
+    };
+    Ok(codex_core::ModelClient {
+        http: client.clone(),
+        model: model.to_owned(),
+        api_key,
+        endpoint,
+    })
+}
+
 async fn send(ws: &mut WebSocket, v: V) -> Result<()> {
     ws.send(Message::Text(v.to_string().into())).await?;
     Ok(())
@@ -110,6 +162,7 @@ async fn serve_requests(
     thread: &mut Option<thread::Thread>,
 ) -> Result<()> {
     let mut remote = None;
+    let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     while let Some(frame) = ws.recv().await {
         let Message::Text(text) = frame? else {
             continue;
@@ -179,6 +232,30 @@ async fn serve_requests(
                     }
                 }
             }
+            "heartbeat/set" | "heartbeat/get" | "heartbeat/delete" => {
+                let Some(store) = heartbeat_store else {
+                    send(&mut ws, error(id, -32601, "Heartbeats disabled")).await?;
+                    continue;
+                };
+                let Some(active) = thread
+                    .as_ref()
+                    .filter(|t| t.is_durable() && params["threadId"] == t.core.id.to_string())
+                else {
+                    send(&mut ws, error(id, -32602, "Open the durable thread first")).await?;
+                    continue;
+                };
+                match scheduler::manage(store, active.core.id, method, params) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        send(
+                            &mut ws,
+                            error(id, -32602, "Invalid heartbeat or schedule busy"),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            }
             "turn/start" | "mcpServer/tool/call"
                 if thread
                     .as_ref()
@@ -205,32 +282,33 @@ async fn serve_requests(
                 }
             }
             "turn/start" => {
-                let Ok(api_key) = env::var("OPENAI_API_KEY") else {
+                let Ok(provider) = model_client(&client, model) else {
                     send(&mut ws, error(id, -32000, "Model not configured")).await?;
                     continue;
                 };
-                if model.is_empty() || api_key.is_empty() {
-                    send(&mut ws, error(id, -32000, "Model not configured")).await?;
-                    continue;
-                }
                 let Some(input) = turn::text_input(&params["input"]) else {
                     send(&mut ws, error(id, -32602, "Nonempty text input required")).await?;
                     continue;
                 };
-                let endpoint = if env::var_os("RESPONSES_URL").is_some() {
-                    mcp::endpoint("RESPONSES_URL")?
-                } else {
-                    "https://api.openai.com/v1/responses".parse()?
-                };
-                let provider = codex_core::ModelClient {
-                    http: client.clone(),
-                    model: model.to_owned(),
-                    api_key,
-                    endpoint,
-                };
                 let Some(active) = thread.as_mut() else {
                     continue;
                 };
+                // A background turn can advance a connected client's history.
+                if let Some(store) = heartbeat_store
+                    && active.is_durable()
+                    && scheduler::check_interactive(store, active).is_err()
+                {
+                    send(
+                        &mut ws,
+                        error(
+                            id,
+                            -32000,
+                            "Heartbeat active or thread changed. Reconnect and resume.",
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
                 turn::run(
                     &mut ws,
                     active,

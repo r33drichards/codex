@@ -53,6 +53,17 @@ pub fn configured_hooks(trace: bool) -> Hooks {
 }
 
 impl Thread {
+    pub fn is_durable(&self) -> bool {
+        self.store.is_some()
+    }
+
+    pub fn check_writable(&self) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.check_writable(self.core.id, self.revision, self.core.history_len())?;
+        }
+        Ok(())
+    }
+
     pub async fn open(
         resume: bool,
         params: &Value,

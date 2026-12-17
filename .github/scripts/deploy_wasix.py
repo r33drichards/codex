@@ -54,14 +54,16 @@ def wait_for_version(version, timeout=180):
 def validate_config(config):
     # Removing or renaming a volume can destroy it, even when staging a release.
     if (
-        config.get("app_id") != APP_ID
+        not isinstance(config, dict)
+        or config.get("app_id") != APP_ID
         or config.get("name") != APP_NAME
         or config.get("owner") != "r33drichards"
     ):
         raise RuntimeError("Unexpected Wasmer app")
-    env = config["env"]
+    env = config.get("env")
     if (
-        config.get("volumes") != [{"name": "threads", "mount": "/data"}]
+        not isinstance(env, dict)
+        or config.get("volumes") != [{"name": "threads", "mount": "/data"}]
         or config.get("locality") != {"regions": ["fr-roub1"]}
         or env.get("CODEX_STATE_DIR") != "/data"
     ):
@@ -75,6 +77,35 @@ def validate_config(config):
         raise RuntimeError("Unexpected persistence fixture")
 
 
+def heartbeat_job(token=None):
+    fetch = {
+        "path": "/internal/heartbeat",
+        "method": "POST",
+        "expect": {"status_codes": [200]},
+    }
+    if token is not None:
+        fetch["headers"] = [{"name": "Authorization", "value": f"Bearer {token}"}]
+    return {
+        "name": "heartbeat",
+        "trigger": "1m",
+        "retries": 0,
+        "timeout": "240s",
+        "action": {"fetch": fetch},
+    }
+
+
+def candidate_manifest():
+    config = yaml.safe_load(MANIFEST.read_text())
+    validate_config(config)
+    private_keys = {"APP_TOKEN", "CODEX_HEARTBEAT_TOKEN"}
+    if config.get("package") != "." or private_keys.intersection(config["env"]):
+        raise RuntimeError("Expected local package and separate runtime tokens")
+    # Compare canonical YAML so false and 0, for example, cannot compare equal.
+    if yaml.safe_dump(config.get("jobs")) != yaml.safe_dump([heartbeat_job()]):
+        raise RuntimeError("Unexpected heartbeat job configuration")
+    return config
+
+
 def wasmer(*args):
     # Both streams can include private app configuration. Never log them.
     result = subprocess.run(
@@ -84,45 +115,83 @@ def wasmer(*args):
 
 
 def active_release():
-    app = json.loads(wasmer("app", "get", APP_ID, "--format", "json"))
-    if app["id"] != APP_ID or app["url"].rstrip("/") != LIVE_URL:
-        raise RuntimeError("Unexpected Wasmer app")
-    release = app["active_version"]
-    version = release["id"]
-    if not re.fullmatch(r"dav_[A-Za-z0-9]+", version):
-        raise RuntimeError("Unexpected Wasmer version ID")
-    # Preserve this test app's existing bearer. It is separate from the
-    # deployment credential and the read-only demo's GitHub secret.
+    raw = wasmer("app", "get", APP_ID, "--format", "json")
     try:
+        app = json.loads(raw)
+        release = app["active_version"]
+        version = release["id"]
         config = yaml.safe_load(release["user_yaml_config"])
-    except yaml.YAMLError:
+    except Exception:
+        # A parser diagnostic can include the source line with a private header.
         raise RuntimeError("Invalid active app configuration") from None
+    if app.get("id") != APP_ID or app.get("url") not in (LIVE_URL, LIVE_URL + "/"):
+        raise RuntimeError("Unexpected Wasmer app")
+    if not isinstance(version, str) or not re.fullmatch(r"dav_[A-Za-z0-9]+", version):
+        raise RuntimeError("Unexpected Wasmer version ID")
+    # The previous version may predate the scheduled job.
     validate_config(config)
     token = config["env"].get("APP_TOKEN", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token) or token == os.environ["WASMER_TOKEN"]:
+    if (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)
+        or token == os.environ["WASMER_TOKEN"]
+    ):
         raise RuntimeError("Expected a dedicated durable app bearer")
-    return version, token
+    return version, token, config["env"].get("CODEX_HEARTBEAT_TOKEN")
 
 
-def stage(token):
-    # A distinct generation forces a new version even on a rerun of the same WASM.
-    with tempfile.TemporaryDirectory() as directory:
+def stage(manifest, token, previous_heartbeat):
+    heartbeat = secrets.token_hex(32)
+    if heartbeat in (token, previous_heartbeat, os.environ["WASMER_TOKEN"]):
+        raise RuntimeError("Expected a fresh, dedicated heartbeat token")
+    # Build a fresh job to avoid sharing YAML aliases with other manifest fields.
+    rendered = {**manifest, "jobs": [heartbeat_job(heartbeat)]}
+    # Wasmer resolves package "." relative to the manifest and may rewrite it.
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        tempfile.NamedTemporaryFile(
+            mode="w", dir=MANIFEST.parent, prefix=".heartbeat-", suffix=".yaml", encoding="utf-8"
+        ) as private_manifest,
+    ):
+        yaml.safe_dump(rendered, private_manifest, sort_keys=False, width=120)
+        private_manifest.flush()
         env_file = Path(directory) / "runtime.env"
+        env_file.touch(mode=0o600)
         env_file.write_text(
-            f"APP_TOKEN={token}\nSTORAGE_SMOKE_GENERATION={secrets.token_hex(16)}\n",
+            f"APP_TOKEN={token}\nCODEX_HEARTBEAT_TOKEN={heartbeat}\n"
+            f"STORAGE_SMOKE_GENERATION={secrets.token_hex(16)}\n",
             encoding="ascii",
         )
-        release = json.loads(wasmer(
-            "deploy", "--path", str(MANIFEST), "--non-interactive", "--no-default",
+        raw = wasmer(
+            "deploy", "--path", private_manifest.name, "--non-interactive", "--no-default",
             "--no-wait", "--no-persist-id", "--quiet", "--format", "json",
             "--env-file", str(env_file),
-        ))
+        )
+    try:
+        release = json.loads(raw)
+    except ValueError:
+        raise RuntimeError("Invalid Wasmer deployment response") from None
     if release["app"]["id"] != APP_ID:
         raise RuntimeError("Wasmer staged an unexpected app")
     version = release["id"]
     if not re.fullmatch(r"dav_[A-Za-z0-9]+", version):
         raise RuntimeError("Unexpected staged version ID")
-    return version
+    return version, heartbeat
+
+
+def verify_heartbeat(version, heartbeat):
+    """Exercise the installed HTTP handler using the job's exact request."""
+    fetch = heartbeat_job(heartbeat)["action"]["fetch"]
+    request = Request(LIVE_URL + fetch["path"], data=b"", method=fetch["method"])
+    for header in fetch["headers"]:
+        request.add_unredirected_header(header["name"], header["value"])
+    try:
+        with build_opener(NoRedirect).open(request, timeout=240) as response:
+            if response.status == 200 and response.headers.get("X-Edge-App-Version-Id") == version:
+                return
+    except (URLError, TimeoutError, ConnectionError):
+        pass
+    raise RuntimeError("Live heartbeat check failed")
 
 
 def activate(version):
@@ -133,17 +202,13 @@ def activate(version):
 def main():
     if not os.environ.get("WASMER_TOKEN"):
         raise RuntimeError("Configure WASMER_TOKEN in the wasmer-edge environment")
-    manifest = yaml.safe_load(MANIFEST.read_text())
-    validate_config(manifest)
-    if manifest.get("package") != "." or "APP_TOKEN" in manifest["env"]:
-        raise RuntimeError("Expected local package and separate app bearer")
-
-    previous, token = active_release()
+    manifest = candidate_manifest()
+    previous, token, previous_heartbeat = active_release()
     wait_for_version(previous)
     state = wasix_persistence.seed(LIVE_URL, previous, token)
     print(f"Verified durable write, reconnect and ephemeral rejection on {previous}")
 
-    version = stage(token)
+    version, heartbeat = stage(manifest, token, previous_heartbeat)
     if version == previous or active_release()[0] != previous:
         raise RuntimeError("Expected a new staged version and an unchanged live version")
 
@@ -152,12 +217,13 @@ def main():
     print(f"Activating {version} over {previous}")
     try:
         activate(version)
+        verify_heartbeat(version, heartbeat)
         wasix_persistence.check(LIVE_URL, version, token, state)
     except Exception:
         print(f"Rollout failed. Restoring {previous}")
         activate(previous)
         raise
-    print(f"Passed {previous} → {version} recall, concurrent commit and excludeTurns checks")
+    print(f"Passed {previous} → {version} heartbeat, recall, concurrent commit and excludeTurns checks")
 
 
 if __name__ == "__main__":
