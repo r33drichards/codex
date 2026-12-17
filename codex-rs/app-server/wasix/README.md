@@ -1,10 +1,11 @@
 # Codex on Wasmer with remote MCP tools
 
 The WASIX app server runs text turns inside WebAssembly. Connect a client over
-WebSocket. The server sends inference requests to the OpenAI Responses API,
-discovers tools from one remote MCP server over Streamable HTTP, runs allowed
-calls in order and passes the results back to the model. Model weights and
-the MCP server run elsewhere.
+WebSocket. For model turns, use a Responses API key or
+[sign in with ChatGPT](CHATGPT.md). The server discovers tools from one
+remote MCP server over Streamable HTTP, runs allowed calls in order and
+passes the results back to the model. Model weights and the MCP server run
+elsewhere.
 
 ## What the port shares with native Codex
 
@@ -15,13 +16,12 @@ the MCP server run elsewhere.
   handling, streamed assistant text parsing, MCP tool naming and tool output
   conversion. WASIX-specific manifests select the needed modules from
   `codex-core`, `codex-api` and `codex-protocol`. The WASIX app has its own lockfile.
-- The WebSocket adapter implements the methods below. There is no terminal,
-  local command execution, local file tool, stdio MCP, OAuth flow,
-  multi-agent service or automatic compaction. The host can run
+- The [feature table](FEATURES.md) compares the WebSocket adapter with the
+  native App Server. WASIX omits the terminal, local command and file tools,
+  stdio MCP, MCP OAuth, multi-agent service and automatic compaction. The host can run
   [in-process Codex hooks](#in-process-hooks) and optionally
   [persist threads on a Wasmer volume](DURABILITY.md) and
   [schedule native heartbeats](HEARTBEATS.md).
-  The full desktop and CLI protocol is outside this target.
 
 ## Build and verify
 
@@ -56,7 +56,8 @@ interruption, hook order and recovery. The resume test launches separate
 Wasmer processes over a shared temporary volume and verifies the public turns
 and full model context after restart. The heartbeat test races two Wasmer
 processes and checks that a scheduled turn survives reconnects. These tests
-use local fixtures.
+use local fixtures. The [ChatGPT login test](test_chatgpt.py) uses a
+[separate loopback example](CHATGPT.md#test-without-a-chatgpt-account).
 
 To inspect the linked dependencies and Tokio features, run
 `cargo +wasix tree --locked --target wasm32-wasmer-wasi -e features`.
@@ -64,31 +65,42 @@ To inspect the linked dependencies and Tokio features, run
 ## Configuration
 
 Use a private environment file for local testing. Never commit credentials.
-The process reads the following variables at runtime.
+Every deployment needs its own `APP_TOKEN` and an `MCP_URL`. Tool discovery
+and direct calls work without a model. For model turns, set `OPENAI_MODEL`
+and choose one authentication method.
+
+- For the default **API key** mode, set `OPENAI_API_KEY`. If you override
+  `RESPONSES_URL`, the configured endpoint receives this key.
+- For **[ChatGPT device-code login](CHATGPT.md)**, use a private, single-tenant
+  deployment. Set `CODEX_CHATGPT_LOGIN=1` and unset `OIDC_ISSUER`,
+  `OPENAI_API_KEY` and `RESPONSES_URL`. Even empty values prevent startup.
+  Anyone with `APP_TOKEN` can use and manage the shared ChatGPT login.
+  ChatGPT requests ignore `HTTPS_PROXY` and `EXTRA_CA_CERT_PEM`.
 
 | Variable | Purpose |
 | --- | --- |
 | CODEX_STATE_DIR | Optional absolute path to an existing, private, writable volume mount. Leave unset for ephemeral sessions |
+| CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
+| CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
-| APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets |
-| OIDC_ISSUER | Optional OIDC issuer URL (e.g. a Keycloak realm). When set, incoming WebSockets may instead present a JWT from that issuer; signature, issuer and expiry are validated against the issuer's JWKS. Any valid token from the realm is accepted |
+| APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets. Keep it distinct from all other secrets |
+| OIDC_ISSUER | Optional issuer URL for WebSocket authentication outside ChatGPT mode. The server validates JWT signature, issuer and expiry and accepts any valid token from the realm |
 | MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
 | MCP_TOOLS | Comma-separated exact tool names. Empty allows no tools |
-| OPENAI_API_KEY | Required for model turns only |
-| OPENAI_MODEL | Responses API model for text turns |
-| RESPONSES_URL | Optional full endpoint override for a trusted provider. Receives the model API key |
-| HTTPS_PROXY | Optional HTTPS egress proxy URL for managed networks |
-| EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for both upstream services |
+| OPENAI_API_KEY | Responses API key for model turns in the default mode |
+| OPENAI_MODEL | Required model name for interactive and scheduled turns |
+| RESPONSES_URL | Optional full Responses API endpoint for API-key turns |
+| HTTPS_PROXY | Optional HTTPS egress proxy for MCP, OIDC and API-key requests |
+| EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for MCP, OIDC and API-key requests |
 | PORT | Defaults to 9000 locally. app.yaml sets 8080 for Edge |
 
-Prefer OIDC_ISSUER where clients can obtain tokens: identity, expiry and
-revocation live in the identity provider instead of a shared secret.
-APP_TOKEN remains as a fallback. Use a distinct APP_TOKEN for a single trusted client. Anyone with it can
-spend model credits and call allowed tools directly. Tools run automatically
-without interactive approval. Start with read-only tools. The read-only
-sandbox field describes local execution only. Remote tools retain their own
+With `OIDC_ISSUER` enabled, `APP_TOKEN` remains a valid fallback. All
+authenticated clients can spend model credits and call allowed tools
+directly. Tools run automatically without interactive approval. Start with
+read-only tools. The read-only sandbox field describes local execution
+only. Remote tools retain their own
 permissions. The model provider receives prompts, tool schemas and results.
 The MCP server receives tool arguments. Only configure trusted endpoints.
 
@@ -114,8 +126,10 @@ Send one JSON object per text frame, waiting for each response in sequence.
 {"id":3,"method":"thread/start","params":{}}
 ```
 
-Use result.thread.id from request 3 in the following calls. Replace echo
-with a configured tool and provide its expected arguments.
+In ChatGPT mode, [complete sign-in](CHATGPT.md) after `initialize` and
+before the first `turn/start`. Use `result.thread.id` from request 3 in
+the following calls. Replace `echo` with a configured tool and provide
+its expected arguments.
 
 ```jsonl
 {"id":4,"method":"mcpServer/tool/call","params":{"threadId":"THREAD_ID","server":"remote","tool":"echo","arguments":{"text":"hello"}}}
@@ -164,8 +178,10 @@ model settings. Each app token represents one trusted tenant.
 
 The volume holds one immutable record per accepted turn, including the raw
 model items, encrypted reasoning when provided, tool arguments, outputs
-and the public turn. Transport credentials are excluded. Prompts and tool
-content may themselves contain secrets. There is no automatic pruning.
+and the public turn. Thread records exclude transport credentials. ChatGPT
+mode stores the encrypted account record separately on the same volume.
+Prompts and tool content may themselves contain secrets. There is no
+automatic pruning.
 Each thread is limited to 1,024 committed turns, 32,768 model items and
 16 MiB of turn records in addition to the model request limit above.
 A storage error or a conflicting revision fails the turn before local

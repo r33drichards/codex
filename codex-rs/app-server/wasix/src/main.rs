@@ -1,5 +1,7 @@
-//! Reduced app-server protocol for a single remote MCP server per connection.
+// Reduced app-server protocol for a single remote MCP server per connection.
+mod account;
 mod mcp;
+mod model;
 mod oidc;
 mod recurrence;
 mod scheduler;
@@ -19,6 +21,7 @@ use axum::{
     routing::{get, post},
 };
 use mcp::Mcp;
+use model::Provider;
 use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
@@ -63,6 +66,7 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|issuer| !issuer.is_empty())
         .map(|issuer| std::sync::Arc::new(oidc::Oidc::new(issuer, client.clone())));
+    let provider = Provider::new(client)?;
     let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
     let mut app = Router::new().route("/health", get(|| async { "ok" }));
     // The Edge job can only request a scan. Neither the clock nor the
@@ -78,7 +82,7 @@ async fn main() -> Result<()> {
             storage
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("heartbeats require storage"))?,
-            client.clone(),
+            provider.clone(),
             hooks.clone(),
         )?;
         app = app.route(
@@ -124,7 +128,7 @@ async fn main() -> Result<()> {
             }
             ws.max_message_size(256 * 1024)
                 .on_upgrade(move |socket| async move {
-                    let _ = serve(socket, client, storage, hooks).await;
+                    let _ = serve(socket, provider, storage, hooks).await;
                 })
         }),
     );
@@ -139,25 +143,6 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
         .is_some_and(|value| value.as_bytes() == format!("Bearer {token}").as_bytes())
 }
 
-fn model_client(client: &Client, model: &str) -> Result<codex_core::ModelClient> {
-    let api_key = env::var("OPENAI_API_KEY")?;
-    ensure!(
-        !model.is_empty() && !api_key.is_empty(),
-        "model not configured"
-    );
-    let endpoint = if env::var_os("RESPONSES_URL").is_some() {
-        mcp::endpoint("RESPONSES_URL")?
-    } else {
-        "https://api.openai.com/v1/responses".parse()?
-    };
-    Ok(codex_core::ModelClient {
-        http: client.clone(),
-        model: model.to_owned(),
-        api_key,
-        endpoint,
-    })
-}
-
 async fn send(ws: &mut WebSocket, v: V) -> Result<()> {
     ws.send(Message::Text(v.to_string().into())).await?;
     Ok(())
@@ -167,17 +152,16 @@ fn error(id: &V, code: i32, message: &str) -> V {
 }
 async fn serve(
     ws: WebSocket,
-    client: Client,
+    provider: Provider,
     storage: Option<storage::Store>,
     hooks: codex_hooks::Hooks,
 ) -> Result<()> {
-    let model = env::var("OPENAI_MODEL").unwrap_or_default();
     let mut thread = None;
-    let result = serve_requests(ws, client, storage.as_ref(), &hooks, &model, &mut thread).await;
+    let result = serve_requests(ws, &provider, storage.as_ref(), &hooks, &mut thread).await;
     if let Some(thread) = thread {
         hooks
             .lifecycle
-            .session(thread.core.id, &model)
+            .session(thread.core.id, &provider.model)
             .end()
             .await?;
     }
@@ -186,15 +170,23 @@ async fn serve(
 
 async fn serve_requests(
     mut ws: WebSocket,
-    client: Client,
+    provider: &Provider,
     storage: Option<&storage::Store>,
     hooks: &codex_hooks::Hooks,
-    model: &str,
     thread: &mut Option<thread::Thread>,
 ) -> Result<()> {
+    let mut login = account::LoginFlow::default();
     let mut remote = None;
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
-    while let Some(frame) = ws.recv().await {
+    loop {
+        let frame = tokio::select! {
+            notices = login.completion(), if login.pending() => {
+                for notice in notices { send(&mut ws,notice).await?; }
+                continue;
+            }
+            frame = ws.recv() => frame,
+        };
+        let Some(frame) = frame else { break };
         let Message::Text(text) = frame? else {
             continue;
         };
@@ -210,7 +202,7 @@ async fn serve_requests(
                 send(&mut ws, error(id, -32600, "Already initialized")).await?;
                 continue;
             }
-            match Mcp::open(client.clone()).await {
+            match Mcp::open(provider.http.clone()).await {
                 Ok(m) => {
                     remote = Some(m);
                     send(&mut ws,json!({"id":id,"result":{"userAgent":"codex-mcp-wasix/0.1","codexHome":"/","platformFamily":"wasm","platformOs":"wasi"}})).await?;
@@ -229,6 +221,14 @@ async fn serve_requests(
             send(&mut ws, error(id, -32600, "Initialize first")).await?;
             continue;
         };
+        if let Some(account) = &provider.account
+            && method.starts_with("account/")
+        {
+            for message in login.request(account, id, method, params).await {
+                send(&mut ws, message).await?;
+            }
+            continue;
+        }
         let reply = match method {
             "mcpServerStatus/list" => {
                 json!({"data":[{"name":"remote","tools":m.tools,"resources":[],"resourceTemplates":[],"authStatus":if env::var_os("MCP_TOKEN").is_some(){"bearerToken"}else{"unsupported"}}],"nextCursor":null})
@@ -243,7 +243,9 @@ async fn serve_requests(
                     continue;
                 }
                 let resume = method == "thread/resume";
-                match thread::Thread::open(resume, params, storage, model, hooks.clone()).await {
+                match thread::Thread::open(resume, params, storage, &provider.model, hooks.clone())
+                    .await
+                {
                     Ok((opened, response)) => {
                         *thread = Some(opened);
                         response
@@ -313,8 +315,13 @@ async fn serve_requests(
                 }
             }
             "turn/start" => {
-                let Ok(provider) = model_client(&client, model) else {
-                    send(&mut ws, error(id, -32000, "Model not configured")).await?;
+                let Ok(model) = provider.client().await else {
+                    let message = if provider.account.is_some() {
+                        "ChatGPT sign-in required or account unavailable"
+                    } else {
+                        "Model not configured"
+                    };
+                    send(&mut ws, error(id, -32000, message)).await?;
                     continue;
                 };
                 let Some(input) = turn::text_input(&params["input"]) else {
@@ -340,16 +347,7 @@ async fn serve_requests(
                     .await?;
                     continue;
                 }
-                turn::run(
-                    &mut ws,
-                    active,
-                    &provider,
-                    m,
-                    input,
-                    &params["threadId"],
-                    id,
-                )
-                .await?;
+                turn::run(&mut ws, active, &model, m, input, &params["threadId"], id).await?;
                 continue;
             }
             _ => {

@@ -358,6 +358,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "base64ct",
  "chrono",
  "codex-api",
@@ -367,6 +368,7 @@ dependencies = [
  "codex-utils-stream-parser",
  "pretty_assertions",
  "reqwest",
+ "ring",
  "rsa",
  "schemars 0.8.22",
  "serde",
@@ -374,6 +376,7 @@ dependencies = [
  "sha1",
  "sha2",
  "signature",
+ "thiserror",
  "tokio",
  "uuid",
 ]

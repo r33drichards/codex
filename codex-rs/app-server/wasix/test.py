@@ -434,7 +434,7 @@ def fixture():
 
 
 @contextmanager
-def host(server, volume=None, *, hook_trace=None, heartbeat_token=None):
+def host(server, volume=None, *, hook_trace=None, heartbeat_token=None, chatgpt_key=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -444,11 +444,17 @@ def host(server, volume=None, *, hook_trace=None, heartbeat_token=None):
         "MCP_URL": base + "/mcp",
         "MCP_TOOLS": "echo",
         "MCP_TOKEN": "mcp-test",
-        "OPENAI_API_KEY": "model-test",
         "OPENAI_MODEL": "fixture",
-        "RESPONSES_URL": base + "/responses",
         "PORT": str(port),
     }
+    if chatgpt_key is None:
+        env["OPENAI_API_KEY"] = "model-test"
+        env["RESPONSES_URL"] = base + "/responses"
+    else:
+        env["CODEX_CHATGPT_LOGIN"] = "1"
+        if chatgpt_key:
+            env["CODEX_CHATGPT_AUTH_KEY"] = chatgpt_key
+        env["CODEX_TEST_CHATGPT_ORIGIN"] = base
     binary = os.environ.get("WASM", "target/wasm32-wasmer-wasi/debug/codex-mcp-wasix.wasm")
     args = ["wasmer", "run", "--net"]
     if volume is not None:

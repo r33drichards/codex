@@ -1,0 +1,351 @@
+//! Managed ChatGPT credentials. Only the pinned OAuth transport supplies tokens.
+//! Parsed claims supply display/routing information, never WebSocket authorization.
+
+use super::transport::{RefreshError, Route, TokenReply};
+use super::{Account, State};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
+use codex_core::{ResponseFuture, ResponsesTransport};
+use codex_protocol::account::PlanType;
+use reqwest::{Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[allow(
+    dead_code,
+    reason = "only the native claim and expiry parsers are needed on WASIX"
+)]
+#[path = "../../../../login/src/token_data.rs"]
+mod token_data;
+use token_data::{parse_chatgpt_jwt_claims, parse_jwt_expiration};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Login {
+    generation: Uuid,
+    pub(super) revision: Uuid,
+    owner: [u8; 32],
+    pub(super) account_id: String,
+    user_id: Option<String>,
+    email: Option<String>,
+    plan: PlanType,
+    pub(super) access_token: String,
+    pub(super) refresh_token: String,
+    expiry: Option<i64>,
+    rotated_at: i64,
+}
+
+impl Login {
+    pub(super) fn from_tokens(reply: TokenReply, old: Option<&Login>) -> Result<Self> {
+        let (account_id, user_id, email, plan) = if let Some(id) = &reply.id_token {
+            let claims = parse_chatgpt_jwt_claims(id)?;
+            ensure!(
+                !claims.chatgpt_account_is_fedramp,
+                "unsupported account routing"
+            );
+            let account = claims
+                .chatgpt_account_id
+                .filter(|id| !id.trim().is_empty())
+                .context("missing workspace")?;
+            let user = claims.chatgpt_user_id.filter(|id| !id.trim().is_empty());
+            let plan = claims
+                .chatgpt_plan_type
+                .map(PlanType::from)
+                .unwrap_or(PlanType::Unknown);
+            (
+                account,
+                user,
+                claims.email.filter(|v| !v.trim().is_empty()),
+                plan,
+            )
+        } else {
+            let login = old.context("missing ID token")?;
+            (
+                login.account_id.clone(),
+                login.user_id.clone(),
+                login.email.clone(),
+                login.plan,
+            )
+        };
+        // Bind existing history and background schedules to the original principal.
+        let principal = user_id
+            .as_ref()
+            .or(email.as_ref())
+            .context("missing account owner")?;
+        let owner = Sha256::digest(serde_json::to_vec(&(&account_id, principal))?).into();
+        ensure!(
+            old.is_none_or(|login| login.owner == owner),
+            "account changed"
+        );
+        let refresh_token = reply
+            .refresh_token
+            .or_else(|| old.map(|login| login.refresh_token.clone()))
+            .context("missing refresh token")?;
+        ensure!(
+            !refresh_token.is_empty() && !reply.access_token.is_empty(),
+            "empty token"
+        );
+        let now = Utc::now().timestamp();
+        let expiry = parse_jwt_expiration(&reply.access_token)
+            .ok()
+            .flatten()
+            .map(|e| e.timestamp())
+            .or_else(|| now.checked_add(i64::try_from(reply.expires_in?).ok()?));
+        Ok(Self {
+            generation: old.map_or_else(Uuid::new_v4, |login| login.generation),
+            revision: Uuid::new_v4(),
+            owner,
+            account_id,
+            user_id,
+            email,
+            plan,
+            access_token: reply.access_token,
+            refresh_token,
+            expiry,
+            rotated_at: now,
+        })
+    }
+
+    fn refresh_reason(&self) -> Option<&'static str> {
+        let now = Utc::now().timestamp();
+        match self.expiry {
+            Some(exp) if exp <= now + 300 => Some("proactive_expiry"),
+            None if self.rotated_at + 8 * 86400 <= now => Some("scheduled"),
+            _ => None,
+        }
+    }
+}
+
+impl State {
+    pub(super) fn install(&mut self, login: Login) -> Result<()> {
+        ensure!(
+            self.owner.is_none_or(|owner| owner == login.owner),
+            "different account"
+        );
+        self.owner = Some(login.owner);
+        self.active = Some(login);
+        self.pending = None;
+        Ok(())
+    }
+}
+
+pub(crate) struct Session {
+    account: Arc<Account>,
+    generation: Uuid,
+}
+
+enum Refresh {
+    IfDue,
+    Forced,
+    Rejected(String),
+}
+
+impl Account {
+    pub(crate) async fn session(self: &Arc<Self>) -> Result<Session> {
+        let guard = self.vault.lock().await?;
+        let login = guard.state.active.as_ref().context("signed out")?;
+        Ok(Session {
+            account: self.clone(),
+            generation: login.generation,
+        })
+    }
+
+    // Dropping the caller on interrupt, disconnect or heartbeat timeout must
+    // not discard a rotated refresh token between exchange and publication.
+    async fn login(
+        self: &Arc<Self>,
+        mut generation: Option<Uuid>,
+        mut refresh: Refresh,
+    ) -> Result<Option<(Login, Route)>> {
+        loop {
+            let retry = matches!(refresh, Refresh::IfDue);
+            let account = Arc::clone(self);
+            let next =
+                tokio::spawn(async move { account.rotate_if_needed(generation, refresh).await })
+                    .await??;
+            let Some(login) = next else { return Ok(None) };
+            if let Some(route) = self.transport.route(&login).await? {
+                return Ok(Some((login, route)));
+            }
+            ensure!(retry, "account unavailable");
+            generation = Some(login.generation);
+            refresh = Refresh::Rejected(login.access_token);
+        }
+    }
+
+    // Serialize rotation with logout, including across Edge instances. A waiting
+    // 401 retry must use a token already rotated by another caller.
+    async fn rotate_if_needed(
+        &self,
+        generation: Option<Uuid>,
+        refresh: Refresh,
+    ) -> Result<Option<Login>> {
+        let mut guard = self.vault.lock().await?;
+        let Some(login) = &guard.state.active else {
+            return Ok(None);
+        };
+        ensure!(
+            generation.is_none_or(|id| id == login.generation),
+            "login replaced"
+        );
+        let reason = match refresh {
+            Refresh::IfDue => login.refresh_reason(),
+            Refresh::Forced => Some("forced"),
+            Refresh::Rejected(rejected) => {
+                (rejected == login.access_token).then_some("unauthorized_recovery")
+            }
+        };
+        if let Some(reason) = reason {
+            match self.transport.refresh(&login.refresh_token, reason).await {
+                Ok(reply) => {
+                    let next = Login::from_tokens(reply, Some(login))?;
+                    guard.state.install(next)?;
+                }
+                Err(RefreshError::Invalid) => guard.state.active = None,
+                Err(RefreshError::Transient) => bail!("unable to refresh ChatGPT authorization"),
+            }
+            guard.save()?;
+        }
+        Ok(guard.state.active.take())
+    }
+
+    pub(super) async fn read(self: &Arc<Self>, force: bool) -> Result<Value> {
+        let login = self
+            .login(
+                None,
+                if force {
+                    Refresh::Forced
+                } else {
+                    Refresh::IfDue
+                },
+            )
+            .await?
+            .map(|(login, _)| login);
+        let account = login.as_ref().map(|l| {
+            json!({
+                "type":"chatgpt", "email":l.email, "planType":l.plan, "workspaceName":null
+            })
+        });
+        Ok(
+            json!({"account":account,"userId":login.and_then(|l| l.user_id),"requiresOpenaiAuth":true}),
+        )
+    }
+}
+
+pub(super) fn updated(login: Option<&Login>) -> Value {
+    json!({"method":"account/updated","params":{
+        "authMode":login.map(|_| "chatgpt"),"planType":login.map(|l| l.plan),"reason":null
+    }})
+}
+
+impl Session {
+    async fn post(&self, prompt: &Value, login: &Login, route: Route) -> Result<Response> {
+        // Discovery can take seconds. A logout or rotation on another socket
+        // during that request must take effect before we submit a new prompt.
+        ensure!(
+            self.account
+                .vault
+                .lock()
+                .await?
+                .state
+                .active
+                .as_ref()
+                .is_some_and(|current| current.revision == login.revision),
+            "login changed"
+        );
+        let mut request = self
+            .account
+            .http
+            .post(self.account.transport.responses_url())
+            .bearer_auth(&login.access_token)
+            .header("ChatGPT-Account-ID", &login.account_id)
+            .header("originator", "codex_cli_rs")
+            .header("Accept", "text/event-stream");
+        if let Some(header) = route.header {
+            request = request.header("X-OpenAI-Account-Routing-Override", header);
+        }
+        Ok(request.json(prompt).send().await?)
+    }
+}
+
+impl ResponsesTransport for Session {
+    fn send(&self, prompt: Value) -> ResponseFuture<'_> {
+        Box::pin(async move {
+            let generation = Some(self.generation);
+            let (login, route) = self
+                .account
+                .login(generation, Refresh::IfDue)
+                .await?
+                .context("signed out")?;
+            let response = self.post(&prompt, &login, route).await?;
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return Ok(response);
+            }
+            drop(response);
+            let (refreshed, route) = self
+                .account
+                .login(generation, Refresh::Rejected(login.access_token))
+                .await?
+                .context("signed out")?;
+            self.post(&prompt, &refreshed, route).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    fn grant(user: &str, workspace: &str) -> TokenReply {
+        let claims = json!({"https://api.openai.com/auth": {
+            "chatgpt_user_id": user, "chatgpt_account_id": workspace
+        }});
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        TokenReply {
+            id_token: Some(format!("e30.{payload}.c2ln")),
+            access_token: "first".into(),
+            refresh_token: Some("fixture".into()),
+            expires_in: Some(30),
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_owner_and_optional_fields() -> Result<()> {
+        let login = Login::from_tokens(grant("user", "workspace"), None)?;
+        assert_eq!(login.refresh_reason(), Some("proactive_expiry"));
+        let next = Login::from_tokens(
+            TokenReply {
+                id_token: None,
+                access_token: "second".into(),
+                refresh_token: None,
+                expires_in: Some(3600),
+            },
+            Some(&login),
+        )?;
+        assert_eq!(next.refresh_reason(), None);
+        assert_eq!(next.owner, login.owner);
+        assert_eq!(next.generation, login.generation);
+        assert_ne!(next.revision, login.revision);
+        assert_eq!(next.refresh_token, login.refresh_token);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_owner_changes_even_after_logout() -> Result<()> {
+        let login = Login::from_tokens(grant("user", "workspace"), None)?;
+        let mut state = State::default();
+        state.install(login.clone())?;
+        state.active = None;
+        for (user, workspace) in [("other", "workspace"), ("user", "other")] {
+            assert!(Login::from_tokens(grant(user, workspace), Some(&login)).is_err());
+            let other = Login::from_tokens(grant(user, workspace), None)?;
+            assert!(state.install(other).is_err());
+        }
+        state.install(Login::from_tokens(grant("user", "workspace"), None)?)?;
+        assert_ne!(state.active.as_ref().unwrap().generation, login.generation);
+        Ok(())
+    }
+}

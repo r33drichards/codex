@@ -31,7 +31,7 @@ use codex_protocol::models::{
     InternalChatMessageMetadataPassthrough, ResponseInputItem, ResponseItem, input_text,
 };
 use heartbeat::{HEARTBEAT_CONTENT_KIND, Heartbeat, UserInputOrigin};
-use reqwest::{Client, Url};
+use reqwest::Response;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
@@ -114,10 +114,16 @@ pub enum TurnEvent {
 
 /// The model and destination are supplied by the server, never a WebSocket request.
 pub struct ModelClient {
-    pub http: Client,
-    pub endpoint: Url,
     pub model: String,
-    pub api_key: String,
+    pub transport: Box<dyn ResponsesTransport>,
+}
+
+pub type ResponseFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send + 'a>>;
+
+/// A transport may refresh authorization on a rejected HTTP request. It has no
+/// access to tools or turn state, and cannot replay an accepted sample.
+pub trait ResponsesTransport: Send + Sync {
+    fn send(&self, prompt: Value) -> ResponseFuture<'_>;
 }
 
 pub struct CodexThread {
@@ -358,14 +364,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         self.requests += 1;
         ensure!(self.requests <= 32, "turn exceeded model request limit");
         let prompt = self.build_prompt()?;
-        let response = self
-            .model
-            .http
-            .post(self.model.endpoint.clone())
-            .bearer_auth(&self.model.api_key)
-            .json(&prompt)
-            .send()
-            .await?;
+        let response = self.model.transport.send(prompt).await?;
         ensure!(
             response.status().is_success(),
             "Model HTTP error {}",

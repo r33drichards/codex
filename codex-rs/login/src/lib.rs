@@ -10,6 +10,7 @@ pub use auth::WorkspaceRoutingSession;
 mod callback_params;
 mod credential_export;
 mod device_code_auth;
+mod device_code_wire;
 mod device_login;
 mod oauth;
 mod oauth_session;

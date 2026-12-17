@@ -1,13 +1,12 @@
 //! Wasmer supplies the clock tick. Every other decision comes from the durable
 //! schedule for an authenticated thread, including which occurrence to claim.
 use crate::storage::{Store, directory, positive_id, read_record};
-use crate::{mcp::Mcp, model_client, recurrence, thread::Thread, turn};
+use crate::{mcp::Mcp, model::Provider, recurrence, thread::Thread, turn};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use codex_core::heartbeat_input;
 use codex_hooks::Hooks;
 use codex_protocol::ThreadId;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -200,18 +199,18 @@ pub fn manage(store: &Store, id: ThreadId, method: &str, params: &Value) -> Resu
 #[derive(Clone)]
 pub struct Scheduler {
     store: Store,
-    client: Client,
+    provider: Provider,
     hooks: Hooks,
 }
 
 impl Scheduler {
-    pub fn new(store: Store, client: Client, hooks: Hooks) -> Result<Self> {
+    pub fn new(store: Store, provider: Provider, hooks: Hooks) -> Result<Self> {
         let root = store.heartbeat_root();
         fs::create_dir_all(&root)?;
         directory(&root)?;
         Ok(Self {
             store,
-            client,
+            provider,
             hooks,
         })
     }
@@ -273,8 +272,8 @@ impl Scheduler {
             &timestamp(now)?,
             &task.instructions,
         )?;
-        let model = model_client(&self.client, &std::env::var("OPENAI_MODEL")?)?;
-        let mut remote = Mcp::open(self.client.clone()).await?;
+        let model = self.provider.client().await?;
+        let mut remote = Mcp::open(self.provider.http.clone()).await?;
         let (mut thread, _) = Thread::open(
             true,
             &json!({"threadId":task.thread_id, "excludeTurns":true}),
