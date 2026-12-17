@@ -72,6 +72,7 @@ The process reads the following variables at runtime.
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets |
+| OIDC_ISSUER | Optional OIDC issuer URL (e.g. a Keycloak realm). When set, incoming WebSockets may instead present a JWT from that issuer; signature, issuer and expiry are validated against the issuer's JWKS. Any valid token from the realm is accepted |
 | MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
 | MCP_TOOLS | Comma-separated exact tool names. Empty allows no tools |
@@ -82,7 +83,9 @@ The process reads the following variables at runtime.
 | EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for both upstream services |
 | PORT | Defaults to 9000 locally. app.yaml sets 8080 for Edge |
 
-Use a distinct APP_TOKEN for a single trusted client. Anyone with it can
+Prefer OIDC_ISSUER where clients can obtain tokens: identity, expiry and
+revocation live in the identity provider instead of a shared secret.
+APP_TOKEN remains as a fallback. Use a distinct APP_TOKEN for a single trusted client. Anyone with it can
 spend model credits and call allowed tools directly. Tools run automatically
 without interactive approval. Start with read-only tools. The read-only
 sandbox field describes local execution only. Remote tools retain their own

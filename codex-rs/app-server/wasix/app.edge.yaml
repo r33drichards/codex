@@ -8,3 +8,4 @@ env:
   PORT: "8080"
   MCP_URL: "https://developers.openai.com/mcp"
   MCP_TOOLS: "list_openai_docs"
+  OIDC_ISSUER: "https://keycloak-production-295b.up.railway.app/realms/codex"

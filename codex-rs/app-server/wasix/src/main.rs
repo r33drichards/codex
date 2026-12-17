@@ -1,5 +1,6 @@
 //! Reduced app-server protocol for a single remote MCP server per connection.
 mod mcp;
+mod oidc;
 mod recurrence;
 mod scheduler;
 mod storage;
@@ -58,6 +59,10 @@ async fn main() -> Result<()> {
     let storage = env::var_os("CODEX_STATE_DIR")
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;
+    let oidc = env::var("OIDC_ISSUER")
+        .ok()
+        .filter(|issuer| !issuer.is_empty())
+        .map(|issuer| std::sync::Arc::new(oidc::Oidc::new(issuer, client.clone())));
     let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
     let mut app = Router::new().route("/health", get(|| async { "ok" }));
     // The Edge job can only request a scan. Neither the clock nor the
@@ -100,7 +105,21 @@ async fn main() -> Result<()> {
     let app = app.route(
         "/",
         get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
-            if !authorized(&headers, &auth) {
+            // Shared APP_TOKEN, or a JWT from the OIDC_ISSUER realm
+            // when configured. Anything else is rejected.
+            let bearer = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|x| x.strip_prefix("Bearer "));
+            let authorized = match bearer {
+                Some(token) if token == auth => true,
+                Some(token) => match &oidc {
+                    Some(oidc) => oidc.validate(token).await,
+                    None => false,
+                },
+                None => false,
+            };
+            if !authorized {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             ws.max_message_size(256 * 1024)
