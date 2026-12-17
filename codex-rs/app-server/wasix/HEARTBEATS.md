@@ -1,0 +1,112 @@
+# Scheduled follow-ups on Wasmer Edge
+
+A heartbeat submits a new Codex turn to an existing durable thread. It runs
+without a desktop or an open WebSocket. The server uses the thread ID as the
+automation ID. Each thread can have one schedule. Use separate threads for
+independent tasks.
+
+## Configure the clock
+
+1. [Deploy a durable app](DURABILITY.md#deploy-a-separate-app) with a trusted
+   Responses provider, model and MCP server. Grant only the tools you want
+   it to use unattended. All schedules in the app share this configuration.
+2. Set a private `CODEX_HEARTBEAT_TOKEN` in the app. Generate at least 32
+   random bytes, for example with `openssl rand -hex 32`. Use a separate
+   value from `APP_TOKEN`. Omitting the token disables both the HTTP route
+   and schedule management.
+3. Configure one [Wasmer job](https://docs.wasmer.io/edge/configuration/jobs/)
+   for the app. Use the following block in a **private** deployment manifest.
+   Replace the placeholder with the matching secret before deploying. Wasmer
+   stores literal job headers. Treat the configuration and CLI output as
+   sensitive.
+
+```yaml
+jobs:
+  - name: heartbeat
+    trigger: 1m
+    retries: 0
+    timeout: 240s
+    action:
+      fetch:
+        path: /internal/heartbeat
+        method: POST
+        headers:
+          - name: Authorization
+            value: "Bearer REPLACE_WITH_DEDICATED_TOKEN"
+        expect:
+          status_codes: [200]
+```
+
+For the repository's [Edge test app](app.durable.edge.yaml),
+[deploy_wasix.py](../../../.github/scripts/deploy_wasix.py) generates the
+private header and matching environment variable on each release. Keep the
+checked-in manifest free of secrets. The synthetic provider only understands
+its test prompts. Use a configured model for real follow-ups.
+
+## Schedule a turn
+
+Follow the [WebSocket initialization flow](README.md#client-flow), then
+start or resume a durable thread. Send these requests one at a time using
+its ID. The example runs at 09:00 UTC on weekdays.
+
+```jsonl
+{"id":10,"method":"heartbeat/set","params":{"threadId":"THREAD_ID","instructions":"Check the latest deployment and summarize any failures.","rrule":"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0"}}
+{"id":11,"method":"heartbeat/get","params":{"threadId":"THREAD_ID"}}
+```
+
+These methods extend the WASIX protocol. Each returns `result.heartbeat`
+with the saved fields and `lastRun`, or null if no schedule exists. The
+last run records `dueAt`, `claimedAt`, `turnId` and `status` (`running`,
+`completed` or `failed`). Times are Unix seconds in UTC.
+
+- `heartbeat/set` replaces the definition. Set `enabled` to false to pause
+  it. Include the previous `startAt` to preserve the interval anchor on edit.
+  It defaults to the current UTC minute and must be divisible by 60.
+  A schedule can therefore be due on the first tick.
+- `heartbeat/delete` takes the same parameters as `heartbeat/get`. It
+  stops future runs. Earlier turns and schedule revisions remain on disk.
+  A running claim blocks edits and deletion.
+- After a background turn, reconnect and send `thread/resume` to see the
+  result. An already open socket has a snapshot and gets no background
+  notifications.
+
+The supported RRULE subset accepts an optional `RRULE:` prefix and a
+positive `INTERVAL`. Omitted clock components come from `startAt`.
+
+| FREQ | Additional fields |
+| --- | --- |
+| MINUTELY | None |
+| HOURLY | BYMINUTE |
+| DAILY, WEEKLY | BYDAY, BYHOUR, BYMINUTE |
+
+Use single numeric hours and minutes. BYDAY accepts a comma-separated list
+of two-letter weekdays. Weeks start on Monday. The server rejects unsupported
+fields, including COUNT, UNTIL and timezone overrides.
+
+## Execution and recovery
+
+The authenticated POST asks the server to check its own UTC clock. Clients
+cannot supply a prompt or invocation time on that route. A tick selects the
+latest missed occurrence per enabled thread, giving priority to threads
+that ran least recently. It processes up to eight runs within a shared
+180-second budget. Other due threads wait for another tick.
+
+Before inference, the worker publishes a durable claim under
+`CODEX_STATE_DIR/codex-threads-v1/heartbeats-v1`. It resumes the thread,
+builds the [native heartbeat envelope](../../history/src/heartbeat.rs),
+and runs the existing model, MCP and hook pipeline. Only the scheduler
+can set the internal `user.heartbeat` marker. The provider sees the
+envelope and saved context. The host keeps the marker in durable history.
+
+Overlapping workers compete for the same revision using the
+[thread store's atomic rename assumptions](DURABILITY.md#residency-concurrency-and-retention).
+A failed run or expired claim consumes that occurrence. After five minutes,
+a subsequent scan checks the turn ID in history to reconcile an abandoned
+claim. Remote side effects can survive a failed commit. Check them before
+retrying manually and avoid simultaneous interactive writes to the same
+thread. The append-only journal and thread history need retention planning.
+A thread can hold at most 1,024 committed turns.
+
+Run `WASM=target/codex-mcp.webc python3 test_heartbeat.py` after the
+[build](README.md#build-and-verify). The test races two Wasmer processes
+against the same volume with loopback MCP and Responses fixtures.

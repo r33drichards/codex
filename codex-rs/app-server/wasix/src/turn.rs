@@ -1,5 +1,5 @@
-//! Pump the shared core turn and the WebSocket on the same task. Dropping the
-//! future on disconnect or interrupt also discards the staged history.
+//! Both transports stage the same core turn and persist only completed items.
+//! Dropping the WebSocket future on disconnect discards staged history.
 use crate::thread::Thread;
 use crate::{error, mcp::Mcp, millis, send};
 use anyhow::Result;
@@ -148,4 +148,35 @@ pub async fn run(
         json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":turn}}),
     )
     .await
+}
+
+/// A scheduled turn has no connected client to drain the event channel.
+/// Pump events alongside inference so a long stream cannot block the model.
+pub async fn heartbeat(
+    thread: &mut Thread,
+    model: &ModelClient,
+    remote: &mut Mcp,
+    turn_id: &str,
+    envelope: String,
+) -> Result<()> {
+    let started = millis() / 1000;
+    let (tx, mut events) = mpsc::channel(16);
+    let running = thread
+        .core
+        .stage_heartbeat(turn_id, model, remote, envelope, tx);
+    let collect = async {
+        let mut items = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let TurnEvent::Completed(item) = event {
+                items.push(item);
+            }
+        }
+        items
+    };
+    let (staged, items) = tokio::join!(running, collect);
+    let completed = json!({
+        "id":turn_id,"items":items,"status":"completed",
+        "startedAt":started,"completedAt":millis()/1000,
+    });
+    thread.commit(staged?, &completed).await
 }

@@ -19,7 +19,8 @@ the MCP server run elsewhere.
   local command execution, local file tool, stdio MCP, OAuth flow,
   multi-agent service or automatic compaction. The host can run
   [in-process Codex hooks](#in-process-hooks) and optionally
-  [persist threads on a Wasmer volume](DURABILITY.md).
+  [persist threads on a Wasmer volume](DURABILITY.md) and
+  [schedule native heartbeats](HEARTBEATS.md).
   The full desktop and CLI protocol is outside this target.
 
 ## Build and verify
@@ -37,6 +38,7 @@ wasmer package build -o target/codex-mcp.webc
 python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
+WASM=target/codex-mcp.webc python3 test_heartbeat.py
 ```
 
 The build writes `target/wasm32-wasmer-wasi/release/codex-mcp-wasix.wasm`.
@@ -52,7 +54,9 @@ covers authorization, disabled methods, tool filtering, JSON and SSE turns,
 ordered MCP calls, hidden citations, stream failure, duplicate calls,
 interruption, hook order and recovery. The resume test launches separate
 Wasmer processes over a shared temporary volume and verifies the public turns
-and full model context after restart. Neither test uses a live account.
+and full model context after restart. The heartbeat test races two Wasmer
+processes and checks that a scheduled turn survives reconnects. These tests
+use local fixtures.
 
 To inspect the linked dependencies and Tokio features, run
 `cargo +wasix tree --locked --target wasm32-wasmer-wasi -e features`.
@@ -65,6 +69,7 @@ The process reads the following variables at runtime.
 | Variable | Purpose |
 | --- | --- |
 | CODEX_STATE_DIR | Optional absolute path to an existing, private, writable volume mount. Leave unset for ephemeral sessions |
+| CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets |
 | MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
@@ -224,7 +229,8 @@ integration tests without deployment secrets.
 Restrict the [`wasmer-edge` GitHub environment](https://github.com/r33drichards/codex/settings/environments)
 to `main`. Its only required secret is `WASMER_TOKEN`, with permission to
 read the active app configuration, deploy versions and activate them.
-The workflow preserves the app's existing test bearer token in Wasmer.
+The workflow preserves the app's existing test bearer token in Wasmer and
+rotates a separate credential for the [one-minute heartbeat job](HEARTBEATS.md).
 
 Push to `main` or choose **Actions → Wasmer Edge → Run workflow** on `main`.
 The deploy job rebuilds the WebC from the tested WASM and requires a

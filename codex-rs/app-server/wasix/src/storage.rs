@@ -155,7 +155,26 @@ impl Store {
         Ok((path, created_at))
     }
 
-    fn publish(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
+    // Don't run unattended tools against a snapshot already known to be stale
+    // or full. The commit still arbitrates changes made during inference.
+    pub(crate) fn check_writable(&self, id: ThreadId, revision: usize, items: usize) -> Result<()> {
+        ensure!(
+            revision < MAX_TURNS && items <= MAX_ITEMS - 2,
+            "thread full"
+        );
+        let path = self.root.join(id.to_string());
+        ensure!(
+            !path.join((revision + 1).to_string()).try_exists()?,
+            "stale thread"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn heartbeat_root(&self) -> PathBuf {
+        self.root.join("heartbeats-v1")
+    }
+
+    pub(crate) fn publish(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
         // Also reject a pre-existing empty directory or dangling symlink.
         match fs::symlink_metadata(destination) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -216,7 +235,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     })
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(crate) fn directory(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path)?.is_dir(),
         "invalid storage directory"
@@ -224,7 +243,7 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_record(directory_path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_record(directory_path: &Path, limit: usize) -> Result<Vec<u8>> {
     directory(directory_path)?;
     let path = directory_path.join("record");
     let meta = fs::symlink_metadata(&path)?;
@@ -240,7 +259,7 @@ fn read_record(directory_path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn positive_id(text: &str) -> Result<usize> {
+pub(crate) fn positive_id(text: &str) -> Result<usize> {
     let n: usize = text.parse()?;
     ensure!(
         n > 0 && n < usize::MAX && text == n.to_string(),
@@ -302,11 +321,11 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn messages() -> Result<Vec<ResponseItem>> {
+    pub(crate) fn messages() -> Result<Vec<ResponseItem>> {
         Ok(serde_json::from_value(json!([
             {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
             {"type":"message","id":"msg_answer","role":"assistant","phase":"final_answer",
@@ -314,14 +333,14 @@ mod tests {
         ]))?)
     }
 
-    fn completed(n: u128) -> Value {
+    pub(crate) fn completed(n: u128) -> Value {
         let id = uuid::Uuid::from_u128(n).to_string();
         json!({"id":id,"status":"completed","items":[
             {"id":"msg_answer","type":"agentMessage","text":"ok"}
         ]})
     }
 
-    fn with_store(test: impl FnOnce(&Store, ThreadId) -> Result<()>) -> Result<()> {
+    pub(crate) fn with_store(test: impl FnOnce(&Store, ThreadId) -> Result<()>) -> Result<()> {
         let dir = std::env::temp_dir().join(format!("codex-storage-{}", ThreadId::new()));
         fs::create_dir(&dir)?;
         test(&Store::new(dir.clone())?, ThreadId::new())?;
@@ -348,6 +367,8 @@ mod tests {
             assert!(store.load(id).is_err());
             store.create(id)?;
             assert!(store.create(id).is_err());
+            assert!(store.check_writable(id, MAX_TURNS, 0).is_err());
+            assert!(store.check_writable(id, 0, MAX_ITEMS - 1).is_err());
             assert_eq!(store.load(id)?.revision, 0);
             let mut items = messages()?;
             let mut tool: Vec<ResponseItem> = serde_json::from_value(json!([

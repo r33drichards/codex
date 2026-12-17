@@ -434,7 +434,7 @@ def fixture():
 
 
 @contextmanager
-def host(server, volume=None, *, hook_trace=None):
+def host(server, volume=None, *, hook_trace=None, heartbeat_token=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -456,6 +456,8 @@ def host(server, volume=None, *, hook_trace=None):
         env["CODEX_STATE_DIR"] = "/data"
     if hook_trace is not None:
         env["CODEX_HOOK_TRACE"] = "1"
+    if heartbeat_token is not None:
+        env["CODEX_HEARTBEAT_TOKEN"] = heartbeat_token
     args.extend(f"--env={k}={v}" for k, v in env.items())
     args.append(binary)
     process = subprocess.Popen(args, stdout=hook_trace)

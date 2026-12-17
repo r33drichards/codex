@@ -35,7 +35,8 @@ and keep raw CLI output out of logs.
    that a separate ephemeral thread cannot be resumed.
 2. It stages a release with a random generation value to force a distinct
    version, activates it and verifies the version on `/health` and WebSocket
-   connections.
+   connections. It also sends the [heartbeat job](HEARTBEATS.md) request
+   directly and verifies that the new version accepts it.
 3. It resumes the thread and asks for the value without repeating it.
    The fixture answers only when the previous exchange is present.
 4. The [WebSocket test](../../../.github/scripts/wasix_persistence.py)
