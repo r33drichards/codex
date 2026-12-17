@@ -6,6 +6,24 @@ use std::collections::HashMap;
 use std::path::Path;
 
 #[test]
+fn mcp_event_subscriptions_and_turns_require_separate_opt_ins() {
+    let server: McpServerConfig = toml::from_str("command = 'example'").unwrap();
+    assert!(!server.events);
+    assert!(!server.wake_on_event);
+    let server: McpServerConfig =
+        toml::from_str("url = 'https://example.com/mcp'\nevents = true").unwrap();
+    assert!(server.events);
+    assert!(!server.wake_on_event);
+
+    let err =
+        toml::from_str::<McpServerConfig>("command = 'example'\nwake_on_event = true").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("wake_on_event requires events = true")
+    );
+}
+
+#[test]
 fn app_tool_approval_restrictions_never_weaken_either_policy() {
     use AppToolApproval::Approve;
     use AppToolApproval::Auto;
@@ -772,6 +790,8 @@ trust_level = "trusted"
             enabled: true,
             required: false,
             startup_readiness: Default::default(),
+            events: false,
+            wake_on_event: false,
             supports_parallel_tool_calls: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,

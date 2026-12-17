@@ -254,6 +254,14 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "is_default")]
     pub startup_readiness: McpStartupReadiness,
 
+    /// Allow App Server clients to subscribe to this server's MCP events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub events: bool,
+
+    /// Submit subscribed events as untrusted tool output to start or steer a turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_on_event: bool,
+
     /// When `true`, every tool from this server is advertised as safe for parallel tool calls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_parallel_tool_calls: bool,
@@ -449,6 +457,12 @@ pub struct RawMcpServerConfig {
     /// Whether startup requires a live connection or can use a valid cached tool catalog.
     #[serde(default)]
     pub startup_readiness: Option<McpStartupReadiness>,
+    /// Allow explicit MCP event subscriptions from App Server clients. Defaults to false.
+    #[serde(default)]
+    pub events: Option<bool>,
+    /// Start or steer a turn on subscribed events. Requires events = true. Defaults to false.
+    #[serde(default)]
+    pub wake_on_event: Option<bool>,
     #[serde(default)]
     pub supports_parallel_tool_calls: Option<bool>,
     /// UTF-8 byte threshold for compacting each ordinary MCP tool input schema. Defaults to 5,000 bytes.
@@ -503,6 +517,8 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             enabled,
             required,
             startup_readiness,
+            events,
+            wake_on_event,
             supports_parallel_tool_calls,
             tool_input_schema_max_bytes,
             omit_tools_from,
@@ -515,6 +531,12 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             _name: _,
             tools,
         } = raw;
+
+        let events = events.unwrap_or_default();
+        let wake_on_event = wake_on_event.unwrap_or_default();
+        if wake_on_event && !events {
+            return Err("wake_on_event requires events = true".to_string());
+        }
 
         let startup_timeout_sec = match (startup_timeout_sec, startup_timeout_ms) {
             (Some(sec), _) => {
@@ -640,6 +662,8 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             enabled: enabled.unwrap_or_else(default_enabled),
             required: required.unwrap_or_default(),
             startup_readiness: startup_readiness.unwrap_or_default(),
+            events,
+            wake_on_event,
             supports_parallel_tool_calls: supports_parallel_tool_calls.unwrap_or_default(),
             tool_input_schema_max_bytes,
             omit_tools_from,

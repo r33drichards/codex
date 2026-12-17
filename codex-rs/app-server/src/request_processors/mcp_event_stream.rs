@@ -8,10 +8,17 @@ use codex_app_server_protocol::McpServerEventStreamNotification;
 use codex_app_server_protocol::McpServerEventStreamStartParams;
 use codex_app_server_protocol::ServerNotification;
 use codex_core::CodexThread;
+use codex_core::TurnInput;
+use codex_core::TurnInputRequest;
+use codex_core::TurnInputSubmission;
+use codex_core::TurnStartOptions;
 use codex_login::AuthManager;
-use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_mcp::McpEventNotification;
 use codex_mcp::McpEventStream;
+use codex_mcp::McpEventsDisabled;
 use codex_protocol::ThreadId;
+use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::ResponseItem;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
@@ -50,11 +57,6 @@ impl McpEventStreams {
         params: McpServerEventStreamStartParams,
         processor: McpRequestProcessor,
     ) -> Result<McpEventStreamReady, JSONRPCErrorError> {
-        if params.server != CODEX_APPS_MCP_SERVER_NAME {
-            return Err(invalid_request(
-                "MCP event subscriptions are only supported for hosted apps",
-            ));
-        }
         let thread_id = ThreadId::from_string(&params.thread_id)
             .map_err(|error| invalid_request(format!("invalid thread id: {error}")))?;
         let subscription_id = params.subscription_id.clone();
@@ -96,16 +98,22 @@ impl McpEventStreams {
                             )));
                         }
                         let stream = thread
-                            .start_mcp_event_stream(
+                            .start_mcp_event_stream_for_server(
+                                &params.server,
                                 &params.name,
                                 params.arguments.clone(),
                                 params.meta.clone(),
                             )
                             .await
-                            .map_err(|error| internal_error(format!(
-                                "failed to start MCP event stream for '{}': {error:#}",
-                                params.server
-                            )))?;
+                            .map_err(|error| {
+                                if error.is::<McpEventsDisabled>() {
+                                    return invalid_request(error.to_string());
+                                }
+                                internal_error(format!(
+                                    "failed to start MCP event stream for '{}': {error:#}",
+                                    params.server
+                                ))
+                            })?;
                         Ok((stream, thread, guard))
                     } => result,
                 };
@@ -180,6 +188,45 @@ impl McpEventStreams {
     }
 }
 
+/// Server data is an unpaired tool result, never a user message. Keep transport
+/// metadata and subscription arguments out of model input.
+fn event_turn_input(
+    subscription: &McpServerEventStreamStartParams,
+    notification: &McpEventNotification,
+) -> Option<TurnInputRequest> {
+    if notification.method != "notifications/events/event" {
+        return None;
+    }
+    let params = notification.params.as_ref()?;
+    if params.get("name")?.as_str()? != subscription.name {
+        return None;
+    }
+    let mut output = serde_json::json!({
+        "server": subscription.server,
+        "name": subscription.name,
+        "data": params.get("data")?,
+    });
+    for key in ["eventId", "timestamp"] {
+        if let Some(value) = params.get(key).filter(|value| value.is_string()) {
+            output[key] = value.clone();
+        }
+    }
+    let item = ResponseItem::FunctionCallOutput {
+        id: None,
+        call_id: None,
+        name: Some("event".to_string()),
+        namespace: Some("mcp".to_string()),
+        output: FunctionCallOutputPayload::from_text(output.to_string()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    Some(
+        TurnInputRequest::new(TurnInput::ResponseItem(item)).on_start(TurnStartOptions {
+            turn_trigger: Some("mcp_event".to_string()),
+            ..Default::default()
+        }),
+    )
+}
+
 async fn forward_events(
     connection_id: ConnectionId,
     params: &McpServerEventStreamStartParams,
@@ -190,6 +237,7 @@ async fn forward_events(
     ready: oneshot::Sender<Result<(), JSONRPCErrorError>>,
 ) {
     let mut ready = Some(ready);
+    let mut activated = false;
     let mut reconnect_attempts = 0;
     let mut reconnect_deadline = None;
     let send = |notification| {
@@ -220,6 +268,7 @@ async fn forward_events(
                         biased;
                         () = auth_changes.changed() => break,
                         () = thread.wait_until_terminated() => break,
+                        () = stream.wait_for_access_change() => break,
                         result = tokio::time::timeout_at(deadline, async {
                             tokio::time::sleep(
                                 MCP_EVENT_STREAM_RECONNECT_DELAY
@@ -227,7 +276,8 @@ async fn forward_events(
                             )
                             .await;
                             let mut stream = thread
-                                .start_mcp_event_stream(
+                                .start_mcp_event_stream_for_server(
+                                    &params.server,
                                     &params.name,
                                     params.arguments.clone(),
                                     params.meta.clone(),
@@ -237,6 +287,7 @@ async fn forward_events(
                             Ok::<_, anyhow::Error>((stream, notification))
                         }) => match result {
                             Ok(Ok((reconnected, Some(notification)))) => {
+                                activated = false;
                                 stream = reconnected;
                                 notification
                             }
@@ -256,6 +307,11 @@ async fn forward_events(
         };
         let active = notification.method == "notifications/events/active";
         let terminated = notification.method == "notifications/events/terminated";
+        let turn_input = if activated && stream.wake_on_event() {
+            event_turn_input(params, &notification)
+        } else {
+            None
+        };
         if !send(McpServerEventNotification {
             method: notification.method,
             params: notification
@@ -266,8 +322,29 @@ async fn forward_events(
         {
             break;
         }
-        if active && let Some(ready) = ready.take() {
-            let _ = ready.send(Ok(()));
+        if active {
+            activated = true;
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(Ok(()));
+            }
+        }
+        if let Some(input) = turn_input {
+            let submitted = tokio::select! {
+                biased;
+                () = auth_changes.changed() => break,
+                () = thread.wait_until_terminated() => break,
+                () = stream.wait_for_access_change() => break,
+                result = thread.start_or_steer_turn(input) => result,
+            };
+            match submitted {
+                Ok(TurnInputSubmission::NotSubmitted { reason }) => {
+                    tracing::warn!(server = %params.server, ?reason, "MCP event was not admitted");
+                }
+                Err(error) => {
+                    tracing::warn!(server = %params.server, %error, "failed to submit MCP event");
+                }
+                Ok(_) => {}
+            }
         }
         if terminated {
             return;

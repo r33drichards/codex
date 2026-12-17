@@ -86,12 +86,14 @@ pub struct McpEventStream {
     runtime_handle: Handle,
     client: Option<Arc<RmcpClient>>,
     cancel_event_streams_on_server_removal: watch::Receiver<()>,
+    wake_on_event: bool,
 }
 
 impl McpEventStream {
     pub(crate) async fn open(
         client: Arc<RmcpClient>,
         cancel_event_streams_on_server_removal: watch::Receiver<()>,
+        wake_on_event: bool,
         event_name: &str,
         arguments: &Value,
         request_meta: Option<&Map<String, Value>>,
@@ -109,7 +111,19 @@ impl McpEventStream {
             runtime_handle: Handle::current(),
             client: Some(client),
             cancel_event_streams_on_server_removal,
+            wake_on_event,
         })
+    }
+
+    pub fn wake_on_event(&self) -> bool {
+        self.wake_on_event
+    }
+
+    /// Observe revocation while the caller is reconnecting or submitting a turn
+    /// instead of polling the notification stream.
+    pub async fn wait_for_access_change(&self) {
+        let mut cancellation = self.cancel_event_streams_on_server_removal.clone();
+        let _ = cancellation.changed().await;
     }
 
     /// Receives the next raw lifecycle notification for this subscription.
@@ -123,7 +137,7 @@ impl McpEventStream {
 
             Ok(()) = self.cancel_event_streams_on_server_removal.changed() => {
                 self.cancel();
-                Err(anyhow!("hosted MCP event server was removed"))
+                Err(anyhow!("MCP event subscription access changed"))
             }
             Some(notification) = request.notifications.recv() => {
                 let metadata = notification.get_meta().0.0.clone();
@@ -360,13 +374,15 @@ impl McpResourceClient {
 
     /// Lists the events advertised by the MCP event server.
     pub async fn list_events(&self) -> Result<McpEventCatalogSnapshot> {
-        let (connections, _) = self
-            .runtime
-            .latest_connections_for_event_server(CODEX_APPS_MCP_SERVER_NAME)?;
-        let cache_key = McpResourceClientCacheKey(Arc::downgrade(&connections));
-        let (managed, request_timeout) = connections
-            .client_by_name(CODEX_APPS_MCP_SERVER_NAME)
-            .await?;
+        self.list_events_for_server(CODEX_APPS_MCP_SERVER_NAME)
+            .await
+    }
+
+    /// Lists event definitions for an explicitly enabled server.
+    pub async fn list_events_for_server(&self, server: &str) -> Result<McpEventCatalogSnapshot> {
+        let binding = self.runtime.latest_connections_for_event_server(server)?;
+        let cache_key = McpResourceClientCacheKey(Arc::downgrade(&binding.connections));
+        let (managed, request_timeout) = binding.connections.client_by_name(server).await?;
         let result = managed
             .client
             .send_custom_request_with_timeout("events/list", /*params*/ None, request_timeout)
@@ -392,15 +408,33 @@ impl McpResourceClient {
         arguments: &Value,
         request_meta: Option<&Map<String, Value>>,
     ) -> Result<McpEventStream> {
-        let (connections, cancel_event_streams_on_server_removal) = self
-            .runtime
-            .latest_connections_for_event_server(CODEX_APPS_MCP_SERVER_NAME)?;
-        let (managed, _) = connections
-            .client_by_name(CODEX_APPS_MCP_SERVER_NAME)
-            .await?;
+        self.open_event_stream_for_server(
+            CODEX_APPS_MCP_SERVER_NAME,
+            event_name,
+            arguments,
+            request_meta,
+        )
+        .await
+    }
+
+    /// Opens a subscription on the task's configured connection for this server.
+    pub async fn open_event_stream_for_server(
+        &self,
+        server: &str,
+        event_name: &str,
+        arguments: &Value,
+        request_meta: Option<&Map<String, Value>>,
+    ) -> Result<McpEventStream> {
+        let binding = self.runtime.latest_connections_for_event_server(server)?;
+        let (managed, _) = binding.connections.client_by_name(server).await?;
+        // Startup can span a refresh that revoked this subscription.
+        if !matches!(binding.cancellation.has_changed(), Ok(false)) {
+            return Err(anyhow!("MCP event subscription access changed"));
+        }
         McpEventStream::open(
             managed.client,
-            cancel_event_streams_on_server_removal,
+            binding.cancellation,
+            binding.wake_on_event,
             event_name,
             arguments,
             request_meta,

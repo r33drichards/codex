@@ -878,6 +878,53 @@ matches that string exactly. A selected server with no matching tools returns an
 empty `tools` map. The server still reports its authentication and discovery status.
 Repeat the filter on each page. Omitting it or passing `null` returns all tools.
 
+# MCP event subscriptions (experimental)
+
+An App Server client with `experimentalApi` enabled can subscribe to events on
+a thread it has started or resumed. The hosted `codex_apps` server retains its
+existing behavior. For a stdio or Streamable HTTP server, opt in under its
+`config.toml` entry.
+
+```toml
+[mcp_servers.issues]
+command = "issue-tracker-mcp"
+events = true
+wake_on_event = true
+```
+
+Both flags default to false. `events` permits explicit subscriptions.
+`wake_on_event` requires `events = true` and lets incoming events trigger model
+requests, which can incur costs. Enable it only for sources you trust to wake
+the thread. A plugin cannot opt itself in through its own MCP manifest.
+
+Start a subscription by supplying an event name and any filters the MCP server
+accepts. Choose a subscription ID that is unique on the App Server connection.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"mcpServer/event/stream/start","params":{"threadId":"<thread-id>","server":"issues","subscriptionId":"updates","name":"issue.updated","arguments":{"project":"codex"}}}
+```
+
+The server must support `events/stream` and tag each notification with the
+MCP request ID in `params._meta["io.modelcontextprotocol/subscriptionId"]`.
+The start request completes when `notifications/events/active` arrives.
+App Server forwards lifecycle and data notifications to the subscribing client
+as `mcpServer/event/stream/notification` with the chosen `subscriptionId`.
+
+With waking enabled, a matching `notifications/events/event` carrying `name`
+and `data` after activation starts an idle turn or steers a running turn that
+accepts input. The model receives a standalone `mcp.event` tool result with the
+server, event name, data, and optional event ID and timestamp. Transport
+metadata and subscription arguments stay out of model input. The thread keeps
+its existing approval and sandbox settings. Heartbeats and lifecycle messages
+do not trigger turns.
+
+Stop the subscription explicitly or close the connection. Subscribe again
+after a new connection or a change to the server connection or wake policy.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"mcpServer/event/stream/stop","params":{"subscriptionId":"updates"}}
+```
+
 # MCP OAuth login
 
 `mcpServer/oauth/login` only returns HTTP(S) authorization URLs. Authorization
