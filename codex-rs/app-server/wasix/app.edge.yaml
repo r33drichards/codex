@@ -1,0 +1,10 @@
+# Existing read-only test deployment. Runtime credentials stay out of Git.
+kind: wasmer.io/App.v0
+owner: r33drichards
+name: codex-wasix-test-21bdc670
+app_id: da_K53IxtPUkwkl
+package: .
+env:
+  PORT: "8080"
+  MCP_URL: "https://developers.openai.com/mcp"
+  MCP_TOOLS: "list_openai_docs"

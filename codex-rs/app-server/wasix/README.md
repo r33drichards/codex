@@ -141,3 +141,41 @@ wasmer deploy --owner "$WASMER_OWNER" --app-name "$WASMER_APP"
 
 Use the [Wasmer Edge configuration reference](https://docs.wasmer.io/edge/configuration)
 for deployment settings. The local package tests do not verify Edge routing.
+
+## Automatic deployment
+
+[Wasmer Edge](../../../.github/workflows/wasmer-edge.yml) targets the existing
+[read-only test app](https://codex-wasix-test-21bdc670.wasmer.app/health)
+in `r33drichards/codex`. Its [Edge manifest](app.edge.yaml) permits
+`list_openai_docs` on the public documentation server. Model inference stays
+disabled. Keep the Wasmer deployment credential separate from the bearer
+token clients use to reach the app.
+
+Before the first merge, configure the
+[GitHub Actions environment](https://github.com/r33drichards/codex/settings/environments)
+named `wasmer-edge`. Restrict it to the `main` branch. Add these environment
+secrets in GitHub.
+
+| Name | Purpose |
+| --- | --- |
+| `WASMER_TOKEN` | A fresh Wasmer access token authorized to deploy this app under `r33drichards`. |
+| `WASMER_APP_TOKEN` | The test app's client bearer token. Use the current value to keep clients connected or generate a new one with `openssl rand -hex 32` and update the clients. Omit only when Wasmer already supplies `APP_TOKEN` as an app secret. |
+
+The test deployment uses a temporary `--env-file` to supply `APP_TOKEN`
+when `WASMER_APP_TOKEN` is set. That value becomes part of the app's
+configuration in Wasmer. Use a dedicated test token. Keep provider keys
+and MCP credentials in Wasmer's secret store.
+
+Pull requests touching the port run the locked build, unit tests and local
+WebC integration tests without access to deployment secrets. Every push to
+`main`, including a merge, runs the build and hands the tested artifacts to
+a separate deployment job. The job rebuilds the WebC from the downloaded
+WASM and requires a byte-for-byte match. It stages a non-default version,
+checks the status, body and version ID on `/health`, activates that version,
+then checks the live domain again.
+
+For a manual release after merge, choose **Actions → Wasmer Edge → Run workflow**
+on `main`. A failed staging check leaves the previous version active. If the
+final live check fails after activation, inspect the
+[Wasmer app](https://wasmer.io/apps/r33drichards/codex-wasix-test-21bdc670)
+and switch back to the last healthy version if needed.

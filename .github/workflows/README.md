@@ -30,6 +30,13 @@ The workflows in this directory are split so that pull requests get fast, review
   - cross-platform `argument-comment-lint`
   - Linux remote-env tests
 
+## Wasmer Edge
+
+[wasmer-edge.yml](wasmer-edge.yml) tests the WASIX app server on pull requests.
+Only the `r33drichards/codex` main branch can deploy the read-only test app.
+See the [deployment setup](../../codex-rs/app-server/wasix/README.md#automatic-deployment)
+for credentials, manual runs and recovery.
+
 ## Rule Of Thumb
 
 - If a build/test/clippy check can be expressed in Bazel, prefer putting the PR-time version in `bazel.yml`.
