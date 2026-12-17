@@ -1,10 +1,13 @@
-# Codex on Wasmer with remote MCP tools
+# Codex on Wasmer with remote MCP or embedded QuickJS
 
 The WASIX app server runs text turns inside WebAssembly. Connect a client over
 WebSocket. The server sends inference requests to the OpenAI Responses API,
-discovers tools from one remote MCP server over Streamable HTTP, runs allowed
-calls in order and passes the results back to the model. Model weights and
-the MCP server run elsewhere.
+runs allowed calls in order and passes the results back to the model.
+The default provider discovers tools from one remote MCP server over
+Streamable HTTP. [Embedded QuickJS](QUICKJS.md) lets Codex run JavaScript
+and TypeScript inside the WASIX app and call configured downstream tools.
+The WebC links the AGPL-3.0-only mcp-js runtime with either provider.
+Review the [license and source requirements](QUICKJS.md#licensing) before deployment.
 
 ## What the port shares with native Codex
 
@@ -27,16 +30,20 @@ the MCP server run elsewhere.
 
 Run from codex-rs/app-server/wasix so Cargo reads the WASIX registry overlay.
 Tested with cargo-wasix 0.1.28, the WASIX Rust 1.97 toolchain, Wasmer 7.6.0,
-and WASI SDK 35. Put the SDK's bin directory on PATH for clang and llvm-ar.
-The host also needs ld.lld. The SDK is available from the
+and WASI SDK 35. Set `WASI_SDK` to the extracted directory and add
+`$WASI_SDK/bin` to `PATH` for clang and llvm-ar. The host also needs
+ld.lld and libclang to generate QuickJS bindings for `wasm32-wasmer-wasi`.
+The SDK is available from the
 [WASI SDK releases](https://github.com/WebAssembly/wasi-sdk/releases).
 
 ```sh
+. ./quickjs-env.sh
 cargo wasix test --release --locked
 cargo wasix build --release --locked
 wasmer package build -o target/codex-mcp.webc
 python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
+WASM=target/codex-mcp.webc python3 test_quickjs.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
 ```
@@ -55,8 +62,9 @@ ordered MCP calls, hidden citations, stream failure, duplicate calls,
 interruption, hook order and recovery. The resume test launches separate
 Wasmer processes over a shared temporary volume and verifies the public turns
 and full model context after restart. The heartbeat test races two Wasmer
-processes and checks that a scheduled turn survives reconnects. These tests
-use local fixtures.
+processes and checks that a scheduled turn survives reconnects. The QuickJS
+test checks direct calls, model turns, scheduled turns, per-session storage,
+managed MCP calls and forwarding. These tests use local fixtures.
 
 To inspect the linked dependencies and Tokio features, run
 `cargo +wasix tree --locked --target wasm32-wasmer-wasi -e features`.
@@ -73,14 +81,15 @@ The process reads the following variables at runtime.
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets |
 | OIDC_ISSUER | Optional OIDC issuer URL (e.g. a Keycloak realm). When set, incoming WebSockets may instead present a JWT from that issuer; signature, issuer and expiry are validated against the issuer's JWKS. Any valid token from the realm is accepted |
-| MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
-| MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
+| CODEX_MCP_PROVIDER | `remote` (default) or [`quickjs`](QUICKJS.md). The operator selects one provider for the app |
+| MCP_URL | Required for `remote`. HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
+| MCP_TOKEN | Optional outbound bearer token for `remote` |
 | MCP_TOOLS | Comma-separated exact tool names. Empty allows no tools |
 | OPENAI_API_KEY | Required for model turns only |
 | OPENAI_MODEL | Responses API model for text turns |
 | RESPONSES_URL | Optional full endpoint override for a trusted provider. Receives the model API key |
-| HTTPS_PROXY | Optional HTTPS egress proxy URL for managed networks |
-| EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for both upstream services |
+| HTTPS_PROXY | Optional HTTPS egress proxy for the app's HTTP client |
+| EXTRA_CA_CERT_PEM | Optional trusted PEM certificate for the app's HTTP client |
 | PORT | Defaults to 9000 locally. app.yaml sets 8080 for Edge |
 
 Prefer OIDC_ISSUER where clients can obtain tokens: identity, expiry and
@@ -96,7 +105,7 @@ The MCP server receives tool arguments. Only configure trusted endpoints.
 wasmer run --net --env-file .env target/codex-mcp.webc
 ```
 
-For a read-only smoke test, set `MCP_URL=https://developers.openai.com/mcp`
+For a read-only smoke test of the default provider, set `MCP_URL=https://developers.openai.com/mcp`
 and `MCP_TOOLS=list_openai_docs` with no MCP token. Use `list_openai_docs` with
 `{"limit":1}` for the direct call below. Discovery and direct calls work without
 a configured model. Use your own endpoint and allowlist for deployment.
@@ -114,8 +123,8 @@ Send one JSON object per text frame, waiting for each response in sequence.
 {"id":3,"method":"thread/start","params":{}}
 ```
 
-Use result.thread.id from request 3 in the following calls. Replace echo
-with a configured tool and provide its expected arguments.
+Use result.thread.id from request 3 in the following calls. Use the server
+name and a tool from request 2. This example uses the remote provider.
 
 ```jsonl
 {"id":4,"method":"mcpServer/tool/call","params":{"threadId":"THREAD_ID","server":"remote","tool":"echo","arguments":{"text":"hello"}}}
@@ -137,8 +146,9 @@ history. An interrupt discards work in progress. Losing the socket before
 the final notification can leave a committed turn on the volume. Check the
 resumed thread and any remote tool effects before repeating a request.
 
-The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
-2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
+The default remote provider limits each HTTP request to 90 seconds, discovery
+to 16 pages and each MCP response to 2 MiB. Both providers allow up to
+4 MiB per model request, 8 MiB per model response,
 32 model steps per turn and 32 tool calls per step. Once the context is
 full, start a new thread on a new socket.
 

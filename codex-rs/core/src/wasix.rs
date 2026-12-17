@@ -99,8 +99,9 @@ fn model_input(history: &[ResponseItem]) -> Vec<ResponseItem> {
 }
 
 /// Only the host can resolve a model-visible name to a configured tool.
-/// There is no fallback to local tool execution.
+/// An unavailable tool cannot fall back to another provider.
 pub trait RemoteTools: Send {
+    fn server(&self) -> &str;
     fn definitions(&self) -> Vec<Value>;
     fn resolve(&self, name: &str) -> Option<&str>;
     fn call(&mut self, name: &str, arguments: Value) -> impl Future<Output = Result<Value>> + Send;
@@ -304,7 +305,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                 self.session
                     .pre_tool_use(self.turn_id, call_id, name, &args)
                     .await?;
-                let mut item = json!({"id":call_id, "type":"mcpToolCall", "server":"remote",
+                let mut item = json!({"id":call_id, "type":"mcpToolCall", "server":self.tools.server(),
                     "tool":tool, "arguments":args, "status":"inProgress"});
                 self.events.send(TurnEvent::Started(item.clone())).await?;
                 // No automatic retries: the server may have committed a side effect.
