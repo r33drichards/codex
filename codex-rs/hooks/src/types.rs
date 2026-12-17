@@ -59,6 +59,27 @@ impl Hook {
     }
 }
 
+/// Both hosts run in-process hooks in registration order. Include the
+/// aborting response so the caller can decide whether to commit the turn.
+pub(crate) async fn dispatch_after_agent(
+    after_agent: &[Hook],
+    payload: &HookPayload,
+) -> Vec<HookResponse> {
+    let hooks = match &payload.hook_event {
+        HookEvent::AfterAgent { .. } => after_agent,
+    };
+    let mut outcomes = Vec::with_capacity(hooks.len());
+    for hook in hooks {
+        let outcome = hook.execute(payload).await;
+        let should_abort_operation = outcome.result.should_abort_operation();
+        outcomes.push(outcome);
+        if should_abort_operation {
+            break;
+        }
+    }
+    outcomes
+}
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub struct HookPayload {

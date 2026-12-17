@@ -27,9 +27,9 @@ use crate::events::user_prompt_submit::UserPromptSubmitOutcome;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
 use crate::mcp::HookMcpExecutor;
 use crate::types::Hook;
-use crate::types::HookEvent;
 use crate::types::HookPayload;
 use crate::types::HookResponse;
+use crate::types::dispatch_after_agent;
 use async_channel::Receiver;
 use codex_config::ConfigLayerStack;
 use codex_plugin::ExecutorPluginHookSource;
@@ -257,25 +257,8 @@ impl Hooks {
         self.engine.warnings()
     }
 
-    fn hooks_for_event(&self, hook_event: &HookEvent) -> &[Hook] {
-        match hook_event {
-            HookEvent::AfterAgent { .. } => &self.after_agent,
-        }
-    }
-
     pub async fn dispatch(&self, hook_payload: HookPayload) -> Vec<HookResponse> {
-        let hooks = self.hooks_for_event(&hook_payload.hook_event);
-        let mut outcomes = Vec::with_capacity(hooks.len());
-        for hook in hooks {
-            let outcome = hook.execute(&hook_payload).await;
-            let should_abort_operation = outcome.result.should_abort_operation();
-            outcomes.push(outcome);
-            if should_abort_operation {
-                break;
-            }
-        }
-
-        outcomes
+        dispatch_after_agent(&self.after_agent, &hook_payload).await
     }
 
     pub fn preview_session_start(

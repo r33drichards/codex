@@ -1,0 +1,13 @@
+# Opt in with a new app name and separate secrets. See DURABILITY.md.
+kind: wasmer.io/App.v0
+name: codex-mcp-durable
+package: .
+locality:
+  regions:
+    - fr-roub1
+volumes:
+  - name: threads
+    mount: /data
+env:
+  PORT: "8080"
+  CODEX_STATE_DIR: /data

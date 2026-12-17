@@ -6,9 +6,11 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryFile
 from urllib.request import urlopen
 
 import jsonschema
@@ -339,9 +341,45 @@ class Session:
             assert completed_items[final_id]["text"] == answer
             if answer == "streamed":
                 assert deltas.get(final_id) == answer, deltas
+        return completed
 
 
-def check(ws, server):
+def hook_checker(trace):
+    expected = []
+
+    def expect(*events):
+        expected.extend(f"hook {event}".encode() for event in events)
+        deadline = time.monotonic() + 5
+        while True:
+            # stdout and the tempfile share an offset. Leave the writer in place.
+            fd = trace.fileno()
+            output = os.pread(fd, os.fstat(fd).st_size, 0)
+            # Ignore Wasmer diagnostics and any line still being written.
+            actual = [line for line in output.split(b"\n")[:-1] if line.startswith(b"hook ")]
+            if actual == expected:
+                return output
+            assert actual == expected[:len(actual)], "Unexpected hook order or extra trace data"
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Missing hook events from {events}")
+            time.sleep(0.01)
+
+    return expect
+
+
+def check_trace_privacy(output, server):
+    sensitive = [TEST_TOKEN, "mcp-test", "model-test", "session-test", "opaque-reasoning", "direct"]
+    for request in server.samples:
+        for item in request["input"]:
+            if item.get("role") == "user":
+                sensitive.extend(part["text"] for part in item["content"])
+    for sample in SAMPLES:
+        for item in sample:
+            if item["type"] == "function_call":
+                sensitive.append(json.loads(item["arguments"])["text"])
+    assert all(value.encode() not in output for value in sensitive), "Data leaked to stdout"
+
+
+def check(ws, server, expect_hooks):
     client = Session(ws)
     info = {"clientInfo": {"name": "test", "version": "1"}}
     client.rpc("initialize", info, "InitializeResponse")
@@ -351,36 +389,52 @@ def check(ws, server):
     status = client.rpc("mcpServerStatus/list", {}, "ListMcpServerStatusResponse")
     assert list(status["data"][0]["tools"]) == ["echo"]
     tid = client.rpc("thread/start", {}, "ThreadStartResponse")["thread"]["id"]
+    expect_hooks("SessionStart")
     args = {"threadId": tid, "server": "remote", "arguments": {"text": "direct"}}
     assert client.rpc("mcpServer/tool/call", dict(args, tool="hidden")) == -32602
     result = client.rpc(
         "mcpServer/tool/call", dict(args, tool="echo"), "McpServerToolCallResponse"
     )
     assert result["content"][0]["text"] == "direct"
+    expect_hooks()  # Direct MCP requests are outside the agent turn.
+    prompt = "UserPromptSubmit"
+    tool = ("PreToolUse", "PostToolUse")
+    done = ("Stop", "AfterAgent")
     client.turn(tid, "JSON response", "success", calls=("call_json",))
+    expect_hooks(prompt, *tool, *done)
     client.turn(tid, "Streamed response", "streamed", calls=("call_a", "call_b"))
+    expect_hooks(prompt, *tool, *tool, *done)
     client.turn(tid, "Recover after denied tool", "recovered")
+    expect_hooks(prompt, *done)
     client.turn(tid, "Fail before completing")
+    expect_hooks(prompt)
     client.turn(tid, "Interrupt me", stall=server.stalled)
+    expect_hooks(prompt, "Interrupt")
     server.release.set()
     client.turn(tid, "Resume", "after interrupt")
+    expect_hooks(prompt, *done)
     client.turn(tid, "Reject repeated tool call", calls=("call_repeat",))
+    expect_hooks(prompt, *tool)
     client.turn(tid, "Missing terminal event")
+    expect_hooks(prompt)
     client.turn(tid, "Continue after failures", "after errors")
+    expect_hooks(prompt, *done)
     check_requests(server)
 
 
-def main():
+@contextmanager
+def fixture():
     with Fixture() as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(server)
+            yield server
         finally:
             server.release.set()
             server.shutdown()
 
 
-def run(server):
+@contextmanager
+def host(server, volume=None, *, hook_trace=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -396,8 +450,15 @@ def run(server):
         "PORT": str(port),
     }
     binary = os.environ.get("WASM", "target/wasm32-wasmer-wasi/debug/codex-mcp-wasix.wasm")
-    args = ["wasmer", "run", "--net", *[f"--env={k}={v}" for k, v in env.items()], binary]
-    process = subprocess.Popen(args)
+    args = ["wasmer", "run", "--net"]
+    if volume is not None:
+        args.extend(["--volume", f"{volume}:/data"])
+        env["CODEX_STATE_DIR"] = "/data"
+    if hook_trace is not None:
+        env["CODEX_HOOK_TRACE"] = "1"
+    args.extend(f"--env={k}={v}" for k, v in env.items())
+    args.append(binary)
+    process = subprocess.Popen(args, stdout=hook_trace)
     try:
         for _ in range(300):
             assert process.poll() is None, "Wasmer exited during startup"
@@ -408,18 +469,24 @@ def run(server):
                 time.sleep(0.2)
         else:
             raise TimeoutError("Wasmer did not become ready")
-        url = f"ws://127.0.0.1:{port}/"
+        yield f"ws://127.0.0.1:{port}/"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def main():
+    with fixture() as server, TemporaryFile() as trace, host(server, hook_trace=trace) as url:
+        expect_hooks = hook_checker(trace)
         try:
             with connect(url):
                 raise AssertionError("Missing token accepted")
         except InvalidStatus as exc:
             assert exc.response.status_code == 401
         with connect(url, additional_headers={"Authorization": "Bearer " + TEST_TOKEN}) as ws:
-            check(ws, server)
-        print("Wasmer MCP, model turns, stream failure and interrupt checks passed")
-    finally:
-        process.terminate()
-        process.wait(timeout=10)
+            check(ws, server, expect_hooks)
+        check_trace_privacy(expect_hooks("SessionEnd"), server)
+        print("Wasmer MCP, model turns, stream failure, interrupt and hook checks passed")
 
 
 if __name__ == "__main__":

@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "codex-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "codex-protocol",
@@ -291,10 +291,11 @@ dependencies = [
 
 [[package]]
 name = "codex-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "codex-api",
+ "codex-hooks",
  "codex-protocol",
  "codex-utils-stream-parser",
  "reqwest",
@@ -329,6 +330,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-hooks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "codex-protocol",
+ "codex-utils-absolute-path",
+ "futures",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "codex-mcp-wasix"
 version = "0.1.0"
 dependencies = [
@@ -336,13 +351,14 @@ dependencies = [
  "axum",
  "codex-api",
  "codex-core",
+ "codex-hooks",
  "codex-protocol",
  "codex-utils-stream-parser",
- "rand 0.9.5",
  "reqwest",
  "serde_json",
  "sha1",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -355,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "codex-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chardetng",
  "chrono",

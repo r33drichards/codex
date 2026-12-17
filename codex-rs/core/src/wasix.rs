@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use codex_api::{ResponsesApiRequest, ResponsesApiTools};
+use codex_hooks::{HookPayload, Hooks, after_agent_payload, lifecycle::Session};
+use codex_protocol::ThreadId;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::{
     BaseInstructions, FunctionCallOutputPayload, ResponseInputItem, ResponseItem, input_text,
@@ -53,23 +55,50 @@ pub struct ModelClient {
     pub api_key: String,
 }
 
-#[derive(Default)]
 pub struct CodexThread {
+    pub id: ThreadId,
+    pub hooks: Hooks,
     history: Vec<ResponseItem>,
 }
 
+/// Held only until the app server has drained the final item events. A dropped
+/// or interrupted candidate cannot change the context of the next request.
+pub struct StagedTurn {
+    history: Vec<ResponseItem>,
+    payload: HookPayload,
+    pub hooks: Hooks,
+}
+
+impl StagedTurn {
+    pub fn input_messages(&self) -> &[String] {
+        let codex_hooks::HookEvent::AfterAgent { event } = &self.payload.hook_event;
+        &event.input_messages
+    }
+}
+
 impl CodexThread {
-    pub async fn run_turn(
-        &mut self,
+    pub fn new(id: ThreadId, history: Vec<ResponseItem>, hooks: Hooks) -> Self {
+        Self { id, history, hooks }
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub async fn stage_turn(
+        &self,
+        turn_id: &str,
         model: &ModelClient,
         tools: &mut impl RemoteTools,
         input: Vec<String>,
         events: mpsc::Sender<TurnEvent>,
-    ) -> Result<()> {
+    ) -> Result<StagedTurn> {
         ensure!(
             input.iter().any(|part| !part.trim().is_empty()),
             "empty user input"
         );
+        let session = self.hooks.lifecycle.session(self.id, &model.model);
+        session.user_prompt_submit(turn_id, &input).await?;
         let call_ids = self
             .history
             .iter()
@@ -82,13 +111,15 @@ impl CodexThread {
         history.push(
             ResponseInputItem::Message {
                 role: "user".into(),
-                content: input.into_iter().map(input_text).collect(),
+                content: input.iter().map(input_text).collect(),
                 phase: None,
             }
             .into(),
         );
         let definitions = serde_json::value::to_raw_value(&tools.definitions())?;
         let mut turn = RemoteTurn {
+            session,
+            turn_id,
             model,
             tools,
             history,
@@ -100,15 +131,35 @@ impl CodexThread {
         };
         // Drop the staged history on cancellation or failure. Never put half a
         // tool-call/output pair into a subsequent prompt.
-        turn_loop::run_turn(&mut turn, false)
+        let answer = turn_loop::run_turn(&mut turn, false)
             .await?
             .context("no assistant answer")?;
+        session.stop(turn_id, &answer).await?;
+        Ok(StagedTurn {
+            history: turn.history,
+            payload: after_agent_payload(self.id, turn_id, input, answer),
+            hooks: self.hooks.clone(),
+        })
+    }
+
+    pub async fn commit(&mut self, turn: StagedTurn) -> Result<()> {
+        ensure!(turn.payload.session_id == self.id, "wrong thread");
+        let responses = turn
+            .hooks
+            .dispatch_with_history(turn.payload, &turn.history)
+            .await;
+        ensure!(
+            !responses.iter().any(|r| r.result.should_abort_operation()),
+            "turn rejected"
+        );
         self.history = turn.history;
         Ok(())
     }
 }
 
 struct RemoteTurn<'a, T> {
+    session: Session<'a>,
+    turn_id: &'a str,
     model: &'a ModelClient,
     tools: &'a mut T,
     history: Vec<ResponseItem>,
@@ -168,6 +219,9 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
             (None, _) => failure("Unknown or unavailable MCP tool"),
             (_, None) => failure("Invalid tool arguments. Supply a JSON object."),
             (Some(tool), Some(args)) => {
+                self.session
+                    .pre_tool_use(self.turn_id, call_id, name, &args)
+                    .await?;
                 let mut item = json!({"id":call_id, "type":"mcpToolCall", "server":"remote",
                     "tool":tool, "arguments":args, "status":"inProgress"});
                 self.events.send(TurnEvent::Started(item.clone())).await?;
@@ -185,6 +239,15 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                             "completed"
                         });
                         item["result"] = serde_json::to_value(&output)?;
+                        self.session
+                            .post_tool_use(
+                                self.turn_id,
+                                call_id,
+                                name,
+                                &item["arguments"],
+                                &item["result"],
+                            )
+                            .await?;
                         ResponseInputItem::McpToolCallOutput {
                             call_id: call_id.into(),
                             output,

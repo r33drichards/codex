@@ -1,9 +1,13 @@
 [package]
 name = "codex-api"
-version = "0.0.0"
-edition = "2024"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
+workspace = "../../app-server/wasix"
+
+[lints]
+workspace = true
 
 [lib]
 path = "lib.rs"
@@ -23,5 +27,3 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "time", "sync"] }
 tracing = "0.1.44"
-
-[workspace]

@@ -16,8 +16,10 @@ the MCP server run elsewhere.
   conversion. WASIX-specific manifests select the needed modules from
   `codex-core`, `codex-api` and `codex-protocol`. The WASIX app has its own lockfile.
 - The WebSocket adapter implements the methods below. There is no terminal,
-  local command execution, local file tool, stdio MCP, native hook, OAuth
-  flow, multi-agent service, thread persistence or automatic compaction.
+  local command execution, local file tool, stdio MCP, OAuth flow,
+  multi-agent service or automatic compaction. The host can run
+  [in-process Codex hooks](#in-process-hooks) and optionally
+  [persist threads on a Wasmer volume](DURABILITY.md).
   The full desktop and CLI protocol is outside this target.
 
 ## Build and verify
@@ -34,6 +36,7 @@ cargo wasix build --release --locked
 wasmer package build -o target/codex-mcp.webc
 python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
+WASM=target/codex-mcp.webc python3 test_resume.py
 ```
 
 The build writes `target/wasm32-wasmer-wasi/release/codex-mcp-wasix.wasm`.
@@ -47,7 +50,9 @@ Python test runs the packaged server under Wasmer with loopback fixtures
 and checks replies against this checkout's app-server JSON schemas. It
 covers authorization, disabled methods, tool filtering, JSON and SSE turns,
 ordered MCP calls, hidden citations, stream failure, duplicate calls,
-interruption and recovery. It uses no live accounts.
+interruption, hook order and recovery. The resume test launches separate
+Wasmer processes over a shared temporary volume and verifies the public turns
+and full model context after restart. Neither test uses a live account.
 
 To inspect the linked dependencies and Tokio features, run
 `cargo +wasix tree --locked --target wasm32-wasmer-wasi -e features`.
@@ -59,6 +64,8 @@ The process reads the following variables at runtime.
 
 | Variable | Purpose |
 | --- | --- |
+| CODEX_STATE_DIR | Optional absolute path to an existing, private, writable volume mount. Leave unset for ephemeral sessions |
+| CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets |
 | MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
@@ -107,7 +114,7 @@ with a configured tool and provide its expected arguments.
 {"id":5,"method":"turn/start","params":{"threadId":"THREAD_ID","input":[{"type":"text","text":"Use echo to repeat hello."}]}}
 ```
 
-Each socket owns one ephemeral thread. A text turn emits `turn/started`,
+Each socket owns one thread at a time. A text turn emits `turn/started`,
 `item/started`, optional `item/agentMessage/delta`, `item/completed` and
 `turn/completed`. The same MCP allowlist applies to direct and model calls.
 To interrupt a turn, use the ID returned by `turn/start` on the same socket.
@@ -118,14 +125,79 @@ To interrupt a turn, use the ID returned by `turn/start` on the same socket.
 
 The runtime waits for a successful model completion before dispatching
 calls. Repeated call IDs fail the turn. Only successful turns enter model
-history. Interrupting or losing the socket discards the in-progress history.
-A remote tool may already have acted, so check its state before repeating
-a request. Reconnect to clear context or refresh the tool catalog.
+history. An interrupt discards work in progress. Losing the socket before
+the final notification can leave a committed turn on the volume. Check the
+resumed thread and any remote tool effects before repeating a request.
 
 The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
 32 model steps per turn and 32 tool calls per step. Once the context is
-full, open a new socket.
+full, start a new thread on a new socket.
+
+## Resuming a thread
+
+By default threads live only on the WebSocket. To keep them across restarts,
+mount a [private Wasmer volume](DURABILITY.md) at `CODEX_STATE_DIR`.
+With this option, `thread/start` creates a durable thread unless you send
+`{"ephemeral":true}`. The response reports `thread.ephemeral`. Save
+`thread.id`. Treat thread and turn IDs as opaque strings. On a fresh authenticated connection, initialize as above and
+use this request in place of `thread/start`.
+
+```jsonl
+{"id":3,"method":"thread/resume","params":{"threadId":"THREAD_ID"}}
+```
+
+Resume returns the public completed turns, including the user's text. Add
+`"excludeTurns":true` to omit their display data from the response. The
+model still sees the complete stored context in either case. The server
+accepts only these two parameters. The server owns the storage path and
+model settings. Each app token represents one trusted tenant.
+
+The volume holds one immutable record per accepted turn, including the raw
+model items, encrypted reasoning when provided, tool arguments, outputs
+and the public turn. Transport credentials are excluded. Prompts and tool
+content may themselves contain secrets. There is no automatic pruning.
+Each thread is limited to 1,024 committed turns, 32,768 model items and
+16 MiB of turn records in addition to the model request limit above.
+A storage error or a conflicting revision fails the turn before local
+history advances. Reconnect and resume to read the latest committed state.
+
+## In-process hooks
+
+The WASIX host shares native Codex [hook types and AfterAgent dispatch](../../hooks/src/types.rs)
+and [event input schemas](../../hooks/src/schema.rs). Register trusted
+Rust callbacks in [configured_hooks](src/thread.rs) at build time. For
+example, a handler can veto a tool call before it leaves the server.
+
+```rust
+hooks.lifecycle.register(HookEventName::PreToolUse, Arc::new(|event| {
+    Box::pin(async move {
+        if event["tool_name"] == "mcp__remote__delete" {
+            return HookResult::FailedAbort("disabled".into());
+        }
+        HookResult::Success
+    })
+}));
+```
+
+- `SessionStart` receives `startup` or `resume`. `SessionEnd` runs on
+  connection teardown and is never required to save a turn.
+- `UserPromptSubmit` runs once per text turn. `PreToolUse` precedes each
+  validated model tool call. `PostToolUse` receives the parsed tool response.
+  Direct `mcpServer/tool/call` requests are outside the agent turn and do
+  not enter model history. Use `MCP_TOOLS` to restrict both paths.
+- `Interrupt` runs on an accepted interruption. A final answer runs `Stop`
+  and then native `AfterAgent` handlers. Register a
+  [`HistoryHook`](../../hooks/wasix/lib.rs) in `hooks.history` to borrow
+  the full staged `[ResponseItem]` separately from the serializable hook
+  payload. With storage enabled the volume callback runs last and writes
+  just the new turn.
+- Callbacks run in registration order. `FailedContinue` lets the next
+  handler run. `FailedAbort` vetoes the current operation. External effects
+  such as completed remote writes cannot be undone.
+
+This port supports the in-process subset. It does not load CLI hook files,
+spawn commands, dispatch hooks through MCP or accept handlers over the socket.
 
 ## Wasmer Edge
 
