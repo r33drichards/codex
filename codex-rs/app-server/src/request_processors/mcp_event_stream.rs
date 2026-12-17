@@ -8,21 +8,15 @@ use codex_app_server_protocol::McpServerEventStreamNotification;
 use codex_app_server_protocol::McpServerEventStreamStartParams;
 use codex_app_server_protocol::ServerNotification;
 use codex_core::CodexThread;
-use codex_core::TurnInput;
-use codex_core::TurnInputRequest;
+use codex_core::McpEventStreamAuthChanges;
 use codex_core::TurnInputSubmission;
-use codex_core::TurnStartOptions;
-use codex_login::AuthManager;
-use codex_mcp::McpEventNotification;
+use codex_core::mcp_event_turn_input;
 use codex_mcp::McpEventStream;
 use codex_mcp::McpEventsDisabled;
 use codex_protocol::ThreadId;
-use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::ResponseItem;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::mcp_processor::McpRequestProcessor;
@@ -188,45 +182,6 @@ impl McpEventStreams {
     }
 }
 
-/// Server data is an unpaired tool result, never a user message. Keep transport
-/// metadata and subscription arguments out of model input.
-fn event_turn_input(
-    subscription: &McpServerEventStreamStartParams,
-    notification: &McpEventNotification,
-) -> Option<TurnInputRequest> {
-    if notification.method != "notifications/events/event" {
-        return None;
-    }
-    let params = notification.params.as_ref()?;
-    if params.get("name")?.as_str()? != subscription.name {
-        return None;
-    }
-    let mut output = serde_json::json!({
-        "server": subscription.server,
-        "name": subscription.name,
-        "data": params.get("data")?,
-    });
-    for key in ["eventId", "timestamp"] {
-        if let Some(value) = params.get(key).filter(|value| value.is_string()) {
-            output[key] = value.clone();
-        }
-    }
-    let item = ResponseItem::FunctionCallOutput {
-        id: None,
-        call_id: None,
-        name: Some("event".to_string()),
-        namespace: Some("mcp".to_string()),
-        output: FunctionCallOutputPayload::from_text(output.to_string()),
-        internal_chat_message_metadata_passthrough: None,
-    };
-    Some(
-        TurnInputRequest::new(TurnInput::ResponseItem(item)).on_start(TurnStartOptions {
-            turn_trigger: Some("mcp_event".to_string()),
-            ..Default::default()
-        }),
-    )
-}
-
 async fn forward_events(
     connection_id: ConnectionId,
     params: &McpServerEventStreamStartParams,
@@ -308,7 +263,7 @@ async fn forward_events(
         let active = notification.method == "notifications/events/active";
         let terminated = notification.method == "notifications/events/terminated";
         let turn_input = if activated && stream.wake_on_event() {
-            event_turn_input(params, &notification)
+            mcp_event_turn_input(&params.server, &params.name, &notification)
         } else {
             None
         };
@@ -364,49 +319,5 @@ async fn forward_events(
             params: Value::Object(Default::default()),
         })
         .await;
-    }
-}
-
-struct McpEventStreamAuthChanges {
-    manager: Arc<AuthManager>,
-    receiver: watch::Receiver<u64>,
-    revision: u64,
-    principal: Option<(Option<String>, Option<String>)>,
-}
-
-impl McpEventStreamAuthChanges {
-    fn new(manager: Arc<AuthManager>) -> Self {
-        let receiver = manager.auth_change_receiver();
-        let revision = *receiver.borrow();
-        let principal = manager
-            .auth_cached()
-            .map(|auth| (auth.get_account_id(), auth.get_chatgpt_user_id()));
-        Self {
-            manager,
-            receiver,
-            revision,
-            principal,
-        }
-    }
-
-    async fn changed(&mut self) {
-        loop {
-            if self
-                .manager
-                .auth_cached()
-                .map(|auth| (auth.get_account_id(), auth.get_chatgpt_user_id()))
-                != self.principal
-            {
-                return;
-            }
-            if self.receiver.changed().await.is_err() || self.principal == Some((None, None)) {
-                return;
-            }
-            let revision = *self.receiver.borrow_and_update();
-            if revision.wrapping_sub(self.revision) > 1 {
-                return;
-            }
-            self.revision = revision;
-        }
     }
 }

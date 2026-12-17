@@ -3197,6 +3197,31 @@
       ],
       "type": "object"
     },
+    "McpEventSubscription": {
+      "additionalProperties": false,
+      "description": "An event to subscribe to automatically on interactive root threads.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Server-specific filters, sent only with the subscription request.",
+          "type": "object"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Set false to pause this subscription without removing it.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Event name advertised by the server.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "McpServerAuth": {
       "description": "Authentication flow for an HTTP MCP server. Explicit credentials take precedence for OAuth and ChatGPT; EMA rejects alternate credentials and fallback.",
       "oneOf": [
@@ -4931,6 +4956,14 @@
           "default": null,
           "format": "double",
           "type": "number"
+        },
+        "subscriptions": {
+          "default": [],
+          "description": "Automatically listen on interactive root threads when events and wake_on_event are enabled.",
+          "items": {
+            "$ref": "#/definitions/McpEventSubscription"
+          },
+          "type": "array"
         },
         "supports_parallel_tool_calls": {
           "default": null,

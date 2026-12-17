@@ -22,6 +22,7 @@ use codex_app_server_protocol::McpServerEventStreamStartResponse;
 use codex_app_server_protocol::McpServerEventStreamStopParams;
 use codex_app_server_protocol::McpServerEventStreamStopResponse;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_config::types::AuthCredentialsStoreMode;
@@ -42,18 +43,17 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-#[test_case::test_case("codex_apps", false; "hosted")]
-#[test_case::test_case("issues", false; "configured")]
-#[test_case::test_case("issues", true; "wake_policy_changed_during_reconnect")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
-    server: &str,
-    finish_before_reload: bool,
-) -> Result<()> {
-    let responses_server = responses::start_mock_server().await;
+struct HttpEvents {
+    url: String,
+    started: mpsc::UnboundedReceiver<Value>,
+    activate: Arc<Notify>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn start_http_events(server: &str, finish_before_reload: bool) -> Result<HttpEvents> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let apps_url = format!("http://{}", listener.local_addr()?);
-    let (stream_started_tx, mut stream_started_rx) = mpsc::unbounded_channel::<Value>();
+    let (stream_started_tx, stream_started_rx) = mpsc::unbounded_channel::<Value>();
     let allow_activation = Arc::new(Notify::new());
     let activation_gate = Arc::clone(&allow_activation);
     let router = Router::new().route(
@@ -84,7 +84,9 @@ async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
                         })),
                     )
                         .into_response(),
-                    Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                    Some("notifications/initialized" | "notifications/cancelled") => {
+                        StatusCode::ACCEPTED.into_response()
+                    }
                     Some("tools/list") => Json(json!({
                         "jsonrpc": "2.0",
                         "id": message["id"],
@@ -145,6 +147,29 @@ async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
     );
     let mcp_server = tokio::spawn(async move { axum::serve(listener, router).await });
 
+    Ok(HttpEvents {
+        url: apps_url,
+        started: stream_started_rx,
+        activate: allow_activation,
+        task: mcp_server,
+    })
+}
+
+#[test_case::test_case("codex_apps", false; "hosted")]
+#[test_case::test_case("issues", false; "configured")]
+#[test_case::test_case("issues", true; "wake_policy_changed_during_reconnect")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
+    server: &str,
+    finish_before_reload: bool,
+) -> Result<()> {
+    let responses_server = responses::start_mock_server().await;
+    let HttpEvents {
+        url: apps_url,
+        started: mut stream_started_rx,
+        activate: allow_activation,
+        task: mcp_server,
+    } = start_http_events(server, finish_before_reload).await?;
     let codex_home = TempDir::new()?;
     let config = MockResponsesConfig::new(&responses_server.uri());
     if server == "codex_apps" {
@@ -439,5 +464,169 @@ wake_on_event = true
         );
     }
     model.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_mcp_event_stream_follows_config_without_a_controller() -> Result<()> {
+    skip_if_remote!(Ok(()), "the stdio fixture runs on the local host");
+    let (model, _completions) = start_streaming_sse_server(
+        ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                vec![StreamingSseChunk {
+                    gate: None,
+                    body: responses::sse(vec![responses::ev_completed(id)]),
+                }]
+            })
+            .collect(),
+    )
+    .await;
+    let home = TempDir::new()?;
+    let command = toml::Value::String(stdio_server_bin()?);
+    let configure = |enabled: bool, name: &str| {
+        MockResponsesConfig::new(model.uri())
+            .disable_feature(Feature::EnableRequestCompression)
+            .disable_feature(Feature::Apps)
+            .with_extra_config(&format!(
+                r#"
+[mcp_servers.chat]
+command = {command}
+events = true
+wake_on_event = true
+[[mcp_servers.chat.subscriptions]]
+name = "{name}"
+enabled = {enabled}
+arguments = {{ inbox = "private-filter" }}
+[[mcp_servers.chat.subscriptions]]
+name = "always-paused"
+enabled = false
+"#
+            ))
+            .write(home.path())
+    };
+    configure(/*enabled*/ true, "message.created")?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    // A helper that inherits the same MCP configuration must not compete
+    // with the user's thread for a single-consumer inbox.
+    app.start_thread(ThreadStartParams {
+        thread_source: Some(ThreadSource::Subagent),
+        ..Default::default()
+    })
+    .await?;
+    app.assert_no_notification("turn/started", Duration::from_millis(200))
+        .await?;
+    let thread = app.start_thread(ThreadStartParams::default()).await?.thread;
+    let wait = Duration::from_secs(10);
+    for (index, name) in ["message.created", "resumed"].into_iter().enumerate() {
+        if index == 1 {
+            for enabled in [false, true] {
+                configure(enabled, name)?;
+                let reload = app
+                    .send_raw_request("config/mcpServer/reload", /*params*/ None)
+                    .await?;
+                let _: Value = timeout(wait, app.read_response(reload)).await??;
+                if !enabled {
+                    app.assert_no_notification("turn/started", Duration::from_millis(200))
+                        .await?;
+                }
+            }
+        }
+        let started: Value = timeout(wait, app.read_notification("turn/started")).await??;
+        assert_eq!(started["threadId"], thread.id);
+        let _: Value = timeout(wait, app.read_notification("turn/completed")).await??;
+        let requests = model.requests().await;
+        assert_eq!(requests.len(), index + 1);
+        let body: Value = serde_json::from_slice(&requests[index])?;
+        assert!(!body["input"].to_string().contains("private-filter"));
+        let output = body["input"]
+            .as_array()
+            .context("inputs")?
+            .iter()
+            .rev()
+            .find(|item| item["namespace"] == "mcp" && item["name"] == "event")
+            .context("missing automatic MCP input")?;
+        let payload: Value = serde_json::from_str(output["output"].as_str().context("event")?)?;
+        assert_eq!(
+            payload,
+            json!({"server":"chat", "name":name, "eventId":"fixture-1", "data":{"issue":42}})
+        );
+    }
+    timeout(wait, app.shutdown_gracefully()).await??;
+    model.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_mcp_event_stream_retries_only_while_waking_is_enabled() -> Result<()> {
+    let mut http = start_http_events("chat", /*finish_before_reload*/ true).await?;
+    let model = responses::start_mock_server().await;
+    let home = TempDir::new()?;
+    let configure = |wake: bool| {
+        MockResponsesConfig::new(&model.uri())
+            .disable_feature(Feature::Apps)
+            .with_extra_config(&format!(
+                r#"
+[mcp_servers.chat]
+url = "{}/mcp"
+events = true
+wake_on_event = {wake}
+[[mcp_servers.chat.subscriptions]]
+name = "message.created"
+arguments = {{ inbox = "code" }}
+"#,
+                http.url
+            ))
+            .write(home.path())
+    };
+    configure(/*wake*/ false)?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    app.start_thread(ThreadStartParams::default()).await?;
+    assert!(
+        timeout(Duration::from_millis(200), http.started.recv())
+            .await
+            .is_err(),
+        "an entry alone must not grant wake permission"
+    );
+    let wait = Duration::from_secs(10);
+    for wake in [true, false] {
+        configure(wake)?;
+        let reload = app
+            .send_raw_request("config/mcpServer/reload", /*params*/ None)
+            .await?;
+        let _: Value = timeout(wait, app.read_response(reload)).await??;
+        if wake {
+            for attempt in 0..2 {
+                let request = timeout(wait, http.started.recv())
+                    .await?
+                    .context("expected a new subscription request")?;
+                assert_eq!(request["params"]["name"], "message.created");
+                assert_eq!(request["params"]["arguments"], json!({"inbox":"code"}));
+                if attempt == 0 {
+                    // The fixture activates, sends an unrelated event and ends
+                    // this request. Revoke access during the next activation.
+                    http.activate.notify_one();
+                }
+            }
+        }
+    }
+    http.activate.notify_one();
+    assert!(
+        timeout(Duration::from_millis(2300), http.started.recv())
+            .await
+            .is_err(),
+        "disabled automatic streams must not reconnect"
+    );
+    app.assert_no_notification("turn/started", Duration::from_millis(100))
+        .await?;
+    timeout(wait, app.shutdown_gracefully()).await??;
+    http.task.abort();
+    let _ = http.task.await;
     Ok(())
 }

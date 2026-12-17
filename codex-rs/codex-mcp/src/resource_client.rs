@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::AutomaticMcpSubscription;
 use crate::McpEventStreamOpener;
 use crate::McpRuntime;
 use crate::connection_manager::McpConnectionSet;
@@ -380,7 +381,9 @@ impl McpResourceClient {
 
     /// Lists event definitions for an explicitly enabled server.
     pub async fn list_events_for_server(&self, server: &str) -> Result<McpEventCatalogSnapshot> {
-        let binding = self.runtime.latest_connections_for_event_server(server)?;
+        let binding = self
+            .runtime
+            .latest_connections_for_event_server(server, /*expected*/ None)?;
         let cache_key = McpResourceClientCacheKey(Arc::downgrade(&binding.connections));
         let (managed, request_timeout) = binding.connections.client_by_name(server).await?;
         let result = managed
@@ -425,7 +428,42 @@ impl McpResourceClient {
         arguments: &Value,
         request_meta: Option<&Map<String, Value>>,
     ) -> Result<McpEventStream> {
-        let binding = self.runtime.latest_connections_for_event_server(server)?;
+        self.open_subscription(
+            server,
+            event_name,
+            arguments,
+            request_meta,
+            /*expected*/ None,
+        )
+        .await
+    }
+
+    /// Revalidate the saved policy before each automatic open, including retries.
+    pub async fn open_automatic_event_stream(
+        &self,
+        watch: &AutomaticMcpSubscription,
+    ) -> Result<McpEventStream> {
+        self.open_subscription(
+            &watch.server,
+            &watch.subscription.name,
+            &json!(watch.subscription.arguments),
+            /*request_meta*/ None,
+            Some(watch),
+        )
+        .await
+    }
+
+    async fn open_subscription(
+        &self,
+        server: &str,
+        event_name: &str,
+        arguments: &Value,
+        request_meta: Option<&Map<String, Value>>,
+        expected: Option<&AutomaticMcpSubscription>,
+    ) -> Result<McpEventStream> {
+        let binding = self
+            .runtime
+            .latest_connections_for_event_server(server, expected)?;
         let (managed, _) = binding.connections.client_by_name(server).await?;
         // Startup can span a refresh that revoked this subscription.
         if !matches!(binding.cancellation.has_changed(), Ok(false)) {
