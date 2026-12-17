@@ -282,7 +282,7 @@ async fn mcp_event_stream_waits_for_activation_forwards_events_and_cancels(
             ))
             .write(codex_home.path())?;
         let reload = app_server
-            .send_raw_request("config/mcpServer/reload", None)
+            .send_raw_request("config/mcpServer/reload", /*params*/ None)
             .await?;
         let _: Value = timeout(Duration::from_secs(10), app_server.read_response(reload)).await??;
         let terminated: McpServerEventStreamNotification = timeout(
@@ -405,7 +405,7 @@ wake_on_event = true
                 format!("notifications/events/{phase}")
             );
         }
-        timeout(wait, model.wait_for_request_count(1)).await?;
+        timeout(wait, model.wait_for_request_count(/*count*/ 1)).await?;
     }
     assert!(release.send(()).is_ok());
     let started: Value = timeout(wait, app.read_notification("turn/started")).await??;
