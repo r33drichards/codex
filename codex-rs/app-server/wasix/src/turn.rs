@@ -74,7 +74,7 @@ pub async fn run(
     ws: &mut WebSocket,
     thread: &mut Thread,
     model: &ModelClient,
-    remote: &mut Mcp,
+    tools: &mut Mcp,
     input: Vec<String>,
     thread_id: &Value,
     request_id: &Value,
@@ -96,7 +96,7 @@ pub async fn run(
     };
     let (tx, mut events) = mpsc::channel(16);
     let result = {
-        let running = thread.core.stage_turn(&turn_id, model, remote, input, tx);
+        let running = thread.core.stage_turn(&turn_id, model, tools, input, tx);
         tokio::pin!(running);
         loop {
             tokio::select! {
@@ -155,7 +155,7 @@ pub async fn run(
 pub async fn heartbeat(
     thread: &mut Thread,
     model: &ModelClient,
-    remote: &mut Mcp,
+    tools: &mut Mcp,
     turn_id: &str,
     envelope: String,
 ) -> Result<()> {
@@ -163,7 +163,7 @@ pub async fn heartbeat(
     let (tx, mut events) = mpsc::channel(16);
     let running = thread
         .core
-        .stage_heartbeat(turn_id, model, remote, envelope, tx);
+        .stage_heartbeat(turn_id, model, tools, envelope, tx);
     let collect = async {
         let mut items = Vec::new();
         while let Some(event) = events.recv().await {

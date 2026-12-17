@@ -1,7 +1,7 @@
 //! Wasmer supplies the clock tick. Every other decision comes from the durable
 //! schedule for an authenticated thread, including which occurrence to claim.
 use crate::storage::{Store, directory, positive_id, read_record};
-use crate::{mcp::Mcp, model_client, recurrence, thread::Thread, turn};
+use crate::{mcp::Source, model_client, recurrence, thread::Thread, turn};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use codex_core::heartbeat_input;
@@ -201,17 +201,19 @@ pub fn manage(store: &Store, id: ThreadId, method: &str, params: &Value) -> Resu
 pub struct Scheduler {
     store: Store,
     client: Client,
+    tools: Source,
     hooks: Hooks,
 }
 
 impl Scheduler {
-    pub fn new(store: Store, client: Client, hooks: Hooks) -> Result<Self> {
+    pub fn new(store: Store, client: Client, tools: Source, hooks: Hooks) -> Result<Self> {
         let root = store.heartbeat_root();
         fs::create_dir_all(&root)?;
         directory(&root)?;
         Ok(Self {
             store,
             client,
+            tools,
             hooks,
         })
     }
@@ -274,7 +276,7 @@ impl Scheduler {
             &task.instructions,
         )?;
         let model = model_client(&self.client, &std::env::var("OPENAI_MODEL")?)?;
-        let mut remote = Mcp::open(self.client.clone()).await?;
+        let mut tools = self.tools.open().await?;
         let (mut thread, _) = Thread::open(
             true,
             &json!({"threadId":task.thread_id, "excludeTurns":true}),
@@ -284,7 +286,7 @@ impl Scheduler {
         )
         .await?;
         let result = match thread.check_writable() {
-            Ok(()) => turn::heartbeat(&mut thread, &model, &mut remote, turn_id, envelope).await,
+            Ok(()) => turn::heartbeat(&mut thread, &model, &mut tools, turn_id, envelope).await,
             Err(error) => Err(error),
         };
         // A teardown callback cannot roll back a turn already committed to storage.

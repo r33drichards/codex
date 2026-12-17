@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+mcp-js-uniffi = { git = "https://github.com/r33drichards/mcp-js.git", rev = "fbe15a8d6f64804b8468401a5450e426250f9b97", features = ["generate-bindings"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 chrono = "0.4.43"

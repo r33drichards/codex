@@ -39,6 +39,7 @@ fetch https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi
   92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
 tar -xzf wasi-sdk-35.0-x86_64-linux.tar.gz
 echo "$root/wasi-sdk-35.0-x86_64-linux/bin" >> "$GITHUB_PATH"
+echo "WASI_SDK=$root/wasi-sdk-35.0-x86_64-linux" >> "$GITHUB_ENV"
 
 fetch https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz \
   e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe

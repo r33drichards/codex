@@ -8,8 +8,10 @@ independent tasks.
 ## Configure the clock
 
 1. [Deploy a durable app](DURABILITY.md#deploy-a-separate-app) with a trusted
-   Responses provider, model and MCP server. Grant only the tools you want
+   Responses provider, model and tool provider. Grant only the tools you want
    it to use unattended. All schedules in the app share this configuration.
+   [Embedded QuickJS](QUICKJS.md) starts each scheduled turn with fresh
+   execution history and artifact storage.
 2. Set a private `CODEX_HEARTBEAT_TOKEN` in the app. Generate at least 32
    random bytes, for example with `openssl rand -hex 32`. Use a separate
    value from `APP_TOKEN`. Omitting the token disables both the HTTP route

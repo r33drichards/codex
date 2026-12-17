@@ -38,20 +38,27 @@ jobs:
       - run: python -m pip install websockets==16.0 PyYAML==6.0.3 jsonschema==4.26.0
       - name: Check rollout behavior without deployment credentials
         run: python -m unittest discover -s .github/scripts -p test_deploy_wasix.py
+      - name: Install libclang for QuickJS bindings
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev
       - name: Install Wasmer and the WASIX toolchain
         run: bash .github/scripts/install-wasix.sh build
       - name: Test the shared turn driver and packaged server
         working-directory: codex-rs/app-server/wasix
         run: |
+          . ./quickjs-env.sh
           cargo wasix test --release --locked
           cargo wasix build --release --locked
           wasmer package build -o target/codex-mcp.webc
           WASM=target/codex-mcp.webc python test.py
+          WASM=target/codex-mcp.webc python test_quickjs.py
           WASM=target/codex-mcp.webc python test_resume.py
           WASM=target/codex-mcp.webc python test_heartbeat.py
       - name: Verify scheduled recall with the synthetic provider
         working-directory: codex-rs/app-server/wasix
         run: |
+          . ./quickjs-env.sh
           cargo wasix build --release --locked -p durable-fixture
           mkdir -p fixture/target/wasm32-wasmer-wasi/release
           cp target/wasm32-wasmer-wasi/release/durable-fixture.wasm fixture/target/wasm32-wasmer-wasi/release/

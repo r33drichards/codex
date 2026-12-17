@@ -1,6 +1,7 @@
-//! Reduced app-server protocol for a single remote MCP server per connection.
+//! Reduced app-server protocol for one configured MCP provider per connection.
 mod mcp;
 mod oidc;
+mod quickjs;
 mod recurrence;
 mod scheduler;
 mod storage;
@@ -18,7 +19,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use mcp::Mcp;
 use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
@@ -40,7 +40,6 @@ async fn main() -> Result<()> {
         auth.len() >= 24 && !auth.chars().any(char::is_whitespace),
         "APP_TOKEN must be at least 24 characters"
     );
-    mcp::endpoint("MCP_URL")?;
     let port = env::var("PORT")
         .unwrap_or_else(|_| "9000".into())
         .parse::<u16>()?;
@@ -56,6 +55,7 @@ async fn main() -> Result<()> {
         builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?);
     }
     let client = builder.build()?;
+    let tools = mcp::configured(client.clone())?;
     let storage = env::var_os("CODEX_STATE_DIR")
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;
@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("heartbeats require storage"))?,
             client.clone(),
+            tools.clone(),
             hooks.clone(),
         )?;
         app = app.route(
@@ -124,7 +125,7 @@ async fn main() -> Result<()> {
             }
             ws.max_message_size(256 * 1024)
                 .on_upgrade(move |socket| async move {
-                    let _ = serve(socket, client, storage, hooks).await;
+                    let _ = serve(socket, client, tools, storage, hooks).await;
                 })
         }),
     );
@@ -168,12 +169,22 @@ fn error(id: &V, code: i32, message: &str) -> V {
 async fn serve(
     ws: WebSocket,
     client: Client,
+    tools: mcp::Source,
     storage: Option<storage::Store>,
     hooks: codex_hooks::Hooks,
 ) -> Result<()> {
     let model = env::var("OPENAI_MODEL").unwrap_or_default();
     let mut thread = None;
-    let result = serve_requests(ws, client, storage.as_ref(), &hooks, &model, &mut thread).await;
+    let result = serve_requests(
+        ws,
+        client,
+        tools,
+        storage.as_ref(),
+        &hooks,
+        &model,
+        &mut thread,
+    )
+    .await;
     if let Some(thread) = thread {
         hooks
             .lifecycle
@@ -187,12 +198,13 @@ async fn serve(
 async fn serve_requests(
     mut ws: WebSocket,
     client: Client,
+    tools: mcp::Source,
     storage: Option<&storage::Store>,
     hooks: &codex_hooks::Hooks,
     model: &str,
     thread: &mut Option<thread::Thread>,
 ) -> Result<()> {
-    let mut remote = None;
+    let mut session = None;
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     while let Some(frame) = ws.recv().await {
         let Message::Text(text) = frame? else {
@@ -206,13 +218,13 @@ async fn serve_requests(
         let params = &req["params"];
         let method = req["method"].as_str().unwrap_or("");
         if method == "initialize" {
-            if remote.is_some() {
+            if session.is_some() {
                 send(&mut ws, error(id, -32600, "Already initialized")).await?;
                 continue;
             }
-            match Mcp::open(client.clone()).await {
+            match tools.open().await {
                 Ok(m) => {
-                    remote = Some(m);
+                    session = Some(m);
                     send(&mut ws,json!({"id":id,"result":{"userAgent":"codex-mcp-wasix/0.1","codexHome":"/","platformFamily":"wasm","platformOs":"wasi"}})).await?;
                 }
                 Err(_) => {
@@ -225,13 +237,13 @@ async fn serve_requests(
             }
             continue;
         }
-        let Some(m) = remote.as_mut() else {
+        let Some(m) = session.as_mut() else {
             send(&mut ws, error(id, -32600, "Initialize first")).await?;
             continue;
         };
         let reply = match method {
             "mcpServerStatus/list" => {
-                json!({"data":[{"name":"remote","tools":m.tools,"resources":[],"resourceTemplates":[],"authStatus":if env::var_os("MCP_TOKEN").is_some(){"bearerToken"}else{"unsupported"}}],"nextCursor":null})
+                json!({"data":[m.status()],"nextCursor":null})
             }
             "thread/resume" if storage.is_none() => {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
@@ -297,7 +309,7 @@ async fn serve_requests(
             }
             "mcpServer/tool/call" => {
                 let tool = params["tool"].as_str().unwrap_or("");
-                if params["server"] != "remote" || !m.tools.contains_key(tool) {
+                if !m.accepts(&params["server"], tool) {
                     send(&mut ws, error(id, -32602, "Unknown or disabled MCP tool")).await?;
                     continue;
                 }

@@ -3,17 +3,22 @@ use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value as V, json};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::pin::Pin;
+use std::sync::Arc;
 
 #[path = "../../../codex-mcp/src/mcp/tool_names.rs"]
 mod tool_names;
 
-const SERVER: &str = "remote";
 const FLAT_NAME_LIMIT: usize = 64;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
 pub fn endpoint(key: &str) -> Result<Url> {
-    let url = Url::parse(&env::var(key)?)?;
+    parse_endpoint(key, &env::var(key)?)
+}
+
+pub fn parse_endpoint(key: &str, value: &str) -> Result<Url> {
+    let url = Url::parse(value)?;
     ensure!(
         url.scheme() == "https"
             || (url.scheme() == "http"
@@ -64,13 +69,13 @@ pub async fn read(mut response: Response, id: Option<u64>) -> Result<V> {
 
 // Resolve names after the last page, since matching sanitized names on
 // different pages must receive different stable suffixes.
-fn model_bindings(tools: &Map<String, V>) -> BTreeMap<String, String> {
+fn model_bindings(server: &'static str, tools: &Map<String, V>) -> BTreeMap<String, String> {
     tool_names::normalize(
         tools.keys().cloned(),
         |name| tool_names::ToolNameInput {
-            server: SERVER,
+            server,
             environment: None,
-            namespace: SERVER,
+            namespace: server,
             connector_id: None,
             callable_name: name,
             raw_name: name,
@@ -84,42 +89,143 @@ fn model_bindings(tools: &Map<String, V>) -> BTreeMap<String, String> {
     .collect()
 }
 
-fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) -> Result<()> {
-    for tool in page["tools"].as_array().context("missing tools")? {
-        let Some(name) = tool["name"].as_str() else {
-            continue;
-        };
-        if !allowed.contains(name) || name.is_empty() || name.contains('\0') {
-            continue;
+// Apply the operator's allowlist before exposing any provider's tools to the
+// model or to direct WebSocket calls. Only the resulting catalog can dispatch.
+pub struct Catalog {
+    allowed: HashSet<String>,
+    tools: Map<String, V>,
+}
+
+impl Catalog {
+    fn new(allow: &str) -> Self {
+        Self {
+            allowed: allow
+                .split(',')
+                .map(|name| name.trim().to_owned())
+                .collect(),
+            tools: Map::new(),
         }
-        let schema = &tool["inputSchema"];
-        if !schema.is_object() || schema.get("type").is_some_and(|kind| kind != "object") {
-            continue;
-        }
-        tools.entry(name).or_insert_with(|| tool.clone());
     }
-    Ok(())
+
+    pub fn configured() -> Self {
+        Self::new(&env::var("MCP_TOOLS").unwrap_or_default())
+    }
+
+    pub fn extend<'a>(&mut self, items: impl IntoIterator<Item = &'a V>) {
+        for tool in items {
+            let Some(name) = tool["name"].as_str() else {
+                continue;
+            };
+            if !self.allowed.contains(name) || name.is_empty() || name.contains('\0') {
+                continue;
+            }
+            let schema = &tool["inputSchema"];
+            if !schema.is_object() || schema.get("type").is_some_and(|kind| kind != "object") {
+                continue;
+            }
+            self.tools.entry(name).or_insert_with(|| tool.clone());
+        }
+    }
+}
+
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// The operator selects a provider at startup. Each WebSocket and scheduled
+/// turn opens an independent session from the same factory.
+pub trait Provider: Send + Sync {
+    fn open(&self) -> Pending<'_, Mcp>;
+}
+
+pub type Source = Arc<dyn Provider>;
+
+pub fn configured(client: Client) -> Result<Source> {
+    match env::var("CODEX_MCP_PROVIDER").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("remote") => Ok(Arc::new(Http {
+            client,
+            url: endpoint("MCP_URL")?,
+        })),
+        Ok("quickjs") => Ok(Arc::new(crate::quickjs::Embedded::configured()?)),
+        _ => bail!("CODEX_MCP_PROVIDER must be remote or quickjs"),
+    }
+}
+
+pub trait Session: Send {
+    fn call<'a>(&'a mut self, name: &'a str, arguments: V) -> Pending<'a, V>;
 }
 
 pub struct Mcp {
+    server: &'static str,
+    auth_status: &'static str,
+    tools: Map<String, V>,
+    model_to_raw: BTreeMap<String, String>,
+    session: Box<dyn Session>,
+}
+
+impl Mcp {
+    pub fn new(
+        server: &'static str,
+        auth_status: &'static str,
+        catalog: Catalog,
+        session: impl Session + 'static,
+    ) -> Self {
+        Self {
+            server,
+            auth_status,
+            model_to_raw: model_bindings(server, &catalog.tools),
+            tools: catalog.tools,
+            session: Box::new(session),
+        }
+    }
+
+    pub fn status(&self) -> V {
+        json!({
+            "name": self.server,
+            "tools": self.tools,
+            "resources": [],
+            "resourceTemplates": [],
+            "authStatus": self.auth_status,
+        })
+    }
+
+    pub fn accepts(&self, server: &V, tool: &str) -> bool {
+        server == self.server && self.tools.contains_key(tool)
+    }
+
+    pub async fn call(&mut self, name: &str, args: V) -> Result<V> {
+        ensure!(
+            self.tools.contains_key(name) && args.is_object(),
+            "tool unavailable or invalid arguments"
+        );
+        self.session.call(name, args).await
+    }
+}
+
+struct Http {
+    client: Client,
+    url: Url,
+}
+
+impl Provider for Http {
+    fn open(&self) -> Pending<'_, Mcp> {
+        Box::pin(HttpSession::connect(self.client.clone(), self.url.clone()))
+    }
+}
+
+struct HttpSession {
     client: Client,
     url: Url,
     session: Option<String>,
     version: String,
     seq: u64,
-    pub tools: Map<String, V>,
-    model_to_raw: BTreeMap<String, String>,
 }
-impl Mcp {
-    pub async fn open(client: Client) -> Result<Self> {
+impl HttpSession {
+    async fn connect(client: Client, url: Url) -> Result<Mcp> {
         let mut m = Self {
             client,
-            url: endpoint("MCP_URL")?,
+            url,
             session: None,
             version: "2025-06-18".into(),
             seq: 0,
-            tools: Map::new(),
-            model_to_raw: BTreeMap::new(),
         };
         let init = m
             .rpc(
@@ -140,47 +246,21 @@ impl Mcp {
         );
         m.version = version.into();
         m.rpc("notifications/initialized", json!({})).await?;
-        let allow = env::var("MCP_TOOLS").unwrap_or_default();
-        let allowed = allow.split(',').map(str::trim).collect();
+        let mut catalog = Catalog::configured();
         let mut seen_cursors = HashSet::new();
         let mut params = json!({});
         for _ in 0..16 {
             let page = m.rpc("tools/list", params).await?;
-            collect_tools(&mut m.tools, &page, &allowed)?;
+            catalog.extend(page["tools"].as_array().context("missing tools")?);
             if page["nextCursor"].is_null() {
-                m.model_to_raw = model_bindings(&m.tools);
-                return Ok(m);
+                let auth = env::var_os("MCP_TOKEN").map_or("unsupported", |_| "bearerToken");
+                return Ok(Mcp::new("remote", auth, catalog, m));
             }
             let next = page["nextCursor"].as_str().context("invalid MCP cursor")?;
             ensure!(seen_cursors.insert(next.to_owned()), "repeated MCP cursor");
             params = json!({"cursor": next});
         }
         bail!("too many MCP pages")
-    }
-
-    pub fn model_tools(&self) -> Vec<V> {
-        self.model_to_raw
-            .iter()
-            .map(|(name, raw)| {
-                let tool = &self.tools[raw];
-                json!({
-                    "type": "function",
-                    "name": name,
-                    "description": tool["description"].as_str().unwrap_or_default(),
-                    "parameters": tool["inputSchema"],
-                    "strict": false,
-                })
-            })
-            .collect()
-    }
-
-    pub async fn call_model(&mut self, name: &str, args: V) -> Result<V> {
-        let raw = self
-            .model_to_raw
-            .get(name)
-            .context("unknown MCP function")?
-            .clone();
-        self.call(&raw, args).await
     }
 
     async fn rpc(&mut self, method: &str, params: V) -> Result<V> {
@@ -227,19 +307,33 @@ impl Mcp {
         );
         reply.get("result").cloned().context("no result")
     }
-    pub async fn call(&mut self, name: &str, args: V) -> Result<V> {
-        ensure!(
-            self.tools.contains_key(name) && args.is_object(),
-            "tool unavailable or invalid arguments"
-        );
-        self.rpc("tools/call", json!({"name":name,"arguments":args}))
-            .await
+}
+
+impl Session for HttpSession {
+    fn call<'a>(&'a mut self, name: &'a str, arguments: V) -> Pending<'a, V> {
+        Box::pin(self.rpc("tools/call", json!({"name":name,"arguments":arguments})))
     }
 }
 
 impl codex_core::RemoteTools for Mcp {
+    fn server(&self) -> &str {
+        self.server
+    }
+
     fn definitions(&self) -> Vec<V> {
-        self.model_tools()
+        self.model_to_raw
+            .iter()
+            .map(|(name, raw)| {
+                let tool = &self.tools[raw];
+                json!({
+                    "type": "function",
+                    "name": name,
+                    "description": tool["description"].as_str().unwrap_or_default(),
+                    "parameters": tool["inputSchema"],
+                    "strict": false,
+                })
+            })
+            .collect()
     }
 
     fn resolve(&self, name: &str) -> Option<&str> {
@@ -247,7 +341,11 @@ impl codex_core::RemoteTools for Mcp {
     }
 
     async fn call(&mut self, name: &str, arguments: V) -> Result<V> {
-        self.call_model(name, arguments).await
+        let raw = self
+            .resolve(name)
+            .context("unknown MCP function")?
+            .to_owned();
+        self.call(&raw, arguments).await
     }
 }
 
@@ -255,21 +353,62 @@ impl codex_core::RemoteTools for Mcp {
 mod tests {
     use super::*;
 
+    struct Echo;
+
+    impl Session for Echo {
+        fn call<'a>(&'a mut self, name: &'a str, args: V) -> Pending<'a, V> {
+            Box::pin(async move { Ok(json!([name, args])) })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_and_direct_calls_share_one_filtered_catalog() -> Result<()> {
+        use codex_core::RemoteTools;
+        let mut catalog = Catalog::new("read.file");
+        catalog.extend(&[
+            json!({"name":"read.file","inputSchema":{"type":"object"}}),
+            json!({"name":"hidden","inputSchema":{"type":"object"}}),
+        ]);
+        let mut mcp = Mcp::new("quickjs", "unsupported", catalog, Echo);
+        assert!(mcp.accepts(&json!("quickjs"), "read.file"));
+        assert!(!mcp.accepts(&json!("remote"), "read.file"));
+        assert_eq!(mcp.definitions()[0]["name"], "mcp__quickjs__read_file");
+        let direct = mcp.call("read.file", json!({})).await?;
+        assert_eq!(direct, json!(["read.file", {}]));
+        assert_eq!(
+            RemoteTools::call(&mut mcp, "mcp__quickjs__read_file", json!({})).await?,
+            direct
+        );
+        assert!(mcp.call("hidden", json!({})).await.is_err());
+        assert!(
+            RemoteTools::call(&mut mcp, "mcp__quickjs__hidden", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            RemoteTools::call(&mut mcp, "mcp__remote__read_file", json!({}))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn catalog_filters_before_normalization_and_preserves_raw_names() -> Result<()> {
-        let mut tools = Map::new();
+        let mut catalog = Catalog::new("echo.example,broken");
         let page = json!({"tools": [
             {"name":"echo.example","inputSchema":{"type":"object"}},
             {"name":"echo-example","inputSchema":{"type":"object"}},
             {"name":"broken","inputSchema":null},
             {"description":"missing name"}
         ]});
-        let allowed = HashSet::from(["echo.example", "broken"]);
-        collect_tools(&mut tools, &page, &allowed)?;
-        let names = model_bindings(&tools);
+        catalog.extend(page["tools"].as_array().context("test fixture")?);
+        let names = model_bindings("remote", &catalog.tools);
         assert_eq!(names.len(), 1);
         assert_eq!(names["mcp__remote__echo_example"], "echo.example");
-        assert_eq!(tools["echo.example"]["name"], "echo.example");
+        assert_eq!(catalog.tools["echo.example"]["name"], "echo.example");
+        let names = model_bindings("quickjs", &catalog.tools);
+        assert_eq!(names["mcp__quickjs__echo_example"], "echo.example");
         Ok(())
     }
 
@@ -284,11 +423,11 @@ mod tests {
                 {"name": long_name,"inputSchema":{"type":"object"}}
             ]}),
         ];
-        let mut tools = Map::new();
+        let mut catalog = Catalog::new(&format!("read.file,read-file,{long_name}"));
         for page in &pages {
-            collect_tools(&mut tools, page, &allowed)?;
+            catalog.extend(page["tools"].as_array().context("test fixture")?);
         }
-        let bindings = model_bindings(&tools);
+        let bindings = model_bindings("remote", &catalog.tools);
         assert_eq!(bindings.len(), 3);
         assert!(bindings.keys().all(|name| name.len() <= FLAT_NAME_LIMIT));
         assert!(!bindings.contains_key("mcp__remote__read_file"));
@@ -300,11 +439,11 @@ mod tests {
             allowed
         );
         pages.reverse();
-        tools.clear();
+        catalog.tools.clear();
         for page in &pages {
-            collect_tools(&mut tools, page, &allowed)?;
+            catalog.extend(page["tools"].as_array().context("test fixture")?);
         }
-        assert_eq!(bindings, model_bindings(&tools));
+        assert_eq!(bindings, model_bindings("remote", &catalog.tools));
         Ok(())
     }
 }

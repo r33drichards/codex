@@ -83,8 +83,8 @@ SAMPLES = [
 
 
 class Fixture(ThreadingHTTPServer):
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), Mock)
+    def __init__(self, handler):
+        super().__init__(("127.0.0.1", 0), handler)
         self.samples = []
         self.mcp_requests = []
         self.stalled = threading.Event()
@@ -92,6 +92,8 @@ class Fixture(ThreadingHTTPServer):
 
 
 class Mock(BaseHTTPRequestHandler):
+    samples = SAMPLES
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/responses":
@@ -115,7 +117,7 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(f"event: {event}\r\ndata: {data}\r\n\r\n".encode())
 
     def respond(self, step):
-        items = [dict(item, id=f"item_{step}_{i}") for i, item in enumerate(SAMPLES[step - 1])]
+        items = [dict(item, id=f"item_{step}_{i}") for i, item in enumerate(self.samples[step - 1])]
         response_id = f"resp_{step}"
         if step in (1, 2, 10):
             self.start()
@@ -277,7 +279,7 @@ class Session:
         validator(schema).validate(reply["result"])
         return reply["result"]
 
-    def turn(self, thread_id, text, answer=None, *, calls=(), stall=None):
+    def turn(self, thread_id, text, answer=None, *, calls=(), tool=("remote", "echo"), stall=None):
         params = {"threadId": thread_id, "input": [{"type": "text", "text": text}]}
         turn_id = self.rpc("turn/start", params, "TurnStartResponse")["turn"]["id"]
         interrupt_id = None
@@ -327,7 +329,7 @@ class Session:
         assert tuple(item["id"] for item in tools) == calls, tools
         for item in tools:
             assert item["id"] in started_items and completed_items[item["id"]] == item
-            assert item["server"] == "remote" and item["tool"] == "echo"
+            assert (item["server"], item["tool"]) == tool, item
             assert item["status"] == "completed"
         if stall is not None:
             assert completed["status"] == "interrupted", completed
@@ -423,8 +425,8 @@ def check(ws, server, expect_hooks):
 
 
 @contextmanager
-def fixture():
-    with Fixture() as server:
+def fixture(handler=Mock):
+    with Fixture(handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield server
@@ -433,17 +435,19 @@ def fixture():
             server.shutdown()
 
 
+def remote_provider(base):
+    return {"MCP_URL": base + "/mcp", "MCP_TOOLS": "echo", "MCP_TOKEN": "mcp-test"}
+
+
 @contextmanager
-def host(server, volume=None, *, hook_trace=None, heartbeat_token=None):
+def host(server, volume=None, *, hook_trace=None, heartbeat_token=None, provider=remote_provider):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{server.server_port}"
     env = {
+        **provider(base),
         "APP_TOKEN": TEST_TOKEN,
-        "MCP_URL": base + "/mcp",
-        "MCP_TOOLS": "echo",
-        "MCP_TOKEN": "mcp-test",
         "OPENAI_API_KEY": "model-test",
         "OPENAI_MODEL": "fixture",
         "RESPONSES_URL": base + "/responses",
