@@ -930,6 +930,15 @@ interactive turn before relying on it for unattended notifications. Codex treats
 these arguments as opaque filters. Persistence, catch-up and delivery guarantees
 depend on the server.
 
+With an Events-capable [mcp-js proxy](https://github.com/r33drichards/mcp-js/pull/473),
+enable `mcp_2026_07_28 = true` under `[features]`. Put both opt-ins and the
+subscription on the proxy's MCP server entry. For a source named `weechat`,
+use `name = "weechat__message.created"` and `arguments = { inbox = "codex" }`.
+That one connection can carry both tools and events. If your proxy only
+provides tools, keep the direct stream above and set `enabled_tools = []`
+under `[mcp_servers.weechat]` to hide duplicate tools. Use the same
+authenticated WeeChat owner and inbox on both connections.
+
 - Each entry has a nonempty `name`, optional object `arguments` (default `{}`)
   and optional `enabled` (default `true`). Up to 64 distinct name/argument pairs
   are allowed per server. Use the server's authentication settings for secrets.

@@ -16,6 +16,7 @@ use axum::response::sse::Event;
 use axum::response::sse::Sse;
 use axum::routing::post;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::ListMcpServerStatusResponse;
 use codex_app_server_protocol::McpServerEventNotification;
 use codex_app_server_protocol::McpServerEventStreamNotification;
 use codex_app_server_protocol::McpServerEventStreamStartResponse;
@@ -492,6 +493,7 @@ async fn automatic_mcp_event_stream_follows_config_without_a_controller() -> Res
                 r#"
 [mcp_servers.chat]
 command = {command}
+enabled_tools = []
 events = true
 wake_on_event = true
 [[mcp_servers.chat.subscriptions]]
@@ -555,6 +557,17 @@ enabled = false
             json!({"server":"chat", "name":name, "eventId":"fixture-1", "data":{"issue":42}})
         );
     }
+    // A separate gateway can provide tools while this connection only delivers events.
+    let status = app
+        .send_raw_request(
+            "mcpServerStatus/list",
+            Some(json!({"threadId": thread.id, "serverName": "chat"})),
+        )
+        .await?;
+    let inventory: ListMcpServerStatusResponse = timeout(wait, app.read_response(status)).await??;
+    assert_eq!(inventory.data.len(), 1);
+    assert_eq!(inventory.data[0].name, "chat");
+    assert!(inventory.data[0].tools.is_empty());
     timeout(wait, app.shutdown_gracefully()).await??;
     model.shutdown().await;
     Ok(())

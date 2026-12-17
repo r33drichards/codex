@@ -618,6 +618,7 @@ async fn automatic_mcp_subscription_filters_survive_a_config_edit() -> anyhow::R
     let server: McpServerConfig = toml::from_str(
         r#"
         command = "example"
+        enabled_tools = []
         events = true
         wake_on_event = true
         [[subscriptions]]
