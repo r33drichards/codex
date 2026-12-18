@@ -84,6 +84,7 @@ use crate::auth::storage::auth_storage_commit_guard;
 use crate::auth::storage::create_auth_storage;
 use crate::default_client::create_client;
 use crate::default_client::create_default_auth_client;
+pub use crate::device_code_wire::CLIENT_ID;
 use crate::oauth::ErrorBodyLimit;
 use crate::oauth::OAuthClient;
 use crate::oauth::OAuthError;
@@ -2017,9 +2018,6 @@ struct RefreshResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
 }
-
-// Shared constant for token refresh (client id used for oauth token refresh flow)
-pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 pub fn oauth_client_id() -> String {
     std::env::var(CLIENT_ID_OVERRIDE_ENV_VAR)

@@ -3,22 +3,39 @@ use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value as V, json};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use tokio::task::JoinSet;
+
+mod config;
+mod transport;
+pub use transport::EventServer;
 
 #[path = "../../../codex-mcp/src/mcp/tool_names.rs"]
 mod tool_names;
 
-const SERVER: &str = "remote";
+const LEGACY_VERSION: &str = "2025-06-18";
+const MODERN_VERSION: &str = "2026-07-28";
 const FLAT_NAME_LIMIT: usize = 64;
-
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
+fn legacy_protocol(version: &str) -> bool {
+    matches!(version, "2025-06-18" | "2025-03-26" | "2025-11-25")
+}
+
 pub fn endpoint(key: &str) -> Result<Url> {
-    let url = Url::parse(&env::var(key)?)?;
+    checked_url(&env::var(key).ok().context("missing endpoint")?)
+}
+
+fn checked_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw)?;
     ensure!(
-        url.scheme() == "https"
-            || (url.scheme() == "http"
-                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
-        "{key} requires HTTPS outside loopback"
+        url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))),
+        "expected HTTPS endpoint without credentials or fragment (HTTP allowed on loopback)"
     );
     Ok(url)
 }
@@ -62,26 +79,35 @@ pub async fn read(mut response: Response, id: Option<u64>) -> Result<V> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-// Resolve names after the last page, since matching sanitized names on
-// different pages must receive different stable suffixes.
-fn model_bindings(tools: &Map<String, V>) -> BTreeMap<String, String> {
-    tool_names::normalize(
-        tools.keys().cloned(),
-        |name| tool_names::ToolNameInput {
-            server: SERVER,
+type Binding = (String, String);
+
+// Normalize once across all servers and pages. Never parse a model-visible
+// name to determine the destination or the raw tool name.
+fn model_bindings(tools: impl IntoIterator<Item = Binding>) -> Result<BTreeMap<String, Binding>> {
+    let normalized = tool_names::normalize(
+        tools,
+        |(server, name)| tool_names::ToolNameInput {
+            server,
             environment: None,
-            namespace: SERVER,
+            namespace: server,
             connector_id: None,
             callable_name: name,
             raw_name: name,
             with_prefix: true,
         },
         FLAT_NAME_LIMIT,
-        |_| {}, // The raw catalog already has unique keys.
-    )
-    .into_iter()
-    .map(|(raw, namespace, name)| (format!("{namespace}__{name}"), raw))
-    .collect()
+        |_| {},
+    );
+    let mut bindings = BTreeMap::new();
+    for (binding, namespace, name) in normalized {
+        ensure!(
+            bindings
+                .insert(format!("{namespace}__{name}"), binding)
+                .is_none(),
+            "ambiguous flattened MCP tool name"
+        );
+    }
+    Ok(bindings)
 }
 
 fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) -> Result<()> {
@@ -101,55 +127,40 @@ fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) 
     Ok(())
 }
 
-pub struct Mcp {
-    client: Client,
-    url: Url,
-    session: Option<String>,
-    version: String,
+struct Connection {
+    server: EventServer,
+    events: bool,
     seq: u64,
-    pub tools: Map<String, V>,
-    model_to_raw: BTreeMap<String, String>,
+    tools: Map<String, V>,
 }
-impl Mcp {
-    pub async fn open(client: Client) -> Result<Self> {
-        let mut m = Self {
-            client,
-            url: endpoint("MCP_URL")?,
-            session: None,
-            version: "2025-06-18".into(),
-            seq: 0,
+
+impl Connection {
+    async fn open(client: Client, mut config: config::Config) -> Result<Self> {
+        let allow = std::mem::take(&mut config.tools);
+        let events = config.events;
+        let mut server = EventServer::new(client, config);
+        server.handshake().await?;
+        let mut connection = Self {
+            server,
+            events,
+            seq: 2,
             tools: Map::new(),
-            model_to_raw: BTreeMap::new(),
         };
-        let init = m
-            .rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": m.version,
-                    "capabilities": {},
-                    "clientInfo": {"name":"codex-mcp-wasix","version":env!("CARGO_PKG_VERSION")}
-                }),
-            )
-            .await?;
-        let version = init["protocolVersion"]
-            .as_str()
-            .context("protocol version missing")?;
-        ensure!(
-            matches!(version, "2025-06-18" | "2025-03-26" | "2025-11-25"),
-            "unsupported MCP version"
-        );
-        m.version = version.into();
-        m.rpc("notifications/initialized", json!({})).await?;
-        let allow = env::var("MCP_TOOLS").unwrap_or_default();
-        let allowed = allow.split(',').map(str::trim).collect();
+        if allow.is_empty() {
+            return Ok(connection);
+        }
+        let allowed = allow.iter().map(String::as_str).collect();
         let mut seen_cursors = HashSet::new();
         let mut params = json!({});
         for _ in 0..16 {
-            let page = m.rpc("tools/list", params).await?;
-            collect_tools(&mut m.tools, &page, &allowed)?;
+            let page = connection.rpc("tools/list", params).await?;
+            collect_tools(&mut connection.tools, &page, &allowed)?;
+            ensure!(
+                serde_json::to_vec(&connection.tools)?.len() <= MAX_BODY,
+                "catalog too large"
+            );
             if page["nextCursor"].is_null() {
-                m.model_to_raw = model_bindings(&m.tools);
-                return Ok(m);
+                return Ok(connection);
             }
             let next = page["nextCursor"].as_str().context("invalid MCP cursor")?;
             ensure!(seen_cursors.insert(next.to_owned()), "repeated MCP cursor");
@@ -158,11 +169,89 @@ impl Mcp {
         bail!("too many MCP pages")
     }
 
-    pub fn model_tools(&self) -> Vec<V> {
+    async fn rpc(&mut self, method: &str, params: V) -> Result<V> {
+        self.seq += 1;
+        self.server.rpc(self.seq, method, params).await
+    }
+}
+
+pub struct Mcp {
+    servers: BTreeMap<String, Connection>,
+    model_to_raw: BTreeMap<String, Binding>,
+}
+
+impl Mcp {
+    pub fn validate_config() -> Result<()> {
+        config::load().map(|_| ())
+    }
+
+    pub async fn open(client: Client) -> Result<Self> {
+        let mut pending = JoinSet::new();
+        for config in config::load()? {
+            pending.spawn(Connection::open(client.clone(), config));
+        }
+        // Avoid a partial catalog. A missing server could change the mapping
+        // of a colliding tool name retained in a resumed thread.
+        let mut servers = BTreeMap::new();
+        let mut catalog_size = 0;
+        while let Some(result) = pending.join_next().await {
+            let connection = result??;
+            catalog_size += serde_json::to_vec(&connection.tools)?.len();
+            ensure!(catalog_size <= MAX_BODY, "combined MCP catalog too large");
+            servers.insert(connection.server.name.clone(), connection);
+        }
+        let model_to_raw = model_bindings(servers.iter().flat_map(|(name, connection)| {
+            connection
+                .tools
+                .keys()
+                .map(move |raw| (name.clone(), raw.clone()))
+        }))?;
+        Ok(Self {
+            servers,
+            model_to_raw,
+        })
+    }
+
+    pub fn event_servers(&self) -> Vec<EventServer> {
+        self.servers
+            .values()
+            .filter(|s| s.events)
+            .map(|s| s.server.clone())
+            .collect()
+    }
+
+    pub fn status(&self) -> V {
+        let data = self.servers.iter().map(|(name, connection)| json!({
+            "name": name, "tools": connection.tools, "resources":[], "resourceTemplates":[],
+            "authStatus": if connection.server.authenticated() { "bearerToken" } else { "unsupported" },
+        })).collect::<Vec<_>>();
+        json!({"data": data, "nextCursor": null})
+    }
+
+    pub fn has_tool(&self, server: &str, raw: &str) -> bool {
+        self.servers
+            .get(server)
+            .is_some_and(|s| s.tools.contains_key(raw))
+    }
+
+    pub async fn call(&mut self, server: &str, raw: &str, args: V) -> Result<V> {
+        ensure!(
+            self.has_tool(server, raw) && args.is_object(),
+            "tool unavailable or invalid arguments"
+        );
+        let connection = self.servers.get_mut(server).context("unknown MCP server")?;
+        connection
+            .rpc("tools/call", json!({"name":raw,"arguments":args}))
+            .await
+    }
+}
+
+impl codex_core::RemoteTools for Mcp {
+    fn definitions(&self) -> Vec<V> {
         self.model_to_raw
             .iter()
-            .map(|(name, raw)| {
-                let tool = &self.tools[raw];
+            .map(|(name, (server, raw))| {
+                let tool = &self.servers[server].tools[raw];
                 json!({
                     "type": "function",
                     "name": name,
@@ -174,86 +263,55 @@ impl Mcp {
             .collect()
     }
 
-    pub async fn call_model(&mut self, name: &str, args: V) -> Result<V> {
-        let raw = self
+    fn server(&self, name: &str) -> Option<&str> {
+        self.model_to_raw
+            .get(name)
+            .map(|(server, _)| server.as_str())
+    }
+
+    fn resolve(&self, name: &str) -> Option<&str> {
+        self.model_to_raw.get(name).map(|(_, raw)| raw.as_str())
+    }
+
+    async fn call(&mut self, name: &str, arguments: V) -> Result<V> {
+        let (server, raw) = self
             .model_to_raw
             .get(name)
             .context("unknown MCP function")?
             .clone();
-        self.call(&raw, args).await
-    }
-
-    async fn rpc(&mut self, method: &str, params: V) -> Result<V> {
-        self.seq += 1;
-        let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
-        let notify = method.starts_with("notifications/");
-        if !notify {
-            body["id"] = json!(self.seq)
-        }
-        let mut request = self
-            .client
-            .post(self.url.clone())
-            .header("Accept", "application/json, text/event-stream")
-            .json(&body);
-        if method != "initialize" {
-            request = request.header("MCP-Protocol-Version", &self.version)
-        }
-        if let Some(session) = &self.session {
-            request = request.header("Mcp-Session-Id", session)
-        }
-        if let Ok(token) = env::var("MCP_TOKEN") {
-            request = request.bearer_auth(token)
-        }
-        let response = request.send().await?;
-        ensure!(
-            response.status().is_success(),
-            "MCP HTTP error {}",
-            response.status()
-        );
-        if method == "initialize" {
-            self.session = response
-                .headers()
-                .get("Mcp-Session-Id")
-                .map(|x| x.to_str().map(String::from))
-                .transpose()?;
-        }
-        if notify {
-            return Ok(V::Null);
-        }
-        let reply = read(response, Some(self.seq)).await?;
-        ensure!(
-            reply["id"] == self.seq && reply["jsonrpc"] == "2.0" && reply.get("error").is_none(),
-            "MCP request failed"
-        );
-        reply.get("result").cloned().context("no result")
-    }
-    pub async fn call(&mut self, name: &str, args: V) -> Result<V> {
-        ensure!(
-            self.tools.contains_key(name) && args.is_object(),
-            "tool unavailable or invalid arguments"
-        );
-        self.rpc("tools/call", json!({"name":name,"arguments":args}))
-            .await
-    }
-}
-
-impl codex_core::RemoteTools for Mcp {
-    fn definitions(&self) -> Vec<V> {
-        self.model_tools()
-    }
-
-    fn resolve(&self, name: &str) -> Option<&str> {
-        self.model_to_raw.get(name).map(String::as_str)
-    }
-
-    async fn call(&mut self, name: &str, arguments: V) -> Result<V> {
-        self.call_model(name, arguments).await
+        self.call(&server, &raw, arguments).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy(tools: &Map<String, V>) -> Result<BTreeMap<String, String>> {
+        let bindings = model_bindings(tools.keys().map(|name| ("remote".into(), name.clone())))?;
+        Ok(bindings
+            .into_iter()
+            .map(|(name, (_, raw))| (name, raw))
+            .collect())
+    }
+
+    #[test]
+    fn duplicate_tool_names_on_colliding_servers_use_separate_destinations() -> Result<()> {
+        let mut tools = [
+            ("a-b".to_owned(), "read".to_owned()),
+            ("a.b".to_owned(), "read".to_owned()),
+        ];
+        let catalog = model_bindings(tools.clone())?;
+        assert_eq!(catalog.len(), 2);
+        assert!(!catalog.contains_key("mcp__a_b__read"));
+        assert_eq!(
+            catalog.values().collect::<HashSet<_>>(),
+            tools.iter().collect::<HashSet<_>>()
+        );
+        tools.reverse();
+        assert_eq!(catalog, model_bindings(tools)?);
+        Ok(())
+    }
 
     #[test]
     fn catalog_filters_before_normalization_and_preserves_raw_names() -> Result<()> {
@@ -266,7 +324,7 @@ mod tests {
         ]});
         let allowed = HashSet::from(["echo.example", "broken"]);
         collect_tools(&mut tools, &page, &allowed)?;
-        let names = model_bindings(&tools);
+        let names = legacy(&tools)?;
         assert_eq!(names.len(), 1);
         assert_eq!(names["mcp__remote__echo_example"], "echo.example");
         assert_eq!(tools["echo.example"]["name"], "echo.example");
@@ -288,7 +346,7 @@ mod tests {
         for page in &pages {
             collect_tools(&mut tools, page, &allowed)?;
         }
-        let bindings = model_bindings(&tools);
+        let bindings = legacy(&tools)?;
         assert_eq!(bindings.len(), 3);
         assert!(bindings.keys().all(|name| name.len() <= FLAT_NAME_LIMIT));
         assert!(!bindings.contains_key("mcp__remote__read_file"));
@@ -304,7 +362,7 @@ mod tests {
         for page in &pages {
             collect_tools(&mut tools, page, &allowed)?;
         }
-        assert_eq!(bindings, model_bindings(&tools));
+        assert_eq!(bindings, legacy(&tools)?);
         Ok(())
     }
 }

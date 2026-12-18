@@ -2,6 +2,7 @@
 //! atomic on filesystems with POSIX rename semantics, including a local Wasmer
 //! volume. A conflicting writer cannot replace an already committed directory.
 use anyhow::{Context, Result, ensure};
+use codex_core::CodexThread;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use serde_json::Value;
@@ -97,7 +98,13 @@ impl Store {
             let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
             ensure!(delta.before == progress, "inconsistent thread history");
             progress = delta.after;
-            snapshot.history.extend(delta.items);
+            if is_compaction(&delta.turn) {
+                // A checkpoint replaces the active model context only. Keep
+                // the entire public transcript available to thread/resume.
+                snapshot.history = delta.items;
+            } else {
+                snapshot.history.extend(delta.items);
+            }
             snapshot.turns.push(delta.turn);
         }
         snapshot.revision = latest;
@@ -226,7 +233,13 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     }
     ensure!(flags.next().is_none(), "extra output metadata");
     validate(before, &items, &turn)?;
-    let after = (before.0 + bytes.len(), before.1 + items.len());
+    // Compaction frees active model items, never immutable volume bytes.
+    let active = if is_compaction(&turn) {
+        items.len()
+    } else {
+        before.1 + items.len()
+    };
+    let after = (before.0 + bytes.len(), active);
     Ok(Delta {
         before,
         after,
@@ -268,6 +281,10 @@ pub(crate) fn positive_id(text: &str) -> Result<usize> {
     Ok(n)
 }
 
+fn is_compaction(turn: &Value) -> bool {
+    matches!(turn["items"].as_array().map(Vec::as_slice), Some([item]) if item["type"] == "contextCompaction")
+}
+
 fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Result<()> {
     let raw = turn["id"].as_str().context("missing turn ID")?;
     ensure!(
@@ -287,14 +304,31 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
             );
         }
     }
+    if is_compaction(turn) {
+        ensure!(
+            (1..=MAX_ITEMS).contains(&count)
+                && items.len() <= MAX_ITEMS
+                && CodexThread::is_compaction_checkpoint(items),
+            "invalid compaction checkpoint"
+        );
+        return Ok(());
+    }
     ensure!(
         count <= MAX_ITEMS && items.len() <= MAX_ITEMS - count,
         "thread item limit reached"
     );
-    ensure!(
-        matches!(items.first(), Some(ResponseItem::Message { role, .. }) if role == "user"),
-        "missing user message"
-    );
+    // Unsolicited MCP events are intentionally unpaired tool outputs. Never
+    // permit an orphaned output from an ordinary tool invocation here.
+    match items.first() {
+        Some(ResponseItem::Message { role, .. }) if role == "user" => {}
+        Some(ResponseItem::FunctionCallOutput {
+            call_id: None,
+            namespace: Some(ns),
+            name: Some(name),
+            ..
+        }) if ns == "mcp" && name == "event" => {}
+        _ => anyhow::bail!("invalid turn input"),
+    }
     let mut pending = HashSet::new();
     let mut assistant = false;
     for item in &items[1..] {
@@ -415,6 +449,19 @@ pub(crate) mod tests {
             assert!(store.load(id).is_err());
             Ok(())
         })
+    }
+
+    #[test]
+    fn accepts_only_host_shaped_unpaired_event_input() -> Result<()> {
+        let mut items = messages()?;
+        let mut event = json!({"type":"function_call_output", "name":"event",
+            "namespace":"mcp", "output":"notification"});
+        items[0] = serde_json::from_value(event.clone())?;
+        validate((0, 0), &items, &completed(1))?;
+        event["call_id"] = json!("tool-1");
+        items[0] = serde_json::from_value(event)?;
+        assert!(validate((0, 0), &items, &completed(1)).is_err());
+        Ok(())
     }
 
     #[test]

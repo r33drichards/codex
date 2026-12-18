@@ -11,10 +11,11 @@ use codex_api::ResponseEvent;
 use codex_protocol::models::ResponseItem;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub(crate) struct Sample<'a> {
-    events: &'a mpsc::Sender<TurnEvent>,
+    events: Option<&'a mpsc::Sender<TurnEvent>>,
     step: usize,
     output: Vec<ResponseItem>,
     state: SamplingState,
@@ -27,12 +28,12 @@ pub(crate) struct Sample<'a> {
 
 impl<'a> Sample<'a> {
     pub(crate) fn new(
-        events: &'a mpsc::Sender<TurnEvent>,
+        events: impl Into<Option<&'a mpsc::Sender<TurnEvent>>>,
         step: usize,
         call_ids: &'a mut HashSet<String>,
     ) -> Self {
         Self {
-            events,
+            events: events.into(),
             step,
             output: Vec::new(),
             state: SamplingState::default(),
@@ -44,27 +45,34 @@ impl<'a> Sample<'a> {
         }
     }
 
+    // Compaction uses the same terminal-event and citation handling. A summary
+    // is private model history, so do not publish intermediate assistant output.
+    async fn emit(&self, event: TurnEvent) -> Result<()> {
+        if let Some(events) = self.events {
+            events.send(event).await?;
+        }
+        Ok(())
+    }
+
     async fn start_message(&mut self, item: &ResponseItem) -> Result<String> {
         let id = item
             .id()
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("msg-{}-{}", self.step, self.output.len()));
-        self.events
-            .send(TurnEvent::Started(
-                json!({"type":"agentMessage","id":id,"text":""}),
-            ))
-            .await?;
+        self.emit(TurnEvent::Started(
+            json!({"type":"agentMessage","id":id,"text":""}),
+        ))
+        .await?;
         Ok(id)
     }
 
     async fn delta(&self, id: &str, text: String) -> Result<()> {
         if !text.is_empty() {
-            self.events
-                .send(TurnEvent::Delta {
-                    id: id.into(),
-                    text,
-                })
-                .await?;
+            self.emit(TurnEvent::Delta {
+                id: id.into(),
+                text,
+            })
+            .await?;
         }
         Ok(())
     }
@@ -79,7 +87,7 @@ impl<'a> Sample<'a> {
                 let tail = self.parsers.finish_item(&id);
                 self.delta(&id, tail.visible_text).await?;
                 let text = last_assistant_message_from_item(&item, false);
-                self.events.send(TurnEvent::Completed(json!({
+                self.emit(TurnEvent::Completed(json!({
                     "type":"agentMessage","id":id,"text":text.as_deref().unwrap_or_default(),"phase":phase
                 }))).await?;
                 self.state.record_item(
@@ -111,7 +119,7 @@ impl<'a> Sample<'a> {
         Ok(())
     }
 
-    pub(crate) async fn receive(&mut self, event: ResponseEvent) -> Result<bool> {
+    async fn receive(&mut self, event: ResponseEvent) -> Result<bool> {
         match event {
             ResponseEvent::OutputItemAdded(item) => {
                 if let Some(text) = raw_assistant_output_text_from_item(&item) {
@@ -143,7 +151,7 @@ impl<'a> Sample<'a> {
     }
 
     // A Responses-compatible provider may return application/json despite stream=true.
-    pub(crate) async fn receive_json(&mut self, mut response: reqwest::Response) -> Result<()> {
+    async fn receive_json(&mut self, mut response: reqwest::Response) -> Result<()> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -169,7 +177,24 @@ impl<'a> Sample<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<(Vec<ResponseItem>, SamplingState)> {
+    pub(crate) async fn parse(
+        mut self,
+        response: reqwest::Response,
+    ) -> Result<(Vec<ResponseItem>, SamplingState)> {
+        if response
+            .headers()
+            .get("content-type")
+            .is_some_and(|h| h.as_bytes().starts_with(b"text/event-stream"))
+        {
+            let mut stream = codex_api::spawn_response_stream(response, Duration::from_secs(90));
+            while let Some(event) = stream.rx_event.recv().await {
+                if self.receive(event?).await? {
+                    break;
+                }
+            }
+        } else {
+            self.receive_json(response).await?;
+        }
         ensure!(
             self.completed && self.active_message.is_none(),
             "response ended before completion"

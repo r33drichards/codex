@@ -64,10 +64,9 @@ WASM=target/codex-mcp.webc python3 test_resume.py
 ```
 
 For a manual check, set `WASIX_ENV_FILE` to a private file outside the
-checkout containing a fresh `APP_TOKEN` and a trusted `MCP_URL`. Leave out
-model credentials and `MCP_TOOLS` for this check. Initialization connects
-to the MCP server for discovery. Wasmer's `--offline` flag applies only to
-package resolution.
+checkout containing a fresh `APP_TOKEN` and `MCP_SERVERS={}`. Leave out
+model credentials for this check. Wasmer's `--offline` flag applies only
+to package resolution.
 
 ```sh
 state_dir=$(mktemp -d)
@@ -107,10 +106,10 @@ wasmer deploy --owner "${WASMER_OWNER:?set WASMER_OWNER}" --path "$manifest" --n
 
 The first deployment creates the app and volume. The server cannot start
 until you configure its secrets. In the new app's **Environment Variables**
-tab, set a unique, high-entropy `APP_TOKEN` and the trusted `MCP_URL`.
-Mark credentials sensitive and choose **Save and redeploy**. Add
-`MCP_TOKEN`, a narrow `MCP_TOOLS` allowlist, `OPENAI_MODEL` and
-`OPENAI_API_KEY` only as needed. Keep keys in
+tab, set a unique, high-entropy `APP_TOKEN` and `MCP_SERVERS={}`.
+Mark credentials sensitive and choose **Save and redeploy**. Configure
+[remote tools](MULTI_MCP.md) and [model access](README.md#configuration)
+only as needed. [ChatGPT login](CHATGPT.md) requires a private app. Keep keys in
 [Wasmer app secrets](https://docs.wasmer.io/edge/learn/secrets).
 The deploy command's `--env-file` option embeds values in version configuration.
 

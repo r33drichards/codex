@@ -1,13 +1,10 @@
 use codex_http_client::HttpClient;
 use http::StatusCode;
-use serde::Deserialize;
-use serde::Serialize;
-use serde::de::Deserializer;
-use serde::de::{self};
 use std::time::Duration;
 use std::time::Instant;
 
 use crate::default_client::create_raw_auth_client;
+use crate::device_code_wire as wire;
 use crate::pkce::PkceCodes;
 use crate::server::ServerOptions;
 use std::io;
@@ -24,52 +21,14 @@ pub struct DeviceCode {
     interval: u64,
 }
 
-#[derive(Deserialize)]
-struct UserCodeResp {
-    device_auth_id: String,
-    #[serde(alias = "user_code", alias = "usercode")]
-    user_code: String,
-    #[serde(default, deserialize_with = "deserialize_interval")]
-    interval: u64,
-}
-
-#[derive(Serialize)]
-struct UserCodeReq {
-    client_id: String,
-}
-
-#[derive(Serialize)]
-struct TokenPollReq {
-    device_auth_id: String,
-    user_code: String,
-}
-
-fn deserialize_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s = String::deserialize(deserializer)?;
-    s.trim().parse::<u64>().map_err(de::Error::custom)
-}
-
-#[derive(Deserialize)]
-struct CodeSuccessResp {
-    authorization_code: String,
-    code_challenge: String,
-    code_verifier: String,
-}
-
 /// Request the user code and polling interval.
 async fn request_user_code(
     client: &HttpClient,
-    auth_base_url: &str,
+    url: &str,
     client_id: &str,
-) -> std::io::Result<UserCodeResp> {
-    let url = format!("{auth_base_url}/deviceauth/usercode");
-    let body = serde_json::to_string(&UserCodeReq {
-        client_id: client_id.to_string(),
-    })
-    .map_err(std::io::Error::other)?;
+) -> std::io::Result<wire::UserCodeResp> {
+    let body =
+        serde_json::to_string(&wire::UserCodeReq { client_id }).map_err(std::io::Error::other)?;
     let resp = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -99,23 +58,22 @@ async fn request_user_code(
 /// Poll token endpoint until a code is issued or timeout occurs.
 async fn poll_for_token(
     client: &HttpClient,
-    auth_base_url: &str,
+    url: &str,
     device_auth_id: &str,
     user_code: &str,
     interval: u64,
-) -> std::io::Result<CodeSuccessResp> {
-    let url = format!("{auth_base_url}/deviceauth/token");
-    let max_wait = Duration::from_secs(15 * 60);
+) -> std::io::Result<wire::CodeSuccessResp> {
+    let max_wait = wire::POLL_TIMEOUT;
     let start = Instant::now();
 
     loop {
-        let body = serde_json::to_string(&TokenPollReq {
-            device_auth_id: device_auth_id.to_string(),
-            user_code: user_code.to_string(),
+        let body = serde_json::to_string(&wire::TokenPollReq {
+            device_auth_id,
+            user_code,
         })
         .map_err(std::io::Error::other)?;
         let resp = client
-            .post(&url)
+            .post(url)
             .header("Content-Type", "application/json")
             .body(body)
             .send()
@@ -128,13 +86,14 @@ async fn poll_for_token(
             return resp.json().await.map_err(std::io::Error::other);
         }
 
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        if wire::poll_pending(status.as_u16()) {
             if start.elapsed() >= max_wait {
                 return Err(std::io::Error::other(
                     "device auth timed out after 15 minutes",
                 ));
             }
-            let sleep_for = Duration::from_secs(interval).min(max_wait - start.elapsed());
+            let sleep_for =
+                Duration::from_secs(interval).min(max_wait.saturating_sub(start.elapsed()));
             tokio::time::sleep(sleep_for).await;
             continue;
         }
@@ -164,15 +123,12 @@ fn print_device_code_prompt(verification_url: &str, code: &str) {
 
 pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<DeviceCode> {
     let base_url = opts.issuer.trim_end_matches('/');
-    let api_base_url = format!("{base_url}/api/accounts");
-    let client = create_raw_auth_client(
-        &format!("{api_base_url}/deviceauth/usercode"),
-        &opts.auth_route_config,
-    )?;
-    let uc = request_user_code(&client, &api_base_url, &opts.client_id).await?;
+    let url = format!("{base_url}{}", wire::USER_CODE_PATH);
+    let client = create_raw_auth_client(&url, &opts.auth_route_config)?;
+    let uc = request_user_code(&client, &url, &opts.client_id).await?;
 
     Ok(DeviceCode {
-        verification_url: format!("{base_url}/codex/device"),
+        verification_url: format!("{base_url}{}", wire::VERIFICATION_PATH),
         user_code: uc.user_code,
         device_auth_id: uc.device_auth_id,
         interval: uc.interval,
@@ -184,15 +140,12 @@ pub async fn complete_device_code_login(
     device_code: DeviceCode,
 ) -> std::io::Result<()> {
     let base_url = opts.issuer.trim_end_matches('/');
-    let api_base_url = format!("{base_url}/api/accounts");
-    let client = create_raw_auth_client(
-        &format!("{api_base_url}/deviceauth/token"),
-        &opts.auth_route_config,
-    )?;
+    let url = format!("{base_url}{}", wire::TOKEN_POLL_PATH);
+    let client = create_raw_auth_client(&url, &opts.auth_route_config)?;
 
     let code_resp = poll_for_token(
         &client,
-        &api_base_url,
+        &url,
         &device_code.device_auth_id,
         &device_code.user_code,
         device_code.interval,
@@ -203,7 +156,7 @@ pub async fn complete_device_code_login(
         code_verifier: code_resp.code_verifier,
         code_challenge: code_resp.code_challenge,
     };
-    let redirect_uri = format!("{base_url}/deviceauth/callback");
+    let redirect_uri = format!("{base_url}{}", wire::CALLBACK_PATH);
 
     let (tokens, _) = crate::server::exchange_code_for_tokens(
         base_url,

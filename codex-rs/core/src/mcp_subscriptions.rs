@@ -8,8 +8,6 @@ use codex_mcp::AutomaticMcpSubscription;
 use codex_mcp::McpEventNotification;
 use codex_mcp::McpEventStream;
 use codex_mcp::McpResourceClient;
-use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputRequest;
@@ -19,6 +17,9 @@ use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::CodexThread;
+
+#[path = "mcp_event_input.rs"]
+mod event_input;
 
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -164,31 +165,12 @@ pub fn mcp_event_turn_input(
     name: &str,
     notification: &McpEventNotification,
 ) -> Option<TurnInputRequest> {
-    if notification.method != "notifications/events/event" {
-        return None;
-    }
-    let params = notification.params.as_ref()?;
-    if params.get("name")?.as_str()? != name {
-        return None;
-    }
-    let mut output = serde_json::json!({
-        "server": server,
-        "name": name,
-        "data": params.get("data")?,
-    });
-    for key in ["eventId", "timestamp"] {
-        if let Some(value) = params.get(key).filter(|value| value.is_string()) {
-            output[key] = value.clone();
-        }
-    }
-    let item = ResponseItem::FunctionCallOutput {
-        id: None,
-        call_id: None,
-        name: Some("event".to_string()),
-        namespace: Some("mcp".to_string()),
-        output: FunctionCallOutputPayload::from_text(output.to_string()),
-        internal_chat_message_metadata_passthrough: None,
-    };
+    let item = event_input::from_notification(
+        server,
+        name,
+        &notification.method,
+        notification.params.as_ref()?,
+    )?;
     Some(
         TurnInputRequest::new(TurnInput::ResponseItem(item)).on_start(TurnStartOptions {
             turn_trigger: Some("mcp_event".to_string()),

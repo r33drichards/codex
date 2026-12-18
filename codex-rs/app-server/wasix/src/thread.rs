@@ -2,7 +2,7 @@
 use crate::millis;
 use crate::storage::{Snapshot, Store};
 use anyhow::{Context, Result, ensure};
-use codex_core::{CodexThread, StagedTurn};
+use codex_core::{CodexThread, ModelClient, StagedTurn};
 use codex_hooks::lifecycle::HookEventName;
 use codex_hooks::{HistoryHook, Hook, HookResult, Hooks};
 use codex_protocol::ThreadId;
@@ -142,25 +142,48 @@ impl Thread {
         ))
     }
 
+    pub async fn compact(&mut self, model: &ModelClient, completed: &mut Value) -> Result<()> {
+        self.check_writable()?;
+        let id = self.core.id;
+        let revision = self.revision;
+        let store = self.store.as_ref();
+        self.core
+            .compact(model, |items| {
+                completed["completedAt"] = json!(millis() / 1000);
+                completed["status"] = json!("completed");
+                if let Some(store) = store {
+                    store.append(id, revision, items, completed)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.revision += 1;
+        Ok(())
+    }
+
     pub async fn commit(&mut self, mut staged: StagedTurn, completed: &Value) -> Result<()> {
         if let Some(store) = &self.store {
             let store = store.clone();
             let revision = self.revision;
             let offset = self.core.history_len();
-            // The public turn contains only streamed results. Add the original
-            // user text for clients rebuilding a transcript after reconnect.
-            let content: Vec<_> = staged
-                .input_messages()
-                .iter()
-                .map(|text| json!({"type":"text","text":text,"text_elements":[]}))
-                .collect();
+            // Preserve validated multimodal input in the public transcript.
+            // Host-originated events may deliberately omit the user item.
+            let content = staged.public_input.take().unwrap_or_else(|| {
+                staged
+                    .input_messages()
+                    .iter()
+                    .map(|text| json!({"type":"text","text":text,"text_elements":[]}))
+                    .collect()
+            });
             let mut turn = completed.clone();
-            let user = json!({"id":format!("user-{}", turn["id"].as_str().context("missing turn ID")?),
-                "type":"userMessage","clientId":null,"content":content});
-            turn["items"]
-                .as_array_mut()
-                .context("missing items")?
-                .insert(0, user);
+            if !content.is_empty() {
+                let user = json!({"id":format!("user-{}", turn["id"].as_str().context("missing turn ID")?),
+                    "type":"userMessage","clientId":null,"content":content});
+                turn["items"]
+                    .as_array_mut()
+                    .context("missing items")?
+                    .insert(0, user);
+            }
             staged.hooks.history.push(HistoryHook {
                 name: "wasmer-volume".into(),
                 func: Arc::new(move |payload, history| {
