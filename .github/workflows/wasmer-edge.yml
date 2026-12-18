@@ -39,7 +39,10 @@ jobs:
       - name: Check rollout behavior without deployment credentials
         run: python -m unittest discover -s .github/scripts -p test_deploy_wasix.py
       - name: Install Wasmer and the WASIX toolchain
-        run: bash .github/scripts/install-wasix.sh build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          bash .github/scripts/install-wasix.sh build
       - name: Exercise device login with a loopback-only issuer
         working-directory: codex-rs/app-server/wasix
         run: |
@@ -51,15 +54,17 @@ jobs:
           cargo wasix test --release --locked
           cargo wasix build --release --locked
           wasmer package build -o target/codex-mcp.webc
+          cp -R licenses target/
           WASM=target/codex-mcp.webc python test_chatgpt.py --check-release
           WASM=target/codex-mcp.webc python test.py
           WASM=target/codex-mcp.webc python test_resume.py
           WASM=target/codex-mcp.webc python test_heartbeat.py
-      - name: Verify MCP events, compaction, subagents, skills and media
+      - name: Verify QuickJS, MCP events, compaction, subagents, skills and media
         working-directory: codex-rs/app-server/wasix
         env:
           WASM: target/codex-mcp.webc
         run: |
+          python test_quickjs.py
           python test_multi_mcp.py
           python test_events.py
           python test_compact.py
@@ -80,6 +85,7 @@ jobs:
           path: |
             codex-rs/app-server/wasix/target/wasm32-wasmer-wasi/release/codex-mcp-wasix.wasm
             codex-rs/app-server/wasix/target/codex-mcp.webc
+            codex-rs/app-server/wasix/target/licenses/
           if-no-files-found: error
           retention-days: 7
 

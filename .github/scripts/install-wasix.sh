@@ -38,7 +38,15 @@ rustc +wasix --version
 fetch https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-x86_64-linux.tar.gz \
   92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
 tar -xzf wasi-sdk-35.0-x86_64-linux.tar.gz
-echo "$root/wasi-sdk-35.0-x86_64-linux/bin" >> "$GITHUB_PATH"
+export WASI_SDK="$root/wasi-sdk-35.0-x86_64-linux"
+# shellcheck source=../../codex-rs/app-server/wasix/wasix-env.sh
+source "$GITHUB_WORKSPACE/codex-rs/app-server/wasix/wasix-env.sh"
+echo "$WASI_SDK/bin" >> "$GITHUB_PATH"
+{
+  echo "WASI_SDK=$WASI_SDK"
+  echo "CFLAGS_wasm32_wasmer_wasi=$CFLAGS_wasm32_wasmer_wasi"
+  echo "BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasmer_wasi=$BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasmer_wasi"
+} >> "$GITHUB_ENV"
 
 fetch https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz \
   e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe

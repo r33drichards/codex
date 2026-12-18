@@ -125,7 +125,10 @@ impl<'a> Sample<'a> {
                 );
                 ensure!(self.call_ids.insert(call_id.clone()), "duplicate call ID");
                 self.calls_in_step += 1;
-                ensure!(self.calls_in_step <= 32, "too many tool calls");
+                ensure!(
+                    self.calls_in_step <= crate::MAX_TOOL_CALLS_PER_STEP,
+                    "too many tool calls"
+                );
                 self.state.record_item(None, true);
             }
             ResponseItem::Reasoning { .. } => {}

@@ -1,6 +1,6 @@
 [package]
 version = "0.1.0"
-description = "MCP-only subset of the Codex app-server WebSocket protocol"
+description = "Codex WASIX app server with embedded QuickJS and remote MCP tools"
 entrypoint = "codex-mcp-wasix"
 
 [[module]]
