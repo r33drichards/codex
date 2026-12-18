@@ -76,6 +76,26 @@ fn authenticate<'a>(
     valid.then_some(id)
 }
 
+/// Short hash of the receipt for logs: correlates retries without
+/// logging message text, sender data, or the raw receipt id.
+fn receipt_hash(receipt: &str) -> String {
+    let digest = Sha256::digest(receipt.as_bytes());
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A duplicate whose turn already committed is acked (204); a duplicate
+/// whose turn is merely in flight must NOT be acked — the producer would
+/// mark it sent, and if the in-flight turn then dies (e.g. Edge
+/// disconnect) the reply is lost silently. 503 makes the producer retry
+/// with backoff until the turn commits or the claim goes stale.
+fn duplicate_status(committed: bool) -> StatusCode {
+    if committed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 fn turn_id(subscription: &str, receipt: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"codex:mcp:webhook:v1");
@@ -301,41 +321,82 @@ impl Receiver {
         }
         // Only operator configuration sets routing, tool selection and privileges.
         let turn = turn_id(&scope, receipt);
+        let hash = receipt_hash(receipt);
+        // Committed duplicate: the durable thread already holds this turn,
+        // so acking is safe — the reply is not at risk.
+        match self.committed(&turn) {
+            Ok(true) => {
+                println!(
+                    "webhook duplicate-committed source={} receipt={hash}",
+                    self.source
+                );
+                return Some(StatusCode::NO_CONTENT.into_response());
+            }
+            Ok(false) => {}
+            Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        }
         // Claim durably before sampling: producer retries and concurrent
-        // Edge replicas ack as duplicates instead of running a second turn
-        // (whose tool side effects would precede the commit race).
+        // Edge replicas must not run a second turn (whose tool side
+        // effects would precede the commit race). But an in-flight
+        // duplicate gets 503, not 204: acking it would let the producer
+        // mark the event sent while this turn can still die uncommitted.
         match self.store.claim_webhook(&turn, millis() / 1000, 120) {
             Ok(true) => {}
-            Ok(false) => return Some(StatusCode::NO_CONTENT.into_response()),
+            Ok(false) => {
+                // Recheck: the competing turn may have committed between
+                // the pre-check and the claim.
+                let committed = self.committed(&turn).unwrap_or(false);
+                if committed {
+                    println!(
+                        "webhook duplicate-committed source={} receipt={hash}",
+                        self.source
+                    );
+                } else {
+                    println!("webhook inflight-503 source={} receipt={hash}", self.source);
+                }
+                return Some(duplicate_status(committed).into_response());
+            }
             Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
         }
         let Ok(_active) = self.active.try_lock() else {
             self.store.release_webhook_claim(&turn);
+            println!("webhook inflight-503 source={} receipt={hash}", self.source);
             return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
         };
+        println!("webhook accepted source={} receipt={hash}", self.source);
         Some(
             match tokio::time::timeout(Duration::from_secs(55), self.run(&turn, event, trust)).await
             {
-                Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+                Ok(Ok(())) => {
+                    println!(
+                        "webhook turn-completed source={} receipt={hash}",
+                        self.source
+                    );
+                    StatusCode::NO_CONTENT.into_response()
+                }
                 _ => {
                     // Failed or interrupted: release so a retry can run. On
                     // timeout the dropped future may still hold the claim in
                     // another replica; staleness bounds that.
                     self.store.release_webhook_claim(&turn);
+                    println!("webhook turn-failed source={} receipt={hash}", self.source);
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
             },
         )
     }
 
-    async fn run(&self, id: &str, input: Value, trust_operator: bool) -> Result<()> {
-        if self
+    fn committed(&self, turn: &str) -> Result<bool> {
+        Ok(self
             .store
             .load(self.thread_id)?
             .turns
             .iter()
-            .any(|t| t["id"] == id)
-        {
+            .any(|t| t["id"] == turn))
+    }
+
+    async fn run(&self, id: &str, input: Value, trust_operator: bool) -> Result<()> {
+        if self.committed(id)? {
             return Ok(());
         }
         let model = self.provider.client().await?;
@@ -349,13 +410,7 @@ impl Receiver {
         .await?;
         // Recheck after opening so a replica that loaded the thread after a
         // competing commit cannot append the same receipt at the next revision.
-        if self
-            .store
-            .load(self.thread_id)?
-            .turns
-            .iter()
-            .any(|t| t["id"] == id)
-        {
+        if self.committed(id)? {
             return Ok(());
         }
         thread.check_writable()?;
@@ -426,6 +481,21 @@ mod tests {
             parse_sources(r#"[{"secret":"s","name":"n","thread":"t","trust":"root"}]"#).is_err()
         );
         assert!(parse_sources("[]").is_err());
+    }
+
+    #[test]
+    fn duplicate_acks_only_when_committed() {
+        assert_eq!(duplicate_status(true), StatusCode::NO_CONTENT);
+        assert_eq!(duplicate_status(false), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn receipt_hash_is_short_stable_and_opaque() {
+        let hash = receipt_hash("message-123");
+        assert_eq!(hash.len(), 12);
+        assert_eq!(hash, receipt_hash("message-123"));
+        assert_ne!(hash, receipt_hash("message-124"));
+        assert!(!hash.contains("message"));
     }
 
     #[test]
