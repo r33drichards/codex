@@ -33,7 +33,7 @@ pub struct Snapshot {
     pub archived: bool,
     pub receipts: Vec<Value>,
     // Physical revision and active model item count for each retained turn.
-    retained: Vec<(usize, usize)>,
+    pub(crate) retained: Vec<(usize, usize)>,
     pub created_at: Option<u64>,
     pub history: Vec<ResponseItem>,
     pub turns: Vec<Value>,
