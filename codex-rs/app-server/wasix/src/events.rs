@@ -22,8 +22,8 @@ use uuid::Uuid;
 const MAX_STREAMS: usize = 64;
 const MAX_WAKES_PER_MINUTE: usize = 8;
 const RECENT_IDS: usize = 128;
-pub(crate) fn webhook_item(value: &Value) -> Option<ResponseItem> {
-    event_input::from_notification("whatsapp", "message.created", "notifications/events/event", value)
+pub(crate) fn webhook_item(source: &str, name: &str, value: &Value) -> Option<ResponseItem> {
+    event_input::from_notification(source, name, "notifications/events/event", value)
 }
 
 const ACTIVE: &str = "notifications/events/active";

@@ -348,8 +348,10 @@ def webhook_restart():
         env = {
             "CODEX_EVENTS_WEBHOOK_SECRET": "whsec_" + base64.b64encode(secret).decode(),
             "CODEX_EVENTS_WEBHOOK_THREAD": tid,
-            "CODEX_EVENTS_WEBHOOK_CHAT": "chat1",
-            "CODEX_EVENTS_WEBHOOK_SENDER": "sender1",
+            "CODEX_EVENTS_WEBHOOK_NAME": "message.created",
+            "CODEX_EVENTS_WEBHOOK_SOURCE": "fixture",
+            "CODEX_EVENTS_WEBHOOK_FILTER": json.dumps({"chat_id": "chat1", "sender_id": "sender1"}),
+            "CODEX_EVENTS_WEBHOOK_DEDUPE_FIELD": "message_id",
         }
         event = {
             "eventId": "delivery-1", "name": "message.created",
@@ -372,6 +374,13 @@ def webhook_restart():
             with session(url) as client:
                 thread = client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"]
                 assert len(thread["turns"]) == 1
+        opted_in = {**env, "CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS": "1"}
+        with test.host(server, volume, extra_env=opted_in) as url:
+            second = {**event, "eventId": "delivery-3", "data": {**event["data"], "message_id": "msg2"}}
+            assert post(url, second)[0] == 204
+            assert len(server.samples) == 2
+            assert [tool["name"] for tool in server.samples[1]["tools"]] == ["mcp__remote__echo"]
+            assert not any(r["method"] == "tools/call" for r in server.mcp_requests)
 
 
 if __name__ == "__main__":

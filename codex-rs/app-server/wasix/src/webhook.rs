@@ -1,5 +1,5 @@
 //! Request-bound webhook turns with no tools. The durable thread is the receipt.
-use crate::{events, millis, model::Provider, storage::Store, thread::Thread};
+use crate::{mcp::Mcp, events, millis, model::Provider, storage::Store, thread::Thread};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -10,39 +10,28 @@ use axum::{
     routing::post,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use codex_core::{RemoteTools, TurnEvent};
+use codex_core::TurnEvent;
 use codex_hooks::Hooks;
 use codex_protocol::ThreadId;
 use ring::hmac;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
-const EVENT_NAME: &str = "message.created";
 const MAX_BODY: usize = 32 * 1024;
-
-struct NoTools;
-impl RemoteTools for NoTools {
-    fn definitions(&self) -> Vec<Value> {
-        vec![]
-    }
-    fn resolve(&self, _: &str) -> Option<&str> {
-        None
-    }
-    async fn call(&mut self, _: &str, _: Value) -> Result<Value> {
-        anyhow::bail!("webhook turns cannot use tools")
-    }
-}
 
 struct Receiver {
     store: Store,
     provider: Provider,
     hooks: Hooks,
     thread_id: ThreadId,
-    chat: String,
-    sender: String,
+    name: String,
+    source: String,
+    filter: Map<String, Value>,
+    dedupe_field: Option<String>,
+    enable_tools: bool,
     key: hmac::Key,
     active: Mutex<()>,
 }
@@ -73,12 +62,12 @@ fn authenticate<'a>(key: &hmac::Key, headers: &'a HeaderMap, raw: &[u8], now: u6
     valid.then_some(id)
 }
 
-fn turn_id(chat: &str, message: &str) -> String {
+fn turn_id(subscription: &str, receipt: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"codex:whatsapp:webhook:v1");
-    hash.update((chat.len() as u64).to_be_bytes());
-    hash.update(chat);
-    hash.update(message);
+    hash.update(b"codex:mcp:webhook:v1");
+    hash.update((subscription.len() as u64).to_be_bytes());
+    hash.update(subscription);
+    hash.update(receipt);
     Uuid::from_bytes(hash.finalize()[..16].try_into().expect("16 digest bytes")).to_string()
 }
 
@@ -91,15 +80,26 @@ pub(crate) fn configure(app: Router, store: Option<Store>, provider: Provider, h
         .and_then(|s| STANDARD.decode(s).ok())
         .filter(|s| s.len() >= 32)
         .context("configure a whsec_ webhook secret with at least 32 decoded bytes")?;
-    let chat = env::var("CODEX_EVENTS_WEBHOOK_CHAT")?;
-    let sender = env::var("CODEX_EVENTS_WEBHOOK_SENDER")?;
-    ensure!(!chat.trim().is_empty() && !sender.trim().is_empty(), "empty webhook allowlist");
+    let name = env::var("CODEX_EVENTS_WEBHOOK_NAME")?;
+    let source = env::var("CODEX_EVENTS_WEBHOOK_SOURCE").unwrap_or_else(|_| "webhook".into());
+    let filter: Map<String, Value> = serde_json::from_str(
+        &env::var("CODEX_EVENTS_WEBHOOK_FILTER").unwrap_or_else(|_| "{}".into()),
+    ).context("invalid webhook data filter")?;
+    let dedupe_field = env::var("CODEX_EVENTS_WEBHOOK_DEDUPE_FIELD").ok();
+    ensure!(!name.trim().is_empty() && name.len() <= 256 &&
+        !source.trim().is_empty() && source.len() <= 256 &&
+        dedupe_field.as_ref().is_none_or(|s| !s.is_empty() && s.len() <= 256),
+        "invalid webhook event name, source, or dedupe field");
+    let enable_tools = env::var("CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS").as_deref() == Ok("1");
     let receiver = Arc::new(Receiver {
         key: hmac::Key::new(hmac::HMAC_SHA256, &decoded),
         store: store.context("webhook turns require CODEX_STATE_DIR")?,
         thread_id: ThreadId::from_string(&env::var("CODEX_EVENTS_WEBHOOK_THREAD")?)?,
-        chat,
-        sender,
+        name,
+        source,
+        filter,
+        dedupe_field,
+        enable_tools,
         hooks,
         provider,
         active: Mutex::new(()),
@@ -123,29 +123,32 @@ impl Receiver {
                 None => StatusCode::BAD_REQUEST.into_response(),
             };
         }
-        let data = &event["data"];
-        if event["eventId"] != id || event["name"] != EVENT_NAME ||
-            data["chat_id"] != self.chat.as_str() || data["sender_id"] != self.sender.as_str() {
+        let Some(data) = event["data"].as_object() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if event["eventId"] != id || event["name"] != self.name.as_str() ||
+            !self.filter.iter().all(|(key, value)| data.get(key) == Some(value)) {
             return StatusCode::FORBIDDEN.into_response();
         }
-        let Some(message) = field(&data["message_id"], 256) else {
-            return StatusCode::BAD_REQUEST.into_response();
+        let receipt = match &self.dedupe_field {
+            Some(key) => match data.get(key).and_then(|v| field(v, 256)) {
+                Some(value) => value,
+                None => return StatusCode::BAD_REQUEST.into_response(),
+            },
+            None => id,
         };
-        let Some(text) = field(&data["text"], 8192) else {
+        // The signature does not cover a subscription header, so it must not
+        // affect the receipt key or permit replays under a different ID.
+        let scope = json!([self.source, self.name, self.filter]).to_string();
+        if field(&event["timestamp"], 64).is_none() {
             return StatusCode::BAD_REQUEST.into_response();
-        };
-        let Some(timestamp) = field(&event["timestamp"], 64) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
+        }
         let Ok(_active) = self.active.try_lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        // Keep remote body fields out of routing, tool selection and privileges.
-        let input = json!({
-            "name":EVENT_NAME,"eventId":id,"timestamp":timestamp,
-            "data":{"chat_id":self.chat,"sender_id":self.sender,"message_id":message,"text":text}
-        });
-        match tokio::time::timeout(Duration::from_secs(55), self.run(&turn_id(&self.chat, message), input)).await {
+        // Only operator configuration sets routing, tool selection and privileges.
+        let turn = turn_id(&scope, receipt);
+        match tokio::time::timeout(Duration::from_secs(55), self.run(&turn, event)).await {
             Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
             _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
@@ -169,9 +172,13 @@ impl Receiver {
             return Ok(());
         }
         thread.check_writable()?;
-        let item = events::webhook_item(&input).context("invalid webhook event")?;
+        let item = events::webhook_item(&self.source, &self.name, &input).context("invalid webhook event")?;
         let started = millis() / 1000;
-        let mut tools = NoTools;
+        let mut tools = if self.enable_tools {
+            Mcp::open(self.provider.http.clone()).await?
+        } else {
+            Mcp::empty()
+        };
         let (tx, mut rx) = mpsc::channel(16);
         let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
         let collect = async {
