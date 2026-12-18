@@ -55,6 +55,11 @@ fn authenticate<'a>(key: &hmac::Key, headers: &'a HeaderMap, raw: &[u8], now: u6
     let header = |name: &str| headers.get(name)?.to_str().ok();
     let id = header("webhook-id")?;
     let timestamp = header("webhook-timestamp")?;
+    let subscription = header("x-mcp-subscription-id")?;
+    if subscription.is_empty() || subscription.len() > 256 ||
+        !subscription.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
     if id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic()) ||
         timestamp.parse::<u64>().ok()?.abs_diff(now) > 300 {
         return None;
@@ -158,6 +163,11 @@ impl Receiver {
             &model.model,
             self.hooks.clone(),
         ).await?;
+        // Recheck after opening so a replica that loaded the thread after a
+        // competing commit cannot append the same receipt at the next revision.
+        if self.store.load(self.thread_id)?.turns.iter().any(|t| t["id"] == id) {
+            return Ok(());
+        }
         thread.check_writable()?;
         let item = events::webhook_item(&input).context("invalid webhook event")?;
         let started = millis() / 1000;
@@ -191,6 +201,7 @@ mod tests {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &[42; 32]);
         let raw = br#"{"eventId":"ev"}"#;
         let mut headers = HeaderMap::new();
+        headers.insert("x-mcp-subscription-id", "sub".parse().unwrap());
         headers.insert("webhook-id", "ev".parse().unwrap());
         headers.insert("webhook-timestamp", "1000".parse().unwrap());
         let signature = STANDARD.encode(hmac::sign(&key, br#"ev.1000.{"eventId":"ev"}"#));
