@@ -1,6 +1,7 @@
 //! Immutable records on a shared volume. Publishing a nonempty directory is
 //! atomic on filesystems with POSIX rename semantics, including a local Wasmer
 //! volume. A conflicting writer cannot replace an already committed directory.
+use crate::reasoning::Effort;
 use anyhow::{Context, Result, ensure};
 use codex_core::CodexThread;
 use codex_protocol::models::ResponseItem;
@@ -33,10 +34,28 @@ pub struct Snapshot {
     pub history: Vec<ResponseItem>,
     pub turns: Vec<Value>,
     pub code_mode: Option<Value>,
+    pub(crate) effort: Option<Effort>,
 }
 
 // Cumulative serialized bytes and model item count before this revision.
 type Checkpoint = (usize, usize);
+
+// Extend the existing two-element tuples only when a mode is selected.
+// The thread header covers empty threads. Each turn can override it in
+// the same atomic publication as its transcript and Code Mode snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ThreadHeader(
+    String,
+    u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<Effort>,
+);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TurnMetadata(
+    usize,
+    usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<Effort>,
+);
 
 // Preserve legacy six-field records. A changed private Code Mode snapshot
 // shares the checksum and atomic rename. Parse it separately so the outer
@@ -45,7 +64,7 @@ type Checkpoint = (usize, usize);
 struct Record(
     String,
     usize,
-    Checkpoint,
+    TurnMetadata,
     Vec<ResponseItem>,
     Vec<Option<bool>>,
     Value,
@@ -108,6 +127,7 @@ pub(crate) fn encode_snapshot(value: &Value) -> Result<Box<RawValue>> {
 struct Delta {
     before: Checkpoint,
     after: Checkpoint,
+    effort: Option<Effort>,
     items: Vec<ResponseItem>,
     turn: Value,
     code_mode: Option<Value>,
@@ -128,16 +148,21 @@ impl Store {
         Ok(Self { root })
     }
 
+    #[cfg(test)]
     pub fn create(&self, id: ThreadId) -> Result<()> {
+        self.create_with_effort(id, None)
+    }
+
+    pub(crate) fn create_with_effort(&self, id: ThreadId, effort: Option<Effort>) -> Result<()> {
         let key = id.to_string();
         self.publish(
             &self.root.join(&key),
-            &serde_json::to_vec(&(&key, crate::millis() / 1000))?,
+            &serde_json::to_vec(&ThreadHeader(key, crate::millis() / 1000, effort))?,
         )
     }
 
     pub fn load(&self, id: ThreadId) -> Result<Snapshot> {
-        let (path, created_at) = self.thread_path(id)?;
+        let (path, ThreadHeader(_, created_at, effort)) = self.thread_path(id)?;
         // Visit every slot through the highest one seen. A missing record or
         // gap must fail the resume, never silently truncate the conversation.
         let mut latest = 0;
@@ -153,6 +178,7 @@ impl Store {
         }
         let mut snapshot = Snapshot {
             created_at: Some(created_at),
+            effort,
             ..Snapshot::default()
         };
         let mut progress = (0, 0);
@@ -160,6 +186,7 @@ impl Store {
             let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
             ensure!(delta.before == progress, "inconsistent thread history");
             progress = delta.after;
+            snapshot.effort = delta.effort.or(snapshot.effort);
             if delta.code_mode.is_some() {
                 snapshot.code_mode = delta.code_mode;
             }
@@ -183,7 +210,7 @@ impl Store {
         items: &[ResponseItem],
         turn: &Value,
     ) -> Result<()> {
-        self.append_with_state(id, expected_revision, items, turn, None)
+        self.append_with_state(id, expected_revision, items, turn, None, None)
     }
 
     pub(crate) fn append_with_state(
@@ -193,6 +220,7 @@ impl Store {
         items: &[ResponseItem],
         turn: &Value,
         code_mode: Option<&Value>,
+        effort: Option<Effort>,
     ) -> Result<()> {
         ensure!(expected_revision < MAX_TURNS, "thread turn limit reached");
         let (path, _) = self.thread_path(id)?;
@@ -207,6 +235,7 @@ impl Store {
             prior.after
         };
         validate(before, items, turn)?;
+        let metadata = TurnMetadata(before.0, before.1, effort);
         let success: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
@@ -224,7 +253,7 @@ impl Store {
                 &(
                     id.to_string(),
                     revision,
-                    before,
+                    metadata,
                     items,
                     success,
                     turn,
@@ -234,7 +263,7 @@ impl Store {
         } else {
             serde_json::to_writer(
                 &mut bytes,
-                &(id.to_string(), revision, before, items, success, turn),
+                &(id.to_string(), revision, metadata, items, success, turn),
             )?;
         }
         ensure!(
@@ -248,12 +277,11 @@ impl Store {
         self.publish(&destination, &bytes)
     }
 
-    fn thread_path(&self, id: ThreadId) -> Result<(PathBuf, u64)> {
+    fn thread_path(&self, id: ThreadId) -> Result<(PathBuf, ThreadHeader)> {
         let path = self.root.join(id.to_string());
-        let (stored_id, created_at): (String, u64) =
-            serde_json::from_slice(&read_record(&path, 96)?)?;
-        ensure!(stored_id == id.to_string(), "wrong thread header");
-        Ok((path, created_at))
+        let header: ThreadHeader = serde_json::from_slice(&read_record(&path, 96)?)?;
+        ensure!(header.0 == id.to_string(), "wrong thread header");
+        Ok((path, header))
     }
 
     // Don't run unattended tools against a snapshot already known to be stale
@@ -311,6 +339,10 @@ impl Store {
         self.root.join("heartbeats-v1")
     }
 
+    pub(crate) fn recovery_root(&self) -> PathBuf {
+        self.root.join("recovery-v1")
+    }
+
     pub(crate) fn publish(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
         // Also reject a pre-existing empty directory or dangling symlink.
         match fs::symlink_metadata(destination) {
@@ -349,8 +381,9 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         checksum == &Sha1::digest(payload)[..],
         "corrupt thread record"
     );
-    let Record(thread, number, before, mut items, flags, turn, snapshot) =
+    let Record(thread, number, metadata, mut items, flags, turn, snapshot) =
         serde_json::from_slice(payload)?;
+    let before = (metadata.0, metadata.1);
     ensure!(
         thread == id.to_string() && number == revision,
         "misplaced thread record"
@@ -380,6 +413,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     Ok(Delta {
         before,
         after,
+        effort: metadata.2,
         items,
         turn,
         code_mode: snapshot,
@@ -590,6 +624,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn effort_survives_empty_threads_and_only_changes_with_the_winning_turn() -> Result<()> {
+        with_store(|store, id| {
+            store.create_with_effort(id, Some(Effort::High))?;
+            assert_eq!(store.load(id)?.effort, Some(Effort::High));
+            let items = messages()?;
+            store.append_with_state(
+                id,
+                0,
+                &items,
+                &completed(1),
+                None,
+                Some(Effort::Persistent),
+            )?;
+            assert!(
+                store
+                    .append_with_state(id, 0, &items, &completed(2), None, Some(Effort::Low))
+                    .is_err()
+            );
+            // Legacy records and compaction checkpoints carry no effort change.
+            store.append(id, 1, &items, &completed(3))?;
+            let snapshot = store.load(id)?;
+            assert_eq!(snapshot.effort, Some(Effort::Persistent));
+            assert_eq!(snapshot.turns, vec![completed(1), completed(3)]);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn preserves_private_and_visible_histories_and_rejects_stale_writers() -> Result<()> {
         with_store(|store, id| {
             assert!(store.load(id).is_err());
@@ -666,7 +728,7 @@ pub(crate) mod tests {
             ] {
                 assert!(
                     store
-                        .append_with_state(id, 0, &items, &turn, Some(&invalid))
+                        .append_with_state(id, 0, &items, &turn, Some(&invalid), None)
                         .is_err()
                 );
                 assert_eq!(store.load(id)?.revision, 0);
@@ -703,11 +765,11 @@ pub(crate) mod tests {
             // Existing volumes carry six-field records. Mix both formats.
             store.append(id, 0, &messages()?, &completed(1))?;
             let snapshot = json!({"key":{"private-value":[1,2]}, "other":null});
-            store.append_with_state(id, 1, &items, &completed(2), Some(&snapshot))?;
+            store.append_with_state(id, 1, &items, &completed(2), Some(&snapshot), None)?;
             let stale = json!({"key":"stale"});
             assert!(
                 store
-                    .append_with_state(id, 1, &items, &completed(3), Some(&stale))
+                    .append_with_state(id, 1, &items, &completed(3), Some(&stale), None)
                     .is_err()
             );
             let mut expected = messages()?;
@@ -717,7 +779,14 @@ pub(crate) mod tests {
             assert_eq!(snap.history, expected);
             assert_eq!(snap.turns, vec![completed(1), completed(2)]);
             let more = json!({"other":true});
-            store.append_with_state(id, 2, &messages()?, &completed(4), Some(&more))?;
+            store.append_with_state(
+                id,
+                2,
+                &messages()?,
+                &completed(4),
+                Some(&more),
+                Some(Effort::High),
+            )?;
             let mut compact = completed(5);
             compact["items"] = json!([{"type":"contextCompaction","id":"marker"}]);
             let prefix = include_str!("../../../prompts/templates/compact/summary_prefix.md");
@@ -728,7 +797,7 @@ pub(crate) mod tests {
             }]))?;
             assert!(
                 store
-                    .append_with_state(id, 3, &checkpoint, &compact, Some(&stale))
+                    .append_with_state(id, 3, &checkpoint, &compact, Some(&stale), None)
                     .is_err()
             );
             store.append(id, 3, &checkpoint, &compact)?;
@@ -736,6 +805,7 @@ pub(crate) mod tests {
             let volume = store.root.parent().context("missing volume")?;
             let restored = Store::new(volume.to_owned())?.load(id)?;
             assert_eq!(restored.code_mode, Some(more));
+            assert_eq!(restored.effort, Some(Effort::High));
             checkpoint.extend(messages()?);
             assert_eq!(restored.history, checkpoint);
             Ok(())

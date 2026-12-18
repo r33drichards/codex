@@ -90,7 +90,7 @@ pub async fn start(
                 frame = ws.recv() => match frame.transpose()? {
                     None | Some(Message::Close(_)) => return Ok(()),
                     Some(Message::Text(text)) => {
-                        if interrupt_request(ws, &text, &thread_id, &turn_id).await? {
+                        if interrupt_request(ws, &text, &thread_id, &turn_id,None).await? {
                             break None;
                         }
                     }

@@ -345,10 +345,11 @@ def check(server, volume, trace):
         session(url) as client,
     ):
         login(server, client, url)
-        tid = start(client, expect_ephemeral=True)
+        tid = start(client, expect_ephemeral=True, reasoningEffort="high")
         client.turn(tid, "Use echo", "success", calls=("call_json",))
         rejected, retry, follow_up = server.samples
         assert rejected == retry
+        assert all(sample["reasoning"]["effort"] == "high" for sample in server.samples)
         assert retry["prompt_cache_key"] == tid
         assert follow_up["input"][:2] == retry["input"][:2]
         assert follow_up["input"][-1]["type"] == "function_call_output"

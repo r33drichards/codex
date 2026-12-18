@@ -6,10 +6,13 @@ mod compact;
 mod events;
 mod extensions;
 mod input;
+mod journal;
 mod mcp;
 mod model;
 mod oidc;
 mod quickjs;
+mod reasoning;
+mod recovery;
 mod recurrence;
 mod scheduler;
 mod storage;
@@ -60,6 +63,7 @@ pub(crate) fn http_client() -> Result<reqwest::ClientBuilder> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    reasoning::Effort::configured()?;
     Mcp::validate_config()?;
     extensions::init()?;
     quickjs::init()?;
@@ -117,6 +121,9 @@ async fn main() -> Result<()> {
         );
     }
     let app = webhook::configure(app, storage.clone(), provider.clone(), hooks.clone())?;
+    if let Some(store) = storage.clone() {
+        recovery::start_worker(store, provider.clone(), hooks.clone());
+    }
     let app = app.route(
         "/",
         get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
@@ -211,7 +218,7 @@ async fn serve_requests(
                 for msg in delivery.messages { send(&mut ws, msg).await?; }
                 if let (Some(item), Some(active), Some(m)) = (delivery.wake, thread.as_mut(), remote.as_mut()) {
                     // An event queued during a turn must never overwrite a newer durable revision.
-                    if active.check_writable().is_err() || heartbeat_store.is_some_and(|store|
+                    if recovery::available(active).is_err() || active.check_writable().is_err() || heartbeat_store.is_some_and(|store|
                         active.is_durable() && scheduler::check_interactive(store, active).is_err())
                     {
                         // A sibling writer (including the scheduler) owns the newer
@@ -347,6 +354,10 @@ async fn serve_requests(
                     continue;
                 }
                 let resume = method == "thread/resume";
+                if !resume && thread::requested_effort(params).is_err() {
+                    send(&mut ws, error(id, -32602, "Invalid reasoning effort")).await?;
+                    continue;
+                }
                 match thread::Thread::open(resume, params, storage, &provider.model, hooks.clone())
                     .await
                 {
@@ -371,6 +382,26 @@ async fn serve_requests(
                             error(id, -32000, "Unable to create thread")
                         };
                         send(&mut ws, failure).await?;
+                        continue;
+                    }
+                }
+            }
+            "thread/recovery/get" | "thread/recovery/cancel" => {
+                let Some(active) = thread
+                    .as_ref()
+                    .filter(|t| t.is_durable() && params["threadId"] == t.core.id.to_string())
+                else {
+                    send(&mut ws, error(id, -32602, "Open the durable thread first")).await?;
+                    continue;
+                };
+                match recovery::manage(active, method, params) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        send(
+                            &mut ws,
+                            error(id, -32000, "Recovery unavailable or turn changed"),
+                        )
+                        .await?;
                         continue;
                     }
                 }
@@ -442,17 +473,30 @@ async fn serve_requests(
                 let Some(active) = thread.as_mut() else {
                     continue;
                 };
+                if recovery::available(active).is_err() {
+                    send(
+                        &mut ws,
+                        error(
+                            id,
+                            -32000,
+                            "Persistent turn pending. Check thread/recovery/get.",
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
                 // A background turn can advance a connected client's history.
-                if let Some(store) = heartbeat_store
-                    && active.is_durable()
-                    && scheduler::check_interactive(store, active).is_err()
+                if active.check_writable().is_err()
+                    || heartbeat_store.is_some_and(|store| {
+                        active.is_durable() && scheduler::check_interactive(store, active).is_err()
+                    })
                 {
                     send(
                         &mut ws,
                         error(
                             id,
                             -32000,
-                            "Heartbeat active or thread changed. Reconnect and resume.",
+                            "Thread changed, full or busy. Reconnect and resume.",
                         ),
                     )
                     .await?;
@@ -462,6 +506,10 @@ async fn serve_requests(
                     compact::start(&mut ws, active, &model, id).await?;
                     continue;
                 }
+                let Ok(effort) = reasoning::Effort::parse(&params["effort"]) else {
+                    send(&mut ws, error(id, -32602, "Invalid reasoning effort")).await?;
+                    continue;
+                };
                 let Ok(input) = input::parse(&params["input"]) else {
                     send(
                         &mut ws,
@@ -470,6 +518,7 @@ async fn serve_requests(
                     .await?;
                     continue;
                 };
+                let effort = effort.or(active.effort);
                 turn::run(
                     &mut ws,
                     active,
@@ -477,6 +526,7 @@ async fn serve_requests(
                     m,
                     provider,
                     turn::Trigger::Client {
+                        effort,
                         input,
                         id: id.clone(),
                     },

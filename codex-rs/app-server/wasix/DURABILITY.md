@@ -12,6 +12,15 @@ the store. Treat stored conversations and tool output as sensitive. All
 authorized WebSocket clients share the same storage. Thread IDs do not
 provide tenant isolation.
 
+[Persistent mode](PERSISTENT.md) also saves checkpoints for unfinished
+interactive turns. A disconnect can leave work running. Use
+[recovery status and cancellation](PERSISTENT.md#check-recovery-after-a-disconnect)
+before retrying a request or rolling back to a version without recovery.
+New servers can read older thread records. Once a thread saves a reasoning
+effort, its header or subsequent revisions can be unreadable by older
+versions. Back up the volume before upgrading. Drain pending turns before
+switching to a release that does not enforce recovery claims.
+
 [Code Mode](QUICKJS.md) stores changed JSON snapshots alongside the turn
 on this volume. The snapshot is private to the thread and counts toward
 its storage budget. It is not sent to the model or returned by `thread/resume`.
@@ -151,7 +160,8 @@ wasmer deploy --owner "$WASMER_OWNER" --path "$manifest"
   per thread. The store relies on atomic directory renames to detect racing
   writes. Wasmer does not document that guarantee across Edge nodes. If a
   commit fails, check whether remote tools ran before retrying the turn.
-- The store is append-only with no automatic pruning. Plan for growth,
+- Committed history and recovery headers are append-only. Superseded
+  recovery payloads are cleaned up on a best-effort basis. Plan for growth,
   monitor usage in **Storage**, and set a retention and backup policy before
   sending sensitive data. Restrict volume access and leave S3 access disabled
   unless needed. Revoking a token does not erase stored history.

@@ -413,16 +413,19 @@ impl Receiver {
         if self.committed(id)? {
             return Ok(());
         }
+        crate::recovery::available(&thread)?;
         thread.check_writable()?;
         thread.core.set_trusted_events(trust_operator);
         let item = events::webhook_item(&self.source, &self.name, &input, trust_operator)
             .context("invalid webhook event")?;
-        let started = millis() / 1000;
+        let started = chrono::Utc::now().timestamp();
         let mut tools = if self.enable_tools {
             Mcp::open(self.provider.http.clone()).await?
         } else {
             Mcp::empty()
         };
+        tools.set_guard(crate::recovery::Guard::ordinary(&thread));
+        tools.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
         let (tx, mut rx) = mpsc::channel(16);
         let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
         let collect = async {
@@ -439,6 +442,7 @@ impl Receiver {
             "id":id,"items":items,"status":"completed",
             "startedAt":started,"completedAt":millis()/1000
         });
+        crate::recovery::available(&thread)?;
         thread.commit(staged?, &completed).await
     }
 }

@@ -15,6 +15,7 @@ mod heartbeat;
 mod turn_loop;
 
 mod wasix_compact;
+mod wasix_progress;
 mod wasix_response;
 
 use std::collections::HashSet;
@@ -40,10 +41,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
+pub use wasix_progress::TurnProgress;
 use wasix_response::Sample;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
 pub(crate) const MAX_TOOL_CALLS_PER_STEP: usize = 32;
+const MAX_REQUESTS: usize = 32;
 
 /// Format one host invocation using the native scheduler's envelope and size budget.
 pub fn heartbeat_input(automation_id: &str, timestamp: &str, instructions: &str) -> Result<String> {
@@ -94,10 +97,10 @@ fn user_item(input: &[String], origin: UserInputOrigin) -> Result<ResponseItem> 
     Ok(item)
 }
 
-fn model_input(history: &[ResponseItem]) -> Vec<ResponseItem> {
+fn model_input<'a>(history: impl IntoIterator<Item = &'a ResponseItem>) -> Vec<ResponseItem> {
     // Keep provenance in history for hooks and resumption, including when
     // replaying a previous heartbeat on a subsequent ordinary turn.
-    let mut input = history.to_vec();
+    let mut input: Vec<_> = history.into_iter().cloned().collect();
     for item in &mut input {
         item.clear_internal_chat_message_metadata_passthrough();
     }
@@ -123,6 +126,26 @@ pub trait RemoteTools: Send {
     fn definitions(&self) -> Vec<Value>;
     fn resolve(&self, name: &str) -> Option<&str>;
     fn call(&mut self, name: &str, arguments: Value) -> impl Future<Output = Result<Value>> + Send;
+
+    /// Only the host can supply a checkpoint from a previously claimed turn.
+    fn resume_progress(&self) -> Option<TurnProgress> {
+        None
+    }
+
+    /// Request a barrier on the public item stream before capturing progress.
+    fn needs_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Apply per-request policy and save the last fully resolved step before sending.
+    fn prepare_sample(&mut self, _prompt: &mut Value, _progress: &TurnProgress) -> Result<()> {
+        Ok(())
+    }
+
+    /// Check the claim before each dispatch. A failed write must abort the batch.
+    fn before_tools(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Stop background work before committing a completed turn.
     fn finish(&mut self) -> impl Future<Output = Result<()>> + Send {
@@ -326,6 +349,17 @@ impl NestedTools {
         Ok(())
     }
 
+    async fn start_call(&self, tools: &mut impl RemoteTools, item: Value) -> Result<()> {
+        // A previous call, a hook or event backpressure can outlive the lease.
+        // Wait for capacity before checking ownership, then dispatch without
+        // another wait. A rejected call must not emit an item/started event.
+        let events = self.turn.events.upgrade().context("turn closed")?;
+        let permit = events.reserve().await?;
+        tools.before_tools()?;
+        permit.send(TurnEvent::Started(item));
+        Ok(())
+    }
+
     async fn call_mcp(
         &self,
         tools: &mut impl RemoteTools,
@@ -345,7 +379,7 @@ impl NestedTools {
         let server = tools.server(name).unwrap_or("remote");
         let mut item = json!({"id":call_id, "type":"mcpToolCall", "server":server,
             "tool":tool, "arguments":args, "status":"inProgress"});
-        self.send(TurnEvent::Started(item.clone())).await?;
+        self.start_call(tools, item.clone()).await?;
         // Hooks and event delivery may have used up the guest's budget. Never
         // retry an interrupted request: it may have committed a side effect.
         let response = tokio::select! {
@@ -395,8 +429,13 @@ pub struct TurnInput {
 
 pub enum TurnEvent {
     Started(Value),
-    Delta { id: String, text: String },
+    Delta {
+        id: String,
+        text: String,
+    },
     Completed(Value),
+    /// Host-only barrier. The consumer acknowledges after collecting earlier events.
+    Checkpoint(tokio::sync::oneshot::Sender<Vec<Value>>),
 }
 
 /// The model and destination are supplied by the server, never a WebSocket request.
@@ -564,7 +603,7 @@ impl CodexThread {
         if matches!(item, ResponseItem::Message { .. }) {
             session.user_prompt_submit(turn_id, &input).await?;
         }
-        let call_ids = self
+        let mut call_ids = self
             .history
             .iter()
             .filter_map(|item| match item {
@@ -576,13 +615,15 @@ impl CodexThread {
         let mut history = self.history.clone();
         history.push(item);
         let definitions = serde_json::value::to_raw_value(&tools.definitions())?;
-        let nested = NestedTools::new(
+        let mut nested = NestedTools::new(
             self.hooks.lifecycle.clone(),
             self.id,
             &model.model,
             turn_id,
             &events,
         );
+        let mut progress = tools.resume_progress().unwrap_or_default();
+        progress.restore(&mut nested, &mut call_ids).await?;
         let aborted = nested.turn.aborted.clone();
         let _cancel_on_exit = aborted.clone().drop_guard();
         let mut turn = RemoteTurn {
@@ -595,7 +636,7 @@ impl CodexThread {
             call_ids,
             definitions: ResponsesApiTools::from(Arc::from(definitions)),
             events,
-            requests: 0,
+            progress,
             answer: None,
             operator_instructions: self.operator_instructions.clone(),
             trusted_events: self.trusted_events,
@@ -610,6 +651,7 @@ impl CodexThread {
         turn.tools.finish().await?;
         ensure!(!aborted.is_cancelled(), "nested execution stopped");
         session.stop(turn_id, &answer).await?;
+        turn.progress.append_to(&mut turn.history);
         Ok(StagedTurn {
             public_input,
             history: turn.history,
@@ -643,7 +685,7 @@ struct RemoteTurn<'a, T> {
     call_ids: HashSet<String>,
     definitions: ResponsesApiTools,
     events: mpsc::Sender<TurnEvent>,
-    requests: usize,
+    progress: TurnProgress,
     answer: Option<String>,
     operator_instructions: Option<String>,
     trusted_events: bool,
@@ -667,12 +709,12 @@ fn instructions_text(trusted_events: bool, operator_instructions: Option<&str>) 
 }
 
 impl<T: RemoteTools> RemoteTurn<'_, T> {
-    fn build_prompt(&self) -> Result<Value> {
+    fn build_prompt(&mut self) -> Result<Value> {
         let request = ResponsesApiRequest {
             model: self.model.model.clone(),
             stream: true,
             service_tier: None,
-            input: model_input(&self.history),
+            input: model_input(self.history.iter().chain(self.progress.items())),
             tools: Some(self.definitions.clone()),
             tool_choice: "auto".into(),
             parallel_tool_calls: true,
@@ -691,6 +733,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
         let instructions =
             instructions_text(self.trusted_events, self.operator_instructions.as_deref());
         body["instructions"] = Value::String(instructions);
+        self.tools.prepare_sample(&mut body, &self.progress)?;
         ensure!(
             serde_json::to_vec(&body)?.len() <= 4 * 1024 * 1024,
             "context full"
@@ -745,7 +788,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                     self.session
                         .pre_tool_use(self.turn_id, call_id, name, &args)
                         .await?;
-                    self.events.send(TurnEvent::Started(item)).await?;
+                    self.nested.start_call(self.tools, item).await?;
                     let result = self
                         .tools
                         .call_host(call_id, name, args.clone(), &mut self.nested)
@@ -804,9 +847,9 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
     type Lineage = ();
 
     async fn sample(&mut self, _drain_input: bool) -> Result<Step<(), ()>> {
-        self.requests += 1;
-        ensure!(self.requests <= 32, "turn exceeded model request limit");
-        self.nested.flush(&mut self.history).await;
+        self.progress
+            .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
+            .await?;
         let prompt = self.build_prompt()?;
         let response = self
             .model
@@ -818,7 +861,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             "Model HTTP error {}",
             response.status()
         );
-        let (output, state) = Sample::new(&self.events, self.requests, &mut self.call_ids)
+        let (output, state) = Sample::new(&self.events, self.progress.requests, &mut self.call_ids)
             .parse(response, self.model.transport.expects_event_stream())
             .await?;
         // Like native AfterCompleteResponse, admit calls only after the provider
@@ -836,8 +879,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         for item in calls {
             answers.push(self.dispatch(item).await?);
         }
-        self.history.extend(output);
-        self.history.extend(answers);
+        self.progress.record(output, answers);
         Ok(Step::Sampled(
             SamplingRequestResult {
                 lineage: None,
@@ -881,6 +923,7 @@ mod tests {
     #[derive(Default)]
     struct TestMcp {
         calls: usize,
+        lose_claim_after: Option<usize>,
     }
 
     impl RemoteTools for TestMcp {
@@ -893,6 +936,13 @@ mod tests {
         fn resolve(&self, name: &str) -> Option<&str> {
             self.server(name).map(|_| "echo")
         }
+        fn before_tools(&mut self) -> Result<()> {
+            ensure!(
+                self.lose_claim_after.is_none_or(|max| self.calls < max),
+                "claim lost"
+            );
+            Ok(())
+        }
         async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
             assert_eq!(name, "mcp__test__echo");
             self.calls += 1;
@@ -901,6 +951,44 @@ mod tests {
             }
             Ok(json!({"content":[]}))
         }
+    }
+
+    #[tokio::test]
+    async fn losing_the_claim_during_a_batch_stops_the_next_dispatch() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let nested = NestedTools::new(
+            Lifecycle::default(),
+            ThreadId::from_u128(1),
+            "test",
+            "turn",
+            &tx,
+        );
+        let mut mcp = TestMcp {
+            lose_claim_after: Some(1),
+            ..Default::default()
+        };
+        for id in ["first", "second"] {
+            let result = nested
+                .call_mcp(
+                    &mut mcp,
+                    id,
+                    "mcp__test__echo",
+                    "echo",
+                    json!({}),
+                    CallLimit::Direct,
+                )
+                .await;
+            if id == "first" {
+                assert!(result?.is_some());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(mcp.calls, 1);
+        assert!(matches!(rx.try_recv()?, TurnEvent::Started(item) if item["id"] == "first"));
+        assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["id"] == "first"));
+        assert!(rx.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,0 +1,570 @@
+//! Crash recovery for explicitly persistent, durable client turns.
+//!
+//! A safe checkpoint is the next inference request, never a pending tool call.
+//! Each transition uses the same atomic publication protocol as committed turns.
+//! An expired writer cannot dispatch a tool or commit after losing its lease.
+use crate::{
+    input,
+    journal::{Entry, Journal, Phase},
+    mcp::Mcp,
+    model::Provider,
+    reasoning::{Effort, Reasoning},
+    storage::Store,
+    thread::Thread,
+    turn,
+};
+use anyhow::{Context, Result, ensure};
+use chrono::Utc;
+use codex_core::{TurnInput, TurnProgress};
+use codex_hooks::Hooks;
+use codex_protocol::ThreadId;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+use tokio::time::{Duration, sleep, timeout};
+use uuid::Uuid;
+
+const LEASE_SECS: i64 = 15;
+const MAX_RECOVERIES: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Original {
+    input: Vec<Value>,
+    content_hash: [u8; 32],
+    started: i64,
+    login: Option<Uuid>,
+    configuration: [u8; 32],
+}
+
+fn content_hash(input: &TurnInput) -> Result<[u8; 32]> {
+    // A skill can change on disk even when its name and directory stay the same.
+    Ok(Sha256::digest(serde_json::to_vec(&input.content)?).into())
+}
+
+// Do not redirect an unfinished task to a changed provider, owner or tool set.
+// Only a digest of routing configuration is stored. Credentials are read anew.
+fn configuration() -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for name in [
+        "OPENAI_MODEL",
+        "CODEX_CHATGPT_LOGIN",
+        "RESPONSES_URL",
+        "OIDC_ISSUER",
+        "OIDC_AUDIENCE",
+        "OIDC_SUBJECT",
+        "MCP_URL",
+        "MCP_SERVERS",
+        "MCP_TOOLS",
+        "CODEX_SUBAGENTS",
+        "CODEX_QUICKJS",
+        "CODEX_CODE_MODE",
+        "CODEX_EXTENSIONS_DIR",
+        "CODEX_OPERATOR_INSTRUCTIONS",
+    ] {
+        hash.update(name);
+        if let Ok(value) = std::env::var(name) {
+            hash.update([1]);
+            hash.update(value.as_bytes());
+        }
+        hash.update([0]);
+    }
+    hash.finalize().into()
+}
+
+async fn login(provider: &Provider) -> Result<Option<Uuid>> {
+    match &provider.account {
+        None => Ok(None),
+        Some(a) => Ok(Some(a.current_login().await?.context("signed out")?)),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    original: Original,
+    reasoning: Reasoning,
+    progress: TurnProgress,
+    cells: Option<Value>,
+    submissions: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct Fence(Arc<Mutex<Journal>>);
+
+impl Fence {
+    fn update(&self, phase: Option<Phase>, payload: Option<&[u8]>) -> Result<()> {
+        let mut journal = self.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
+        journal.check_revision()?;
+        let mut entry = journal.active().context("inactive recovery")?.clone();
+        if let Some(p) = phase {
+            entry.phase = p;
+        }
+        entry.lease_until = Utc::now().timestamp() + LEASE_SECS;
+        journal.write(entry, payload)
+    }
+
+    pub(crate) fn clear(&self) -> Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal lock"))?
+            .clear()
+    }
+}
+
+/// Recheck the durable writer at the actual RPC boundary, including calls
+/// made later by a child agent or a cloned JavaScript delegate.
+#[derive(Clone)]
+pub(crate) enum Guard {
+    Persistent(Fence),
+    Ordinary(Store, ThreadId, usize),
+}
+
+impl Guard {
+    pub(crate) fn ordinary(thread: &Thread) -> Option<Self> {
+        Some(Self::Ordinary(
+            thread.store()?.clone(),
+            thread.core.id,
+            thread.revision(),
+        ))
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Self::Persistent(fence) => fence
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("journal lock"))?
+                .check_tools(),
+            Self::Ordinary(store, id, revision) => {
+                ensure!(
+                    Journal::open(store, *id)?.active().is_none(),
+                    "pending recovery"
+                );
+                store.check_writable(*id, *revision, 0)
+            }
+        }
+    }
+}
+
+struct Lease {
+    fence: Fence,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+impl Lease {
+    fn start(journal: Journal) -> Self {
+        let fence = Fence(Arc::new(Mutex::new(journal)));
+        let renew = fence.clone();
+        let timer = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                if renew.update(None, None).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { fence, timer }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.timer.abort();
+        // Explicit interrupts and committed turns already cleared their claim.
+        // A dropped connection releases immediately. A killed process relies
+        // on lease expiry. Never replay a batch whose effects are uncertain.
+        if let Ok(mut journal) = self.fence.0.lock()
+            && let Some(mut entry) = journal.active().cloned()
+        {
+            entry.phase = if entry.phase == Phase::Tools || entry.attempts >= MAX_RECOVERIES {
+                Phase::Blocked
+            } else {
+                Phase::Ready
+            };
+            entry.lease_until = Utc::now().timestamp() + i64::from(entry.attempts) * 5;
+            let _ = journal.write(entry, None);
+        }
+    }
+}
+
+/// The inference policy also applies to ephemeral turns and other turn sources.
+/// Only a durable persistent client request has an outstanding recovery claim.
+pub(crate) struct Execution {
+    reasoning: Reasoning,
+    recovery: Option<(Lease, Saved)>,
+}
+
+impl Execution {
+    pub(crate) fn new(effort: Option<Effort>, started: i64) -> Result<Self> {
+        Ok(Self {
+            reasoning: Reasoning::new(effort, started)?,
+            recovery: None,
+        })
+    }
+
+    pub(crate) async fn start(
+        &mut self,
+        thread: &Thread,
+        provider: &Provider,
+        turn_id: &str,
+        started: i64,
+        input: &TurnInput,
+    ) -> Result<()> {
+        let Some(store) = thread.store() else {
+            return Ok(());
+        };
+        if self.reasoning.effort() != Some(Effort::Persistent) {
+            return Ok(());
+        }
+        let original = Original {
+            input: input.public.clone(),
+            content_hash: content_hash(input)?,
+            started,
+            login: login(provider).await?,
+            configuration: configuration(),
+        };
+        let saved = Saved {
+            original,
+            reasoning: self.reasoning.clone(),
+            progress: TurnProgress::default(),
+            cells: None,
+            submissions: 0,
+        };
+        let mut journal = Journal::open(store, thread.core.id)?;
+        ensure!(journal.active().is_none(), "pending turn");
+        thread.check_writable()?;
+        let entry = Entry {
+            turn_id: turn_id.into(),
+            revision: thread.revision(),
+            phase: Phase::Running,
+            attempts: 0,
+            lease_until: Utc::now().timestamp() + LEASE_SECS,
+        };
+        journal.write(entry, Some(&serde_json::to_vec(&saved)?))?;
+        self.recovery = Some((Lease::start(journal), saved));
+        Ok(())
+    }
+
+    pub(crate) fn durable(&self) -> bool {
+        self.recovery.is_some()
+    }
+    pub(crate) fn fence(&self) -> Option<Fence> {
+        self.recovery.as_ref().map(|(l, _)| l.fence.clone())
+    }
+    pub(crate) fn guard(&self, thread: &Thread) -> Option<Guard> {
+        self.fence()
+            .map(Guard::Persistent)
+            .or_else(|| Guard::ordinary(thread))
+    }
+    pub(crate) fn submissions(&self) -> usize {
+        self.recovery.as_ref().map_or(0, |(_, s)| s.submissions)
+    }
+    pub(crate) fn progress(&self) -> Option<TurnProgress> {
+        self.recovery.as_ref().map(|(_, s)| s.progress.clone())
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        prompt: &mut Value,
+        progress: &TurnProgress,
+        cells: Result<Option<Value>>,
+        submissions: usize,
+    ) -> Result<()> {
+        self.reasoning.apply(prompt, Utc::now().timestamp())?;
+        let Some((lease, saved)) = &mut self.recovery else {
+            return Ok(());
+        };
+        let Ok(cells) = cells else {
+            // A pending child or yielded JS cell cannot be reconstructed yet.
+            return lease.fence.update(Some(Phase::Tools), None);
+        };
+        if let Some(snapshot) = cells {
+            crate::storage::encode_snapshot(&snapshot)?;
+            saved.cells = Some(snapshot);
+        }
+        saved.submissions = submissions;
+        saved.reasoning = self.reasoning.clone();
+        saved.progress = progress.clone();
+        lease
+            .fence
+            .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))
+    }
+
+    pub(crate) fn before_effects(&self) -> Result<()> {
+        if let Some((lease, _)) = &self.recovery {
+            lease.fence.update(Some(Phase::Tools), None)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn before_commit(&self, thread: &Thread) -> Result<()> {
+        if !self.durable() {
+            available(thread)?;
+        }
+        self.before_effects()
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        if let Some((lease, _)) = &self.recovery {
+            lease.fence.clear()?;
+        }
+        Ok(())
+    }
+}
+
+/// A successful history publication wins even if the process dies before
+/// clearing the recovery record. Other revision changes must never rebase work.
+fn reconcile(
+    journal: &mut Journal,
+    store: &Store,
+    id: ThreadId,
+    now: i64,
+) -> Result<Option<Entry>> {
+    let Some(mut entry) = journal.active().cloned() else {
+        return Ok(None);
+    };
+    if entry.lease_until > now {
+        return Ok(Some(entry));
+    }
+    let snapshot = store.load(id)?;
+    if snapshot
+        .turns
+        .iter()
+        .any(|turn| turn["id"] == entry.turn_id)
+    {
+        journal.clear()?;
+        return Ok(None);
+    }
+    if entry.phase == Phase::Blocked {
+        return Ok(Some(entry));
+    }
+    if entry.revision != snapshot.revision
+        || entry.phase == Phase::Tools
+        || entry.attempts >= MAX_RECOVERIES
+    {
+        entry.phase = Phase::Blocked;
+        journal.write(entry.clone(), None)?;
+    }
+    Ok(Some(entry))
+}
+
+pub(crate) fn available(thread: &Thread) -> Result<()> {
+    if let Some(store) = thread.store() {
+        let journal = Journal::open(store, thread.core.id)?;
+        ensure!(journal.active().is_none(), "pending recovery");
+    }
+    Ok(())
+}
+
+pub(crate) fn manage(thread: &Thread, method: &str, params: &Value) -> Result<Value> {
+    let id = thread.core.id;
+    let store = thread.store().context("ephemeral")?;
+    let mut journal = Journal::open(store, id)?;
+    let now = Utc::now().timestamp();
+    let entry = reconcile(&mut journal, store, id, now)?;
+    if method == "thread/recovery/get" {
+        ensure!(params == &json!({"threadId":id}), "invalid parameters");
+        let current = entry.map(|e| {
+            let status = match e.phase {
+                Phase::Blocked => "blocked",
+                Phase::Ready => "ready",
+                _ => "running",
+            };
+            json!({"turnId":e.turn_id,"status":status,"attempts":e.attempts})
+        });
+        return Ok(json!({"recovery":current}));
+    }
+    let entry = entry.context("no pending turn")?;
+    ensure!(
+        method == "thread/recovery/cancel"
+            && params == &json!({"threadId":id,"turnId":entry.turn_id}),
+        "wrong turn"
+    );
+    // A remote worker may already be inside a tool or the final publication.
+    ensure!(
+        entry.phase != Phase::Tools,
+        "turn is committing or running tools"
+    );
+    journal.clear()?;
+    Ok(json!({}))
+}
+
+async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks) -> Result<()> {
+    let mut journal = Journal::open(store, id)?;
+    let now = Utc::now().timestamp();
+    let Some(mut entry) = reconcile(&mut journal, store, id, now)? else {
+        return Ok(());
+    };
+    if entry.phase == Phase::Blocked || entry.lease_until > now {
+        return Ok(());
+    }
+    let saved: Saved = serde_json::from_slice(&journal.payload()?)?;
+    let input = input::parse(&Value::Array(saved.original.input.clone()));
+    if saved.reasoning.effort() != Some(Effort::Persistent)
+        || saved.original.configuration != configuration()
+        || login(provider).await.ok() != Some(saved.original.login)
+        || input.as_ref().ok().and_then(|i| content_hash(i).ok())
+            != Some(saved.original.content_hash)
+    {
+        entry.phase = Phase::Blocked;
+        journal.write(entry, None)?;
+        return Ok(());
+    }
+    entry.phase = Phase::Running;
+    entry.lease_until = now + LEASE_SECS;
+    entry.attempts += 1;
+    journal.write(entry.clone(), None)?;
+    let mut run = Execution {
+        reasoning: saved.reasoning.clone(),
+        recovery: Some((Lease::start(journal), saved)),
+    };
+    let (_, saved) = run.recovery.as_ref().context("missing checkpoint")?;
+    let input = input?;
+    let started = saved.original.started;
+    let cells = saved.cells.clone();
+    let model = provider.client().await?;
+    let mut mcp = Mcp::open(provider.http.clone()).await?;
+    let (mut thread, _) = Thread::open(
+        true,
+        &json!({"threadId":id,"excludeTurns":true}),
+        Some(store),
+        &model.model,
+        hooks.clone(),
+    )
+    .await?;
+    let result = async {
+        ensure!(thread.revision() == entry.revision, "revision changed");
+        thread.check_writable()?;
+        if let Some(cells) = cells {
+            thread.restore_code_mode(cells)?;
+        }
+        thread.effort = Some(Effort::Persistent);
+        turn::background(
+            &mut thread,
+            &model,
+            &mut mcp,
+            &entry.turn_id,
+            started,
+            turn::Background::Recovered(input),
+            provider,
+            &mut run,
+        )
+        .await
+    }
+    .await;
+    let _ = hooks.lifecycle.session(id, &model.model).end().await;
+    result
+}
+
+// A cold import, a warm instance and an authenticated scheduler tick all use
+// the same claim protocol. Never create a new user turn just because time passed.
+pub(crate) async fn scan(store: &Store, provider: &Provider, hooks: &Hooks) -> Result<()> {
+    let reader = store.clone();
+    let ids = tokio::task::spawn_blocking(move || Journal::threads(&reader)).await??;
+    for id in ids {
+        // A busy peer, a bad record or a failed request on one thread must
+        // not suppress independent work on other threads.
+        let _ = timeout(
+            Duration::from_secs(180),
+            recover(store, id, provider, hooks),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+pub(crate) fn start_worker(store: Store, provider: Provider, hooks: Hooks) {
+    tokio::spawn(async move {
+        loop {
+            if scan(&store, &provider, &hooks).await.is_err() {
+                eprintln!("Persistent turn recovery scan failed");
+            }
+            sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::{completed, messages, with_store};
+
+    fn entry(phase: Phase) -> Entry {
+        Entry {
+            turn_id: Uuid::from_u128(1).to_string(),
+            revision: 0,
+            phase,
+            lease_until: 100,
+            attempts: 0,
+        }
+    }
+
+    #[test]
+    fn reclaim_checks_the_receipt_even_when_cleanup_was_interrupted() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            journal.write(entry(Phase::Tools), Some(b"checkpoint"))?;
+            assert_eq!(
+                reconcile(&mut journal, store, id, 99)?.unwrap().phase,
+                Phase::Tools
+            );
+            assert_eq!(
+                reconcile(&mut journal, store, id, 100)?.unwrap().phase,
+                Phase::Blocked
+            );
+            store.append(id, 0, &messages()?, &completed(1))?;
+            assert!(reconcile(&mut journal, store, id, 101)?.is_none());
+            assert!(Journal::open(store, id)?.active().is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn peer_takeover_fences_nested_calls_and_changed_history_blocks_rebasing() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let ordinary = Guard::Ordinary(store.clone(), id, 0);
+            ordinary.check()?;
+            let mut journal = Journal::open(store, id)?;
+            journal.write(entry(Phase::Tools), Some(b"checkpoint"))?;
+            let old = Fence(Arc::new(Mutex::new(journal)));
+            let nested = Guard::Persistent(old.clone());
+            nested.check()?;
+            assert!(ordinary.check().is_err());
+            let mut peer = Journal::open(store, id)?;
+            reconcile(&mut peer, store, id, 100)?;
+            assert!(nested.check().is_err());
+            assert!(old.update(Some(Phase::Tools), None).is_err());
+            peer.clear()?;
+            ordinary.check()?;
+            peer.write(entry(Phase::Running), Some(b"new turn"))?;
+            store.append(id, 0, &messages()?, &completed(2))?;
+            assert_eq!(
+                reconcile(&mut peer, store, id, 100)?.unwrap().phase,
+                Phase::Blocked
+            );
+            peer.clear()?;
+            assert!(ordinary.check().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_exhausted_lease_does_not_restart_again() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let mut active = entry(Phase::Running);
+            active.attempts = MAX_RECOVERIES;
+            journal.write(active, Some(b"checkpoint"))?;
+            assert_eq!(
+                reconcile(&mut journal, store, id, 100)?.unwrap().phase,
+                Phase::Blocked
+            );
+            Ok(())
+        })
+    }
+}

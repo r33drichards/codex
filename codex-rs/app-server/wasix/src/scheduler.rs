@@ -217,6 +217,13 @@ impl Scheduler {
 
     pub async fn tick(&self) -> Result<()> {
         let deadline = Instant::now() + TICK_BUDGET;
+        // Cold Edge instances may be suspended as soon as the request ends.
+        // Give previously interrupted turns a bounded chance to finish here.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(60),
+            crate::recovery::scan(&self.store, &self.provider, &self.hooks),
+        )
+        .await;
         let store = self.store.clone();
         let now = Utc::now().timestamp();
         let (mut due, mut failed) =

@@ -5,6 +5,7 @@ and use a Responses API key or [sign in with ChatGPT](CHATGPT.md).
 Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 [event-driven turns](EVENTS.md). Inference runs on the model provider.
 
+- Select [reasoning effort or Persistent mode](PERSISTENT.md) with renewable deadlines and recovery on durable threads.
 - Run [QuickJS Code Mode](QUICKJS.md) with `exec` and `wait`, or call `run_js` for one-shot scripts.
 - Send [text, images and audio](MULTIMODAL.md) on the same thread.
 - [Compact context](COMPACTION.md) manually or at a configurable threshold.
@@ -48,7 +49,7 @@ python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in quickjs code_mode multi_mcp events compact agents extensions multimodal; do
+for suite in quickjs code_mode multi_mcp events compact agents extensions multimodal persistent recovery; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -93,6 +94,9 @@ and choose one authentication method.
 | Variable | Purpose |
 | --- | --- |
 | CODEX_STATE_DIR | Optional absolute path to an existing, private, writable volume mount. Leave unset for ephemeral sessions |
+| CODEX_REASONING_EFFORT | Optional [default effort](PERSISTENT.md#select-effort). Use `persistent` to opt into recovery for interactive turns on durable threads |
+| CODEX_PERSISTENT_BUDGET_SECONDS | [Persistent deadline](PERSISTENT.md#renewable-budgets) duration. Defaults to `86400` |
+| CODEX_PERSISTENT_REFRESH_SECONDS | Minimum interval between deadline renewals. Defaults to `43200`. Zero keeps the original deadline |
 | CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable all three tools |
 | CODEX_CODE_MODE | Defaults to `1`. Set `0` to keep only `run_js` if the provider lacks custom tool support |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
@@ -194,9 +198,10 @@ To interrupt a turn, use the ID returned by `turn/start` on the same socket.
 
 The runtime waits for a successful model completion before dispatching
 calls. Repeated call IDs fail the turn. Only successful turns enter model
-history. An interrupt discards work in progress. Losing the socket before
-the final notification can leave a committed turn on the volume. Check the
-resumed thread and any remote tool effects before repeating a request.
+history. An acknowledged interrupt discards work in progress. A durable
+[Persistent turn](PERSISTENT.md#check-recovery-after-a-disconnect) can
+continue after disconnection. Check `thread/recovery/get`, resumed history
+and any remote tool effects before repeating a request.
 
 The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
@@ -222,7 +227,8 @@ Resume returns the public completed turns, including the user's text. Add
 `"excludeTurns":true` to omit their display data from the response. The
 model uses the latest compacted context and subsequent history in either case. The server
 accepts only these two parameters. The server owns the storage path and
-model settings. Each deployment represents one trusted tenant.
+model choice. Clients can change [reasoning effort](PERSISTENT.md#select-effort)
+on `turn/start`. Each deployment represents one trusted tenant.
 
 The volume holds one immutable record per accepted turn, including the raw
 model items, encrypted reasoning when provided, tool arguments, outputs
@@ -319,4 +325,15 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
 - `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no tools. The route does not add reply transport, Code Mode, shell, extensions, or collaboration tools. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
 
-The payload enters the model as an MCP event, not a user message — untrusted unless `CODEX_EVENTS_WEBHOOK_TRUST=operator`. The endpoint responds successfully only after a durable turn commit or when that receipt already exists. A durable claim recorded before sampling makes producer retries and concurrent Edge replicas ack as duplicates instead of running a second turn; failed attempts release the claim, and claims stale over 120 seconds may be taken over. For busy, interrupted, or failed requests retry with the same stable IDs and a fresh signature. Use a dedicated thread without concurrent interactive clients or schedules. No work continues in the background after the HTTP response.
+The payload enters the model as an MCP event with the configured trust
+level. Webhook turns inherit the thread's reasoning effort. A pending
+[Persistent turn](PERSISTENT.md) keeps its claim on the thread, so a new
+webhook delivery receives HTTP 503 and can be retried later.
+
+The endpoint acknowledges a delivery after a durable turn commit or when
+that receipt already exists. A durable claim prevents concurrent replicas
+from starting the same delivery twice. Failed attempts release the claim.
+Another worker may take over a claim older than 120 seconds. For busy,
+interrupted or failed requests, retry with the same stable IDs and a fresh
+signature. Use a dedicated thread without concurrent interactive clients or
+schedules. The webhook producer is responsible for retries.
