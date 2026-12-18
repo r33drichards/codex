@@ -7,12 +7,46 @@ use codex_hooks::lifecycle::HookEventName;
 use codex_hooks::{HistoryHook, Hook, HookResult, Hooks};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct Thread {
     pub core: CodexThread,
     store: Option<Store>,
     revision: usize,
+    code_mode: Option<Arc<Value>>,
+    active_code_mode: Mutex<Option<Arc<CodeModeState>>>,
+}
+
+// One handle per parent turn. Only the runtime's explicit JSON snapshot
+// crosses turn boundaries.
+#[derive(Default)]
+pub(crate) struct CodeModeState {
+    prior: Option<Arc<Value>>,
+    pending: Mutex<Option<Value>>,
+}
+
+impl CodeModeState {
+    pub(crate) fn snapshot(&self) -> Option<Value> {
+        self.prior.as_deref().cloned()
+    }
+
+    pub(crate) fn stage(&self, snapshot: Value) {
+        *self.pending.lock().unwrap_or_else(|err| err.into_inner()) = Some(snapshot);
+    }
+
+    fn changed(&self) -> Option<Arc<Value>> {
+        let value = self
+            .pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()?;
+        let unchanged = match self.prior.as_deref() {
+            Some(previous) => previous == &value,
+            // An upstream session starts with an empty JSON object.
+            None => value.as_object().is_some_and(|map| map.is_empty()),
+        };
+        (!unchanged).then(|| Arc::new(value))
+    }
 }
 
 // Only server code can register handlers. This diagnostic handler prints
@@ -53,6 +87,20 @@ pub fn configured_hooks(trace: bool) -> Hooks {
 }
 
 impl Thread {
+    pub(crate) fn begin_code_mode(&self) -> Arc<CodeModeState> {
+        let state = Arc::new(CodeModeState {
+            prior: self.code_mode.clone(),
+            ..CodeModeState::default()
+        });
+        // Replacing this handle discards any interrupted turn. A detached
+        // observer can only stage data on its own abandoned handle.
+        *self
+            .active_code_mode
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(state.clone());
+        state
+    }
+
     pub fn is_durable(&self) -> bool {
         self.store.is_some()
     }
@@ -137,6 +185,8 @@ impl Thread {
                 core: CodexThread::new(id, snapshot.history, hooks),
                 store: store.cloned(),
                 revision: snapshot.revision,
+                code_mode: snapshot.code_mode.map(Arc::new),
+                active_code_mode: Mutex::default(),
             },
             reply,
         ))
@@ -162,7 +212,14 @@ impl Thread {
     }
 
     pub async fn commit(&mut self, mut staged: StagedTurn, completed: &Value) -> Result<()> {
+        let next = self
+            .active_code_mode
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .and_then(|state| state.changed());
         if let Some(store) = &self.store {
+            let snapshot = next.clone();
             let store = store.clone();
             let revision = self.revision;
             let offset = self.core.history_len();
@@ -190,7 +247,15 @@ impl Thread {
                     let result = history
                         .get(offset..)
                         .context("invalid history offset")
-                        .and_then(|items| store.append(payload.session_id, revision, items, &turn));
+                        .and_then(|items| {
+                            store.append_with_state(
+                                payload.session_id,
+                                revision,
+                                items,
+                                &turn,
+                                snapshot.as_deref(),
+                            )
+                        });
                     Box::pin(async move {
                         match result {
                             Ok(()) => HookResult::Success,
@@ -199,9 +264,53 @@ impl Thread {
                     })
                 }),
             });
+        } else if let Some(snapshot) = next.as_deref() {
+            // Apply the same round-trip check to ephemeral threads.
+            crate::storage::encode_snapshot(snapshot)?;
         }
         self.core.commit(staged).await?;
+        if let Some(next) = next {
+            self.code_mode = Some(next);
+        }
         self.revision += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_snapshots_from_the_active_turn_are_staged() {
+        let mut thread = Thread {
+            core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
+            store: None,
+            revision: 0,
+            code_mode: None,
+            active_code_mode: Mutex::default(),
+        };
+        let aborted = thread.begin_code_mode();
+        aborted.stage(json!({"lost":true}));
+        let current = thread.begin_code_mode();
+        assert_eq!(current.snapshot(), None);
+        current.stage(json!({}));
+        assert!(current.changed().is_none());
+        current.stage(json!({"counter":1}));
+        current.stage(json!({"counter":2}));
+        aborted.stage(json!({"lost":"late"}));
+        let state = thread
+            .active_code_mode
+            .get_mut()
+            .expect("active turn lock")
+            .take()
+            .expect("active turn");
+        thread.code_mode = state.changed();
+        let next = thread.begin_code_mode();
+        assert_eq!(next.snapshot(), Some(json!({"counter":2})));
+        next.stage(json!({"counter":2}));
+        assert!(next.changed().is_none());
+        next.stage(json!({}));
+        assert_eq!(next.changed().as_deref(), Some(&json!({})));
     }
 }

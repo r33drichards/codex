@@ -115,13 +115,29 @@ impl<'a> Sample<'a> {
                 name,
                 namespace,
                 ..
+            }
+            | ResponseItem::CustomToolCall {
+                call_id,
+                name,
+                namespace,
+                ..
             } => {
+                if let ResponseItem::CustomToolCall { status, .. } = &item {
+                    // Only exec consumes raw source. Never treat a custom call
+                    // as arguments for wait, an MCP tool, or a different host tool.
+                    ensure!(
+                        name == "exec" && matches!(status.as_deref(), None | Some("completed")),
+                        "unsupported or incomplete custom tool call"
+                    );
+                } else {
+                    ensure!(name != "exec", "exec requires freeform input");
+                }
                 // Responses Lite may spell out the default namespace. Keep the
                 // original item for replay and resolve its name via the host allowlist.
                 ensure!(
                     ToolName::new(namespace.clone(), name).is_default_namespace()
                         && !call_id.is_empty(),
-                    "invalid function call"
+                    "invalid tool call"
                 );
                 ensure!(self.call_ids.insert(call_id.clone()), "duplicate call ID");
                 self.calls_in_step += 1;
@@ -154,6 +170,9 @@ impl<'a> Sample<'a> {
                     self.delta(id, chunk.visible_text).await?;
                 }
             }
+            // The final custom_tool_call item supplies the complete source.
+            // Input deltas are provisional and cannot authorize execution.
+            ResponseEvent::ToolCallInputDelta { .. } => {}
             ResponseEvent::OutputItemDone(item) => self.item_done(item).await?,
             ResponseEvent::Completed {
                 end_turn,
@@ -260,6 +279,60 @@ mod tests {
             assert_eq!(sample.output, vec![item]);
             assert!(sample.state.needs_follow_up);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exec_preserves_raw_source_and_shares_ids_with_functions() -> Result<()> {
+        let mut ids = HashSet::new();
+        let mut sample = Sample::new(None, 1, &mut ids);
+        let call = json!({
+            "type":"custom_tool_call", "id":"ctc_1", "name":"exec", "namespace":"functions",
+            "call_id":"first", "status":"completed",
+            "input":"// @exec: {\"yield_time_ms\": 0}\ntext('hello')"
+        });
+        for event in [
+            json!({"type":"response.custom_tool_call_input.delta",
+                   "item_id":"ctc_1", "call_id":"first", "delta":"text('not final')"}),
+            json!({"type":"response.output_item.done","item":call}),
+        ] {
+            let event = codex_api::process_responses_event(serde_json::from_value(event)?)
+                .map_err(|err| err.into_api_error())?
+                .context("missing event")?;
+            assert!(!sample.receive(event).await?);
+        }
+        assert_eq!(serde_json::to_value(&sample.output)?, json!([call]));
+        assert!(sample.state.needs_follow_up);
+        let wait = serde_json::from_value(json!({
+            "type":"function_call", "name":"wait", "call_id":"first", "arguments":"{}"
+        }))?;
+        assert!(sample.item_done(wait).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_calls_only_accept_completed_exec_in_the_default_namespace() -> Result<()> {
+        let mut ids = HashSet::new();
+        let mut sample = Sample::new(None, 1, &mut ids);
+        let exec = json!({"type":"custom_tool_call","name":"exec","call_id":"a","input":"text(1)"});
+        for (field, invalid) in [
+            ("name", "wait"),
+            ("name", "mcp__remote__echo"),
+            ("namespace", "other"),
+            ("status", "incomplete"),
+            ("call_id", ""),
+        ] {
+            let mut call = exec.clone();
+            call[field] = json!(invalid);
+            assert!(
+                sample
+                    .item_done(serde_json::from_value(call)?)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(sample.output.is_empty());
+        sample.item_done(serde_json::from_value(exec)?).await?;
         Ok(())
     }
 }

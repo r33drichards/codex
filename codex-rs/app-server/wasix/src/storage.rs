@@ -3,11 +3,12 @@
 //! volume. A conflicting writer cannot replace an already committed directory.
 use anyhow::{Context, Result, ensure};
 use codex_core::CodexThread;
-use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::{ThreadId, ToolName};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use sha1::{Digest, Sha1};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,9 @@ const MAX_TURNS: usize = 1024;
 const MAX_ITEMS: usize = 32_768;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const CHECKSUM_BYTES: usize = 20;
+// Match mcp-js-runtime's explicit session store, including object overhead.
+const MAX_SNAPSHOT_KEYS: usize = 1024;
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct Store {
@@ -28,27 +32,85 @@ pub struct Snapshot {
     pub created_at: Option<u64>,
     pub history: Vec<ResponseItem>,
     pub turns: Vec<Value>,
+    pub code_mode: Option<Value>,
 }
 
-// Store only model history and the completed public turn, never the model
-// client, authorization headers, transport sessions or server configuration.
-// The protocol deliberately omits output.success from Responses API requests.
 // Cumulative serialized bytes and model item count before this revision.
 type Checkpoint = (usize, usize);
-type Record = (
+
+// Preserve legacy six-field records. A changed private Code Mode snapshot
+// shares the checksum and atomic rename. Parse it separately so the outer
+// record does not consume one level of the runtime's JSON recursion limit.
+#[derive(serde::Deserialize)]
+struct Record(
     String,
     usize,
     Checkpoint,
     Vec<ResponseItem>,
     Vec<Option<bool>>,
     Value,
+    #[serde(default, deserialize_with = "deserialize_snapshot")] Option<Value>,
 );
+
+// Missing means unchanged. An explicit null would silently discard a write
+// if deserialized directly as Option<Box<RawValue>>.
+fn deserialize_snapshot<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Value>, D::Error> {
+    let raw: &RawValue = serde::Deserialize::deserialize(de)?;
+    decode_snapshot(raw.get())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+fn has_reserved_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "$serde_json::private::RawValue" | "$serde_json::private::Number"
+            ) || has_reserved_key(value)
+        }),
+        Value::Array(items) => items.iter().any(has_reserved_key),
+        _ => false,
+    }
+}
+
+fn decode_snapshot(raw: &str) -> Result<Value> {
+    ensure!(
+        raw.len() <= MAX_SNAPSHOT_BYTES,
+        "oversized Code Mode snapshot"
+    );
+    let value: Value = serde_json::from_str(raw)?;
+    // A private serde_json tag in first position can be interpreted before
+    // the map is visible here. Compare the writer's exact encoding as well,
+    // catching rewritten tags and duplicate keys even in nested objects.
+    ensure!(
+        value
+            .as_object()
+            .is_some_and(|map| map.len() <= MAX_SNAPSHOT_KEYS)
+            && !has_reserved_key(&value)
+            && serde_json::to_string(&value)? == raw,
+        "invalid Code Mode snapshot"
+    );
+    Ok(value)
+}
+
+pub(crate) fn encode_snapshot(value: &Value) -> Result<Box<RawValue>> {
+    let raw = serde_json::value::to_raw_value(value)?;
+    ensure!(
+        &decode_snapshot(raw.get())? == value,
+        "unstable Code Mode snapshot"
+    );
+    Ok(raw)
+}
 
 struct Delta {
     before: Checkpoint,
     after: Checkpoint,
     items: Vec<ResponseItem>,
     turn: Value,
+    code_mode: Option<Value>,
 }
 
 impl Store {
@@ -98,6 +160,9 @@ impl Store {
             let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
             ensure!(delta.before == progress, "inconsistent thread history");
             progress = delta.after;
+            if delta.code_mode.is_some() {
+                snapshot.code_mode = delta.code_mode;
+            }
             if is_compaction(&delta.turn) {
                 // A checkpoint replaces the active model context only. Keep
                 // the entire public transcript available to thread/resume.
@@ -118,6 +183,17 @@ impl Store {
         items: &[ResponseItem],
         turn: &Value,
     ) -> Result<()> {
+        self.append_with_state(id, expected_revision, items, turn, None)
+    }
+
+    pub(crate) fn append_with_state(
+        &self,
+        id: ThreadId,
+        expected_revision: usize,
+        items: &[ResponseItem],
+        turn: &Value,
+        code_mode: Option<&Value>,
+    ) -> Result<()> {
         ensure!(expected_revision < MAX_TURNS, "thread turn limit reached");
         let (path, _) = self.thread_path(id)?;
         let revision = expected_revision + 1;
@@ -134,15 +210,33 @@ impl Store {
         let success: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
-                ResponseItem::FunctionCallOutput { output, .. } => Some(output.success),
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => Some(output.success),
                 _ => None,
             })
             .collect();
         let mut bytes = vec![0; CHECKSUM_BYTES];
-        serde_json::to_writer(
-            &mut bytes,
-            &(id.to_string(), revision, before, items, success, turn),
-        )?;
+        if let Some(snapshot) = code_mode {
+            ensure!(!is_compaction(turn), "unexpected compaction state");
+            let snapshot = encode_snapshot(snapshot)?;
+            serde_json::to_writer(
+                &mut bytes,
+                &(
+                    id.to_string(),
+                    revision,
+                    before,
+                    items,
+                    success,
+                    turn,
+                    snapshot,
+                ),
+            )?;
+        } else {
+            serde_json::to_writer(
+                &mut bytes,
+                &(id.to_string(), revision, before, items, success, turn),
+            )?;
+        }
         ensure!(
             bytes.len() <= MAX_BYTES - before.0,
             "thread storage limit reached"
@@ -219,7 +313,8 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         checksum == &Sha1::digest(payload)[..],
         "corrupt thread record"
     );
-    let (thread, number, before, mut items, flags, turn): Record = serde_json::from_slice(payload)?;
+    let Record(thread, number, before, mut items, flags, turn, snapshot) =
+        serde_json::from_slice(payload)?;
     ensure!(
         thread == id.to_string() && number == revision,
         "misplaced thread record"
@@ -227,12 +322,18 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     ensure!(before.0 <= MAX_BYTES - bytes.len(), "invalid thread size");
     let mut flags = flags.into_iter();
     for item in &mut items {
-        if let ResponseItem::FunctionCallOutput { output, .. } = item {
+        if let ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } = item
+        {
             output.success = flags.next().context("missing output metadata")?;
         }
     }
     ensure!(flags.next().is_none(), "extra output metadata");
     validate(before, &items, &turn)?;
+    ensure!(
+        snapshot.is_none() || !is_compaction(&turn),
+        "unexpected compaction state"
+    );
     // Compaction frees active model items, never immutable volume bytes.
     let active = if is_compaction(&turn) {
         items.len()
@@ -245,6 +346,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         after,
         items,
         turn,
+        code_mode: snapshot,
     })
 }
 
@@ -329,7 +431,14 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
         }) if ns == "mcp" && name == "event" => {}
         _ => anyhow::bail!("invalid turn input"),
     }
-    let mut pending = HashSet::new();
+    #[derive(PartialEq)]
+    enum Call {
+        Function,
+        Exec,
+        Completed,
+        ExecCompleted,
+    }
+    let mut calls = HashMap::new();
     let mut assistant = false;
     for item in &items[1..] {
         match item {
@@ -337,20 +446,55 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
             ResponseItem::Reasoning { .. } => {}
             ResponseItem::FunctionCall { call_id, .. } => {
                 ensure!(
-                    !call_id.is_empty() && pending.insert(call_id),
+                    !call_id.is_empty() && calls.insert(call_id, Call::Function).is_none(),
                     "invalid call ID"
                 );
+            }
+            ResponseItem::CustomToolCall {
+                call_id,
+                name,
+                namespace,
+                status,
+                ..
+            } => {
+                ensure!(
+                    name == "exec"
+                        && ToolName::new(namespace.clone(), name).is_default_namespace()
+                        && matches!(status.as_deref(), None | Some("completed"))
+                        && !call_id.is_empty()
+                        && calls.insert(call_id, Call::Exec).is_none(),
+                    "invalid custom call"
+                );
+            }
+            ResponseItem::CustomToolCallOutput { call_id, name, .. } => {
+                // An exec can have additional notify outputs with the same
+                // call ID. Accept both the native name and unnamed outputs.
+                let matched = matches!(name.as_deref(), None | Some("exec"))
+                    && matches!(
+                        calls.insert(call_id, Call::ExecCompleted),
+                        Some(Call::Exec | Call::ExecCompleted)
+                    );
+                ensure!(matched, "unmatched custom output");
             }
             ResponseItem::FunctionCallOutput {
                 call_id: Some(call_id),
                 ..
             } => {
-                ensure!(pending.remove(call_id), "unmatched tool output");
+                ensure!(
+                    calls.insert(call_id, Call::Completed) == Some(Call::Function),
+                    "unmatched tool output"
+                );
             }
             _ => anyhow::bail!("unexpected response item"),
         }
     }
-    ensure!(assistant && pending.is_empty(), "incomplete turn history");
+    ensure!(
+        assistant
+            && calls
+                .values()
+                .all(|call| matches!(call, Call::Completed | Call::ExecCompleted)),
+        "incomplete turn history"
+    );
     Ok(())
 }
 
@@ -427,6 +571,168 @@ pub(crate) mod tests {
             assert_eq!(snapshot.turns, vec![completed(1), completed(3)]);
             Ok(())
         })
+    }
+
+    fn exec_history() -> Result<Vec<ResponseItem>> {
+        let mut items = messages()?;
+        let pair: Vec<ResponseItem> = serde_json::from_value(json!([
+            {"type":"custom_tool_call","name":"exec","call_id":"cell","input":"text(1)"},
+            {"type":"custom_tool_call_output","name":"exec","call_id":"cell","output":"1"}
+        ]))?;
+        items.splice(1..1, pair);
+        Ok(items)
+    }
+
+    #[test]
+    fn enforces_snapshot_limits_and_lossless_encoding() -> Result<()> {
+        let full = json!({"v":"x".repeat(MAX_SNAPSHOT_BYTES - 8)});
+        assert_eq!(encode_snapshot(&full)?.get().len(), MAX_SNAPSHOT_BYTES);
+        assert!(encode_snapshot(&json!({"v":"x".repeat(MAX_SNAPSHOT_BYTES - 7)})).is_err());
+        let mut keys = json!({});
+        for n in 0..MAX_SNAPSHOT_KEYS {
+            keys[n.to_string()] = Value::Null;
+        }
+        encode_snapshot(&keys)?;
+        keys["extra"] = Value::Null;
+        assert!(encode_snapshot(&keys).is_err());
+        assert!(decode_snapshot(r#"{"a":0,"a":1}"#).is_err());
+        // Reserved strings are ordinary data when used as values.
+        encode_snapshot(&json!({"v":"$serde_json::private::RawValue"}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_snapshots_neither_publish_nor_resume() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let items = messages()?;
+            let turn = completed(1);
+            for invalid in [
+                Value::Null,
+                json!([]),
+                json!({"$serde_json::private::RawValue":"{}"}),
+                json!({"a":[{"$serde_json::private::Number":"0"}]}),
+                json!({"a":{"!":0,"$serde_json::private::RawValue":"{}"}}),
+            ] {
+                assert!(
+                    store
+                        .append_with_state(id, 0, &items, &turn, Some(&invalid))
+                        .is_err()
+                );
+                assert_eq!(store.load(id)?.revision, 0);
+                // Exercise replay independently with an intact checksum.
+                let payload = serde_json::to_vec(&(
+                    id.to_string(),
+                    1,
+                    (0, 0),
+                    &items,
+                    Vec::<bool>::new(),
+                    &turn,
+                    invalid,
+                ))?;
+                let mut bytes = Sha1::digest(&payload).to_vec();
+                bytes.extend(payload);
+                let slot = store.thread_path(id)?.0.join("1");
+                store.publish(&slot, &bytes)?;
+                assert!(store.load(id).is_err());
+                fs::remove_file(slot.join("record"))?;
+                fs::remove_dir(slot)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn persists_private_code_mode_snapshot_with_the_winning_revision() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut items = exec_history()?;
+            if let ResponseItem::CustomToolCallOutput { output, .. } = &mut items[2] {
+                output.success = Some(true);
+            }
+            // Existing volumes carry six-field records. Mix both formats.
+            store.append(id, 0, &messages()?, &completed(1))?;
+            let snapshot = json!({"key":{"private-value":[1,2]}, "other":null});
+            store.append_with_state(id, 1, &items, &completed(2), Some(&snapshot))?;
+            let stale = json!({"key":"stale"});
+            assert!(
+                store
+                    .append_with_state(id, 1, &items, &completed(3), Some(&stale))
+                    .is_err()
+            );
+            let mut expected = messages()?;
+            expected.extend(items);
+            let snap = store.load(id)?;
+            assert_eq!(snap.code_mode, Some(snapshot));
+            assert_eq!(snap.history, expected);
+            assert_eq!(snap.turns, vec![completed(1), completed(2)]);
+            let more = json!({"other":true});
+            store.append_with_state(id, 2, &messages()?, &completed(4), Some(&more))?;
+            let mut compact = completed(5);
+            compact["items"] = json!([{"type":"contextCompaction","id":"marker"}]);
+            let prefix = include_str!("../../../prompts/templates/compact/summary_prefix.md");
+            let mut checkpoint: Vec<ResponseItem> = serde_json::from_value(json!([{
+                "type":"message", "role":"user",
+                "content":[{"type":"input_text","text":format!("{prefix}\nsummary")}],
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":["compaction.summary"]}
+            }]))?;
+            assert!(
+                store
+                    .append_with_state(id, 3, &checkpoint, &compact, Some(&stale))
+                    .is_err()
+            );
+            store.append(id, 3, &checkpoint, &compact)?;
+            store.append(id, 4, &messages()?, &completed(6))?;
+            let volume = store.root.parent().context("missing volume")?;
+            let restored = Store::new(volume.to_owned())?.load(id)?;
+            assert_eq!(restored.code_mode, Some(more));
+            checkpoint.extend(messages()?);
+            assert_eq!(restored.history, checkpoint);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn validates_exec_call_kinds_and_namespace() -> Result<()> {
+        let mut items = exec_history()?;
+        let turn = completed(1);
+        validate((0, 0), &items, &turn)?;
+        if let ResponseItem::CustomToolCall { namespace, .. } = &mut items[1] {
+            *namespace = Some("functions".into());
+        }
+        validate((0, 0), &items, &turn)?;
+        if let ResponseItem::CustomToolCall { namespace, .. } = &mut items[1] {
+            *namespace = Some("other".into());
+        }
+        assert!(validate((0, 0), &items, &turn).is_err());
+        let mut mixed = exec_history()?;
+        mixed[2] = serde_json::from_value(json!({
+            "type":"function_call_output","call_id":"cell","output":"1"
+        }))?;
+        assert!(validate((0, 0), &mixed, &turn).is_err());
+        let mut notifications = exec_history()?;
+        notifications.insert(3, notifications[2].clone());
+        validate((0, 0), &notifications, &turn)?;
+        if let ResponseItem::CustomToolCallOutput { name, .. } = &mut notifications[3] {
+            *name = Some("wait".into());
+        }
+        assert!(validate((0, 0), &notifications, &turn).is_err());
+        if let ResponseItem::CustomToolCallOutput { name, .. } = &mut notifications[3] {
+            *name = None;
+        }
+        validate((0, 0), &notifications, &turn)?;
+        notifications[1] = serde_json::from_value(json!({
+            "type":"function_call", "name":"wait", "call_id":"cell", "arguments":"{}"
+        }))?;
+        notifications[2] = mixed[2].clone();
+        assert!(validate((0, 0), &notifications, &turn).is_err());
+        notifications.remove(2);
+        notifications.remove(1);
+        assert!(validate((0, 0), &notifications, &turn).is_err());
+        let mut orphan = exec_history()?;
+        orphan.remove(2);
+        assert!(validate((0, 0), &orphan, &turn).is_err());
+        Ok(())
     }
 
     #[test]

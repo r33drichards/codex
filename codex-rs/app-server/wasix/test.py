@@ -211,7 +211,7 @@ def check_requests(server):
         assert request["model"] == "fixture"
         assert request["stream"] is True and request["instructions"].strip()
         assert request["store"] is False
-        assert [tool["name"] for tool in request["tools"]] == [MODEL_TOOL, "run_js"]
+        assert [tool["name"] for tool in request["tools"]] == [MODEL_TOOL, "run_js", "exec", "wait"]
 
     def outputs(step):
         return [

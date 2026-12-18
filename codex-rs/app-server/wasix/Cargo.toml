@@ -14,10 +14,12 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 base64ct = { version = "1", features = ["alloc"] }
 chrono = "0.4.43"
-mcp-js-runtime = { version = "=0.1.0", features = ["generate-bindings"] }
+codex-code-mode-protocol = { path = "../../code-mode-protocol/wasix" }
 codex-core = { path = "../../core/wasix" }
 codex-hooks = { path = "../../hooks/wasix" }
 codex-protocol = { path = "../../protocol/wasix" }
+codex-utils-string = { path = "../../utils/string" }
+mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "4aa17ffc921aa0bad3446e429f87624259813fa3", features = ["generate-bindings"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = "0.17"
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
@@ -28,6 +30,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 
 # Exercise the shared driver with the same overlay, lockfile and test runner.
@@ -48,7 +51,7 @@ schemars = "0.8.22"
 
 # Keep the WASIX registry overlay and lockfile separate from native Codex.
 [workspace]
-members = ["fixture", "../../codex-api/wasix", "../../core/wasix", "../../hooks/wasix", "../../protocol/wasix"]
+members = ["fixture", "../../code-mode-protocol/wasix", "../../codex-api/wasix", "../../core/wasix", "../../hooks/wasix", "../../protocol/wasix"]
 default-members = ["."]
 
 [workspace.package]
