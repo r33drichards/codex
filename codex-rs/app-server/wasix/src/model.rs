@@ -58,7 +58,7 @@ struct ApiKey {
 }
 
 impl ResponsesTransport for ApiKey {
-    fn send(&self, prompt: Value) -> ResponseFuture<'_> {
+    fn send(&self, _thread_id: codex_protocol::ThreadId, prompt: Value) -> ResponseFuture<'_> {
         Box::pin(async move {
             Ok(self
                 .http

@@ -1,4 +1,5 @@
 //! Managed device login for a private, single-owner WASIX instance.
+mod lite;
 mod routing;
 mod session;
 mod transport;
