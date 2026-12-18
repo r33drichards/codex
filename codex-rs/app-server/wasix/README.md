@@ -305,3 +305,9 @@ The deploy job rebuilds the WebC from the tested WASM and requires a
 byte-for-byte match with the tested package. It then checks that a
 conversation survives a version change. See the
 [release checks and rollback steps](DURABILITY.md#automated-persistence-test).
+
+## WhatsApp webhook wake (opt-in)
+
+The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhook`. It is disabled unless `CODEX_EVENTS_WEBHOOK_SECRET` is set. Use a separate 32-byte-or-longer base64 `whsec_` secret, durable `CODEX_STATE_DIR`, and an existing dedicated thread ID in `CODEX_EVENTS_WEBHOOK_THREAD`. Set `CODEX_EVENTS_WEBHOOK_CHAT` and `CODEX_EVENTS_WEBHOOK_SENDER` to the single allowed bridge identifiers. Register this HTTPS URL and secret with the producer. Signed verification requests echo their challenge; messages must have name `message.created` and contain `chat_id`, `sender_id`, `message_id`, and `text` in `data`.
+
+The message enters the model as an untrusted MCP event, never user instructions. Webhook turns advertise no tools and cannot send replies. Deduplication uses the committed turn ID derived from the chat and message IDs. A successful response means the turn is already durably committed. A busy, interrupted, or failed request can be retried with the same IDs and a fresh signature. Concurrent Edge instances can sample redundantly, but storage's revision guard prevents duplicate commits. Use a dedicated thread without concurrent interactive clients or schedules. No background task continues after returning the HTTP response.
