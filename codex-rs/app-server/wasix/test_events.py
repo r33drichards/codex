@@ -1,10 +1,16 @@
 """Exercise live MCP events and unsolicited turns under Wasmer over loopback."""
 
+import base64
+import hashlib
+import hmac
 import json
+import time
 from contextlib import contextmanager
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Event
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import test
 from test_resume import start
@@ -312,7 +318,64 @@ def automatic():
                 pass
 
 
+def webhook_restart():
+    secret = b"0123456789abcdef" * 2
+    def post(url, message, *, signed=True, sent_at=None):
+        raw = json.dumps(message).encode()
+        webhook_id = message.get("eventId", "challenge-0")
+        timestamp = str(int(time.time()) if sent_at is None else sent_at)
+        payload = f"{webhook_id}.{timestamp}.".encode() + raw
+        signature = base64.b64encode(hmac.digest(secret, payload, hashlib.sha256)).decode()
+        headers = {
+            "content-type": "application/json",
+            "webhook-id": webhook_id,
+            "webhook-timestamp": timestamp,
+            "webhook-signature": f"v1,{signature if signed else 'invalid'}",
+            "x-mcp-subscription-id": "fixture",
+        }
+        endpoint = url.replace("ws://", "http://", 1) + "mcp-events/webhook"
+        try:
+            with urlopen(Request(endpoint, raw, headers), timeout=65) as response:
+                return response.status, response.read()
+        except HTTPError as error:
+            return error.code, error.read()
+
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        server.RequestHandlerClass = Events
+        with test.host(server, volume) as url, session(url) as client:
+            tid = start(client)
+            assert post(url, {"type": "verification", "challenge": "hello"})[0] == 404
+        env = {
+            "CODEX_EVENTS_WEBHOOK_SECRET": "whsec_" + base64.b64encode(secret).decode(),
+            "CODEX_EVENTS_WEBHOOK_THREAD": tid,
+            "CODEX_EVENTS_WEBHOOK_CHAT": "chat1",
+            "CODEX_EVENTS_WEBHOOK_SENDER": "sender1",
+        }
+        event = {
+            "eventId": "delivery-1", "name": "message.created",
+            "timestamp": "2026-12-18T00:00:00Z", "cursor": None,
+            "data": {"chat_id": "chat1", "sender_id": "sender1", "message_id": "msg1", "text": "hello"},
+        }
+        with test.host(server, volume, extra_env=env) as url:
+            code, body = post(url, {"type": "verification", "challenge": "hello"})
+            assert code == 200 and json.loads(body) == {"challenge": "hello"}
+            assert post(url, event, signed=False)[0] == 401
+            assert post(url, event, sent_at=1)[0] == 401
+            wrong = {**event, "data": {**event["data"], "sender_id": "intruder"}}
+            assert post(url, wrong)[0] == 403
+            assert not server.samples
+            assert post(url, event)[0] == 204
+            assert len(server.samples) == 1 and not server.samples[0].get("tools")
+        with test.host(server, volume, extra_env=env) as url:
+            assert post(url, {**event, "eventId": "delivery-2"})[0] == 204
+            assert len(server.samples) == 1
+            with session(url) as client:
+                thread = client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"]
+                assert len(thread["turns"]) == 1
+
+
 if __name__ == "__main__":
+    webhook_restart()
     explicit()
     automatic()
     print(
