@@ -11,7 +11,9 @@ RUNNING = "Script running with cell ID "
 COMPLETE = "Script completed"
 STATE = {"echo": "after yield", "values": [1, True, None]}
 READ = 'text(JSON.stringify(load("fixture") ?? null))'
-NOTIFY = 'notify("notice"); text("final");'
+# A progress message that resembles a write must not mutate the thread store.
+NOTICE = '["write","fixture",0]'
+NOTIFY = f'notify({NOTICE}); text("final");'
 ECHO_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}},
@@ -162,7 +164,7 @@ def check_replies(samples, actions, first):
             call, result, notice = request["input"][-3:]
             assert notice["type"] == "custom_tool_call_output"
             assert notice["name"] == "exec"
-            assert notice["call_id"] == call["call_id"] and notice["output"] == "notice"
+            assert notice["call_id"] == call["call_id"] and notice["output"] == NOTICE
         else:
             call, result = request["input"][-2:]
         kind = "custom_tool_call" if isinstance(action, str) else "function_call"
@@ -264,7 +266,7 @@ def check_notification_history(samples):
             item
             for item in request["input"]
             if item.get("type") == "custom_tool_call_output"
-            and (item["call_id"] == ordinary["call_id"] or item["output"] == "notice")
+            and (item["call_id"] == ordinary["call_id"] or item["output"] == NOTICE)
         ]
         assert outputs == [ordinary, notice], outputs
 
@@ -330,12 +332,30 @@ def check_late_notification():
 
 
 def check_cancel_pending():
+    # This writer never completes, so a successful heap snapshot cannot be
+    # the source of the value observed by either subsequent execution.
+    writer = """
+        const value: {count: number} = {count: 42};
+        store("fixture", value);
+        value.count = 1;
+        load("fixture").count = 2;
+        let rejected = false;
+        try { store("fixture", undefined); } catch { rejected = true; }
+        text([load("fixture").count, rejected]);
+        await yield_control();
+        await tools.mcp__remote__echo({text: "slow echo"});
+        store("fixture", "unexpected late write");
+    """
+    timed_out = Event()
+
     class Pending(CodeModel):
         def mcp(self, body):
             if body["method"] == "tools/call":
                 # The client disconnects before an MCP response is available.
+                self.server.mcp_requests.append(body)
                 self.server.stalled.set()
-                assert self.server.release.wait(8)
+                if not self.server.release.wait(8):
+                    timed_out.set()
                 self.close_connection = True
                 return
             super().mcp(body)
@@ -349,22 +369,77 @@ def check_cancel_pending():
         server.RequestHandlerClass = Pending
         tid = start(client, expect_ephemeral=True)
         try:
-            completed, (pending, stopped, after) = turn(
+            completed, (pending, during, stopped, closed, after) = turn(
                 server,
                 client,
                 tid,
                 "cancel pending",
-                PENDING_ECHO,
+                writer,
+                READ,
                 {"terminate": True},
+                {"yield_time_ms": 0},
                 READ,
             )
         finally:
             server.release.set()
-        assert pending[0].startswith(RUNNING) and pending[1] == "pending", pending
+        assert not timed_out.is_set(), "MCP request expired before cancellation"
+        assert pending[0].startswith(RUNNING), pending
+        assert json.loads(pending[1]) == [42, True], pending
+        assert during == after == (COMPLETE, '{"count":42}'), (during, after)
         assert stopped == ("Script terminated", ""), stopped
-        assert after == (COMPLETE, "null"), after
+        assert closed[0] == "Script failed", closed
+        assert "Unknown or closed cell" in closed[1], closed
+        (request,) = [r for r in server.mcp_requests if r["method"] == "tools/call"]
+        assert request["params"] == {"name": "echo", "arguments": {"text": "slow echo"}}
         (call,) = [item for item in completed["items"] if item["type"] == "mcpToolCall"]
         assert call["status"] == "failed", call
+
+
+def check_large_store():
+    # This map is within the 256 KiB store limit, but quoting it again as
+    # JS source would exceed the runtime's separate input limit.
+    write = """
+        store("__proto__", {safe: true});
+        store("large", '"'.repeat(80000));
+        let rejected = 0;
+        for (const action of [
+            () => store("extra", "x".repeat(120000)),
+            () => store("invalid", {"$serde_json::private::RawValue": "{}"}),
+        ]) {
+            try { action(); } catch { rejected++; }
+        }
+        text(rejected);
+    """
+    read = """
+        text([load("large").length, load("__proto__").safe, typeof load("extra"),
+              ALL_TOOLS.map(tool => tool.name)]);
+    """
+    with test.fixture() as server, test.host(server) as url, session(url) as client:
+        server.RequestHandlerClass = CodeModel
+        tid = start(client, expect_ephemeral=True)
+        _, (result,) = turn(server, client, tid, "large write", write)
+        assert result == (COMPLETE, "2"), result
+        _, (result,) = turn(server, client, tid, "large read", read)
+        assert result[0] == COMPLETE, result
+        assert json.loads(result[1]) == [80000, True, "undefined", [test.MODEL_TOOL]]
+        # A private write fits the exact 256 KiB event limit including the
+        # JSON envelope. A later module can still read and shrink the map.
+        with session(url) as other:
+            full = start(other, expect_ephemeral=True)
+            _, (written, value, replaced, after) = turn(
+                server,
+                other,
+                full,
+                "full store",
+                "store('v', 'x'.repeat(262136))",
+                "const mcp = 1; text(load('v').length)",
+                "store('v', 7)",
+                "text(load('v'))",
+            )
+            assert written == replaced == (COMPLETE, "")
+            assert value == (COMPLETE, "262136")
+            assert after == (COMPLETE, "7")
+        assert all(req["method"] != "tools/call" for req in server.mcp_requests)
 
 
 def check_interrupt():
@@ -524,4 +599,5 @@ if __name__ == "__main__":
     check_late_notification()
     check_cancel_pending()
     check_interrupt()
+    check_large_store()
     print("Wasmer Code Mode yield, wait, MCP, durable state and interruption passed")

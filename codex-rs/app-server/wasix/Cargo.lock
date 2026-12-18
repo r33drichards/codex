@@ -2094,7 +2094,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "mcp-js-runtime"
 version = "0.1.0"
-source = "git+https://github.com/r33drichards/mcp-js?rev=4aa17ffc921aa0bad3446e429f87624259813fa3#4aa17ffc921aa0bad3446e429f87624259813fa3"
+source = "git+https://github.com/r33drichards/mcp-js?rev=8e7c4d6f22921a5ba0a62062d25ed25000d29eab#8e7c4d6f22921a5ba0a62062d25ed25000d29eab"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2110,6 +2110,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "swc_core",
  "thiserror",
  "tracing",

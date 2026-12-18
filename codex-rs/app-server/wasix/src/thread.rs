@@ -17,7 +17,7 @@ pub struct Thread {
     active_code_mode: Mutex<Option<Arc<CodeModeState>>>,
 }
 
-// One handle per parent turn. Only the runtime's explicit JSON snapshot
+// One handle per parent turn. Only the adapter's explicit JSON snapshot
 // crosses turn boundaries.
 #[derive(Default)]
 pub(crate) struct CodeModeState {

@@ -17,9 +17,9 @@ const MAX_TURNS: usize = 1024;
 const MAX_ITEMS: usize = 32_768;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const CHECKSUM_BYTES: usize = 20;
-// Match mcp-js-runtime's explicit session store, including object overhead.
-const MAX_SNAPSHOT_KEYS: usize = 1024;
-const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
+// Shared by the Code Mode adapter and durable records, including object overhead.
+pub(crate) const MAX_SNAPSHOT_KEYS: usize = 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct Store {

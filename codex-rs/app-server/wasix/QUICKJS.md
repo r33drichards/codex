@@ -1,6 +1,6 @@
 # Embedded QuickJS
 
-The WASIX binary embeds [mcp-js-runtime at 4aa17ff](https://github.com/r33drichards/mcp-js/tree/4aa17ffc921aa0bad3446e429f87624259813fa3/mcp-js-runtime).
+The WASIX binary embeds [mcp-js-runtime at 8e7c4d6](https://github.com/r33drichards/mcp-js/tree/8e7c4d6f22921a5ba0a62062d25ed25000d29eab/mcp-js-runtime).
 The lockfile pins this revision because the published 0.1.0 predates live
 cells. The model still runs at the configured provider. No JavaScript
 service, native V8 binary or gRPC host is required.
@@ -16,8 +16,11 @@ service, native V8 binary or gRPC host is required.
 ## Code Mode
 
 Parent turns use the native [session traits](../../code-mode-protocol/src/session.rs)
-through the [QuickJS adapter](src/code_mode/session.rs). Each `exec` starts
-one cell with fresh globals. The model sends raw source, for example
+through the [QuickJS adapter](src/code_mode/session.rs). Both paths use
+the [shared Rust Runtime API](https://github.com/r33drichards/mcp-js/blob/8e7c4d6f22921a5ba0a62062d25ed25000d29eab/site-docs/reference/uniffi-bindings.md#rust-execution-api).
+Code Mode opens one runtime per parent turn. Each `exec` submits an
+`ExecutionRequest` with its own `ExecutionHost` and fresh globals. The
+execution ID is the cell ID. The model sends raw source, for example
 
 ```js
 // @exec: {"yield_time_ms": 1000, "max_output_tokens": 500}
@@ -46,10 +49,16 @@ audio helpers are unavailable.
 
 Finish cells before ending a turn. Live workers stop at turn end. A later
 cell can read `text(load("last"))` in the same thread. Missing keys return
-`undefined`. Only values saved with `store` persist. A write is visible
-immediately to other cells. Termination prevents further writes and leaves
-prior writes intact. A failed or interrupted **turn** discards the entire
-turn's snapshot. A successful turn saves changes with its thread revision.
+`undefined`. Only values saved with `store` persist. Each cell sees the
+values at launch plus its own writes. A running cell keeps its initial view
+of other cells' values. `load` returns a fresh copy.
+
+The adapter stages each write synchronously in the parent turn's JSON map.
+If A stores 42 and blocks on MCP, B can read 42. Cancelling A stops future
+writes. C can still read 42. A failed or interrupted **turn** discards every
+staged write. A successful turn saves changes with its thread revision.
+This also works for cancelled executions that never publish an engine heap.
+
 [Durable threads](DURABILITY.md) restore this JSON after restart without
 replaying scripts or tool calls. Ephemeral threads retain it in memory.
 Keep credentials out of stored values and script source.
@@ -66,7 +75,8 @@ use `run_js` to compute a product. The function takes a single string.
 
 The model receives a function result containing `{"output":"42"}`.
 Use `console.log` for output. Top-level await is available. Each call
-has a fresh context. TypeScript types are stripped without type checking.
+opens an isolated `Runtime::with_tools` and awaits `call_tool_async`.
+TypeScript types are stripped without type checking.
 Use `exec` for a resumable cell.
 
 With [remote MCP tools](MULTI_MCP.md) enabled, use the normalized names
@@ -107,13 +117,19 @@ stops the turn even if JavaScript catches an exception.
 - Both paths share two worker slots per process. Each call allows 32 KiB
   of source, a 16 MiB QuickJS heap and 256 KiB of output. The app waits up
   to seven seconds for `run_js` including TypeScript preparation. A Code
-  Mode cell allows 4096 output events and a thread can store up to 1024
-  keys in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
+  Mode cell allows 4096 events. Output, notifications and private writes
+  share this event and byte budget. A thread can store up to 1024 keys
+  in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
 - QuickJS accepts a catalog of up to 256 tools and 1 MiB in total.
   Each tool result is limited to 1 MiB. Discovery and calls share a budget
   of 16 operations. Nested calls also count toward the parent model step's
   limit of 32 tool calls. A timeout or invalid result can follow a successful
   remote action. Check its state before retrying.
+- When quoted JSON and source together exceed the runtime's 256 KiB request
+  limit, the adapter supplies the map through a local, read-only callback.
+  This uses one catalog slot and a local call. It sends no state to any
+  remote server. If the combined catalog exceeds the runtime limits, that
+  cell can still read its state but cannot discover or call remote tools.
 - Interrupting the turn closes the dispatch channel. An already-started
   remote action may complete. A running guest can occupy its slot until
   the interpreter deadline. The engine, TypeScript compiler and app share

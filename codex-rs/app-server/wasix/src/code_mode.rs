@@ -1,5 +1,6 @@
 //! The native Code Mode session protocol with an in-process QuickJS provider.
-//! A turn owns its workers. Only the runtime's JSON store crosses turns.
+//! A turn owns its workers. Only the thread's JSON store crosses turns.
+mod draft;
 mod host;
 mod session;
 mod spec;

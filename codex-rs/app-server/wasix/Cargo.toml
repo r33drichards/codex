@@ -19,7 +19,7 @@ codex-core = { path = "../../core/wasix" }
 codex-hooks = { path = "../../hooks/wasix" }
 codex-protocol = { path = "../../protocol/wasix" }
 codex-utils-string = { path = "../../utils/string" }
-mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "4aa17ffc921aa0bad3446e429f87624259813fa3", features = ["generate-bindings"] }
+mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "8e7c4d6f22921a5ba0a62062d25ed25000d29eab", features = ["generate-bindings"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = "0.17"
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }

@@ -1,11 +1,12 @@
 //! Callbacks from the runtime's own worker threads to the parent Codex turn.
+use super::draft::Draft;
 use crate::{mcp::Mcp, quickjs};
 use codex_code_mode_protocol::{
     CellId, CodeModeNestedToolCall, CodeModeSessionDelegate, CodeModeToolResult,
     NotificationFuture, ToolDefinition, ToolInvocationFuture,
 };
 use codex_core::NestedTools;
-use mcp_js_runtime::cells::{CellContext, CellHost};
+use mcp_js_runtime::{ExecutionContext, ExecutionHost};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, OnceLock},
@@ -77,40 +78,46 @@ pub(super) struct Worker {
 
 pub(super) struct Host {
     pub worker: Worker,
+    draft: Arc<Draft>,
+    large_seed: Option<String>,
     delegate: Arc<dyn CodeModeSessionDelegate>,
     tools: Vec<ToolDefinition>,
     executor: Handle,
     id: OnceLock<CellId>,
     // Shared with run_js. Only releasing on worker exit bounds resources
     // even if the turn is interrupted while QuickJS is unwinding.
-    _permit: SemaphorePermit<'static>,
+    permit: Option<SemaphorePermit<'static>>,
 }
 impl Host {
     pub(super) fn new(
         tools: Vec<ToolDefinition>,
         delegate: Arc<dyn CodeModeSessionDelegate>,
+        draft: Arc<Draft>,
+        large_seed: Option<String>,
     ) -> Result<Self, String> {
         let permit = quickjs::WORKERS
             .try_acquire()
             .map_err(|_| "QuickJS workers are busy")?;
         Ok(Self {
             worker: Worker::default(),
+            draft,
+            large_seed,
             delegate,
             tools,
             executor: Handle::current(),
             id: OnceLock::new(),
-            _permit: permit,
+            permit: Some(permit),
         })
     }
     pub(super) fn started(&self, id: CellId) {
         let _ = self.id.set(id);
     }
 
-    // CellHost is synchronous and runs outside the Tokio pool. Wake the
+    // ExecutionHost is synchronous and runs outside the Tokio pool. Wake the
     // async delegate for cancellation without cancelling an observation yield.
     fn dispatch<V, T: Future<Output = Result<V, String>>>(
         &self,
-        ctx: &CellContext,
+        ctx: &ExecutionContext,
         f: impl FnOnce(CancellationToken) -> T,
     ) -> Result<V, String> {
         if ctx.is_cancelled() || self.worker.stop.is_cancelled() || Instant::now() >= ctx.deadline {
@@ -138,12 +145,13 @@ impl Drop for Host {
         if let Some(id) = self.id.get() {
             self.delegate.cell_closed(id);
         }
+        drop(self.permit.take());
         self.worker.closed.cancel();
     }
 }
-impl CellHost for Host {
-    fn list_tools(&self, _: &CellContext) -> Result<Vec<Value>, String> {
-        Ok(self
+impl ExecutionHost for Host {
+    fn list_tools(&self, _: &ExecutionContext) -> Result<Vec<Value>, String> {
+        let mut tools: Vec<_> = self
             .tools
             .iter()
             .map(|t| {
@@ -154,17 +162,34 @@ impl CellHost for Host {
                 }
                 v
             })
-            .collect())
+            .collect();
+        if self.large_seed.is_some() {
+            tools.push(json!({
+                "name": "__codex_read_snapshot",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+            }));
+            // Preserve the state read even when the remote catalog cannot
+            // fit. Never silently expose a partial set of remote tools.
+            let page = json!({"tools": &tools});
+            if tools.len() > 256 || page.to_string().len() > 1024 * 1024 {
+                tools.drain(..tools.len() - 1);
+            }
+        }
+        Ok(tools)
     }
 
-    fn call_tool(&self, name: &str, args: Value, ctx: &CellContext) -> Result<Value, String> {
+    fn call_tool(&self, name: &str, args: Value, ctx: &ExecutionContext) -> Result<Value, String> {
+        if name == "__codex_read_snapshot" {
+            let value = self.large_seed.as_ref().ok_or("No snapshot")?;
+            return Ok(json!({"content":[{"type":"text","text":value}]}));
+        }
         let tool = self
             .tools
             .iter()
             .find(|t| t.name == name)
             .ok_or("Tool unavailable")?;
         let call = CodeModeNestedToolCall {
-            cell_id: CellId::new(ctx.cell_id.clone()),
+            cell_id: CellId::new(ctx.execution_id.clone()),
             runtime_tool_call_id: uuid::Uuid::new_v4().to_string(),
             tool_name: tool.tool_name.clone(),
             tool_kind: tool.kind,
@@ -173,11 +198,17 @@ impl CellHost for Host {
         self.dispatch(ctx, |cancel| self.delegate.invoke_tool(call, cancel))
             .map(CodeModeToolResult::into_json)
     }
-    fn notify(&self, message: &str, ctx: &CellContext) -> bool {
+    fn notify(&self, message: &str, ctx: &ExecutionContext) -> bool {
+        // Consume private state events even on rejection. Returning false
+        // would replay guest data as a public notification on the next wait.
+        let Some(message) = message.strip_prefix("notify:") else {
+            self.draft.write(message, ctx);
+            return true;
+        };
         self.dispatch(ctx, |cancel| {
             self.delegate.notify(
                 ctx.call_id.clone(),
-                CellId::new(ctx.cell_id.clone()),
+                CellId::new(ctx.execution_id.clone()),
                 message.to_owned(),
                 cancel,
             )

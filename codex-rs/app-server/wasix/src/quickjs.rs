@@ -3,15 +3,14 @@
 use crate::mcp::Mcp;
 use anyhow::{Context, Result, bail, ensure};
 use codex_core::NestedTools;
-use mcp_js_runtime::{Config, QuickJs, ToolHost};
+use mcp_js_runtime::{Config, Runtime, ToolHost};
 use serde_json::{Value, json};
 use std::{
     env,
     sync::{Arc, OnceLock, mpsc as sync},
-    thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
 pub const TOOL: &str = "run_js";
 const MAX_CODE_BYTES: usize = 32 * 1024;
@@ -65,19 +64,19 @@ pub fn definition() -> Value {
     })
 }
 
-enum Message {
-    Call {
-        name: String,
-        args: Value,
-        deadline: Instant,
-        reply: sync::SyncSender<Option<Value>>,
-    },
-    Done(Result<Value>),
+struct Call {
+    name: String,
+    args: Value,
+    deadline: Instant,
+    reply: sync::SyncSender<Option<Value>>,
 }
 
 struct Bridge {
     tools: Vec<Value>,
-    messages: mpsc::Sender<Message>,
+    // Release the slot before closing the queue. The runtime holds the bridge
+    // until its worker exits, even when the parent disconnects.
+    _permit: SemaphorePermit<'static>,
+    messages: mpsc::Sender<Call>,
 }
 
 impl ToolHost for Bridge {
@@ -89,7 +88,7 @@ impl ToolHost for Bridge {
         // This callback runs on the interpreter thread, never on a Tokio worker.
         let (reply, result) = sync::sync_channel(1);
         self.messages
-            .try_send(Message::Call {
+            .try_send(Call {
                 name: name.to_owned(),
                 args,
                 deadline,
@@ -104,20 +103,22 @@ impl ToolHost for Bridge {
     }
 }
 
-fn run(code: String, bridge: Bridge) -> Result<Value> {
+async fn run(code: String, bridge: Bridge) -> Result<Value> {
     let config = Config {
         policy: Some(POLICY.into()),
         ..Config::default()
     };
-    let js = QuickJs::with_tools(config, Arc::new(bridge))
+    let js = tokio::task::spawn_blocking(move || Runtime::with_tools(config, Arc::new(bridge)))
+        .await?
         .map_err(|_| anyhow::anyhow!("QuickJS unavailable"))?;
     let result = js
-        .call_tool(
+        .call_tool_async(
             TOOL,
             json!({
                 "code":code, "execution_timeout_secs": GUEST_SECONDS, "heap_memory_max_mb": 16,
             }),
         )
+        .await
         .map_err(|_| anyhow::anyhow!("QuickJS request failed"))?;
     ensure!(result["isError"] != true, "QuickJS execution failed");
     let text = result["content"][0]["text"]
@@ -146,42 +147,36 @@ pub async fn execute(mut args: Value, remote: &mut Mcp, nested: &mut NestedTools
     let Ok(permit) = WORKERS.try_acquire() else {
         return Ok(json!({"error":"QuickJS workers are busy"}));
     };
-    let tools = remote.guest_tools();
     let (messages, mut queue) = mpsc::channel(1);
-    // The guest owns the permit until exit, even if its parent disconnects.
-    // Dropping the receiver on interrupt prevents subsequent nested calls.
-    thread::Builder::new()
-        .name("quickjs".into())
-        .stack_size(4 * 1024 * 1024)
-        .spawn(move || {
-            let _permit = permit;
-            let bridge = Bridge {
-                tools,
-                messages: messages.clone(),
-            };
-            let _ = messages.try_send(Message::Done(run(code, bridge)));
-        })?;
-
-    // The interpreter deadline starts after TypeScript preparation. Bound
-    // the full operation independently, including queue and startup time.
+    let job = run(
+        code,
+        Bridge {
+            tools: remote.guest_tools(),
+            messages,
+            _permit: permit,
+        },
+    );
+    tokio::pin!(job);
+    // Bound startup, TypeScript preparation and any in-flight delegate.
+    // Dropping the receiver on interruption prevents further nested calls.
     let stop = tokio::time::Instant::now() + Duration::from_secs(GUEST_SECONDS + 2);
-    loop {
-        match tokio::time::timeout_at(stop, queue.recv()).await {
-            Ok(Some(Message::Call {
-                name,
-                args,
-                deadline,
-                reply,
-            })) => {
-                let call = nested.call(remote, &name, args, deadline.min(stop.into_std()));
-                let Ok(value) = tokio::time::timeout_at(stop, call).await else {
-                    return Ok(json!({"error":"QuickJS execution timed out"}));
-                };
-                let _ = reply.send(value.ok());
+    let dispatch = async {
+        loop {
+            tokio::select! {
+                result = &mut job => {
+                    // The worker posts the result just before dropping the
+                    // bridge. Wait for its slot before starting the next call.
+                    queue.recv().await;
+                    return result;
+                }
+                Some(Call {name, args, deadline, reply}) = queue.recv() => {
+                    let result = nested.call(remote, &name, args, deadline.min(stop.into_std())).await;
+                    let _ = reply.send(result.ok());
+                }
             }
-            Ok(Some(Message::Done(result))) => return result,
-            Ok(None) => bail!("QuickJS worker stopped"),
-            Err(_) => return Ok(json!({"error":"QuickJS execution timed out"})),
         }
-    }
+    };
+    tokio::time::timeout_at(stop, dispatch)
+        .await
+        .unwrap_or_else(|_| Ok(json!({"error":"QuickJS execution timed out"})))
 }
