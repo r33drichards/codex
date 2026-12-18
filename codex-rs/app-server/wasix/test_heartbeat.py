@@ -17,10 +17,11 @@ from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 TOKEN = secrets.token_hex(32)
+HEARTBEAT_BODY = TOKEN.encode("ascii")
 INSTRUCTIONS = "Check the previous tool result.\nReport any changes."
 
 
-def tick(url, body=TOKEN.encode("ascii"), *, bearer=None):
+def tick(url, body=HEARTBEAT_BODY, *, bearer=None):
     headers = {} if bearer is None else {"Authorization": "Bearer " + bearer}
     connection = HTTPConnection("127.0.0.1", urlsplit(url).port, timeout=30)
     try:
@@ -60,9 +61,11 @@ def configure(server, volume):
             tid = start(client)
             first = client.turn(tid, "Initial request", "success", calls=("call_json",))
             # A daily rule anchored to this minute remains due across minute boundaries.
-            fields = dict(
-                instructions=INSTRUCTIONS, rrule="FREQ=DAILY", startAt=int(time.time()) // 60 * 60
-            )
+            fields = {
+                "instructions": INSTRUCTIONS,
+                "rrule": "FREQ=DAILY",
+                "startAt": int(time.time()) // 60 * 60,
+            }
             for invalid in (
                 {"threadId": other},
                 {"rrule": "FREQ=SECONDLY"},
@@ -84,7 +87,8 @@ def configure(server, volume):
             assert saved["enabled"] is True and saved.get("lastRun") is None
             assert all(saved[key] == value for key, value in fields.items())
             assert tick(url, b"") == 401
-            assert tick(url, test.TEST_TOKEN.encode("ascii")) == 401
+            # A signed JWT exceeds the 128-byte job body limit.
+            assert tick(url, test.TEST_TOKEN.encode("ascii")) == 413
             assert tick(url, b"", bearer=test.TEST_TOKEN) == 401
             # A supplied Authorization header takes precedence over the correct job body.
             assert tick(url, bearer=test.TEST_TOKEN) == 401
@@ -103,7 +107,7 @@ def race(server, volume):
         return tick(url)
 
     with TemporaryFile() as trace:
-        options = dict(heartbeat_token=TOKEN, hook_trace=trace)
+        options = {"heartbeat_token": TOKEN, "hook_trace": trace}
         with test.host(server, volume, **options) as a, test.host(server, volume, **options) as b:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 assert list(pool.map(run, (a, b))) == [200, 200]
@@ -170,7 +174,7 @@ def check_failure(server, volume):
     with test.host(server, volume, heartbeat_token=TOKEN) as url, session(url) as client:
         tid = start(client)
         first = client.turn(tid, "Prepare a failing follow-up", "recovered")
-        fields = dict(instructions=INSTRUCTIONS, rrule="FREQ=DAILY")
+        fields = {"instructions": INSTRUCTIONS, "rrule": "FREQ=DAILY"}
         heartbeat(client, "set", tid, **fields)
         with patch.object(test.Mock, "respond", delay), ThreadPoolExecutor(1) as pool:
             pending = pool.submit(tick, url)

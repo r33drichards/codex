@@ -55,27 +55,19 @@ impl Account {
             _ => anyhow::bail!("CODEX_CHATGPT_LOGIN must be 0 or 1"),
         }
         ensure!(!model.trim().is_empty(), "set OPENAI_MODEL for ChatGPT");
-        // Any principal admitted to this server can use the account and manage its login.
-        // Reject competing authorities and destinations instead of choosing by precedence.
-        for name in ["OIDC_ISSUER", "OPENAI_API_KEY", "RESPONSES_URL"] {
+        // WebSocket authentication pins one OIDC subject for this shared account.
+        for name in ["OPENAI_API_KEY", "RESPONSES_URL"] {
             ensure!(
                 env::var_os(name).is_none(),
                 "unset {name} for private ChatGPT login"
             );
-        }
-        if let Some(mcp) = env::var_os("MCP_TOKEN") {
-            for name in ["APP_TOKEN", "CODEX_HEARTBEAT_TOKEN"] {
-                ensure!(
-                    env::var_os(name).as_ref() != Some(&mcp),
-                    "use a separate MCP_TOKEN"
-                );
-            }
         }
         let root = env::var_os("CODEX_STATE_DIR").map(PathBuf::from);
         let key = if root.is_some() {
             let raw = env::var("CODEX_CHATGPT_AUTH_KEY")
                 .ok()
                 .context("set CODEX_CHATGPT_AUTH_KEY for durable login")?;
+            // An old WebSocket credential may still be present during migration.
             for name in ["APP_TOKEN", "MCP_TOKEN", "CODEX_HEARTBEAT_TOKEN"] {
                 ensure!(
                     !env::var(name).is_ok_and(|s| s.eq_ignore_ascii_case(&raw)),

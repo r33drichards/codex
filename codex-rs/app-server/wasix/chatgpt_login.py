@@ -88,7 +88,7 @@ def main():
     if not sys.stdout.isatty() or not sys.stdin.isatty():
         sys.exit("Use an interactive private terminal to protect the device code.")
     try:
-        token = os.environ.get("APP_TOKEN") or getpass("Private app bearer token: ")
+        token = os.environ.get("CODEX_JWT") or getpass("OIDC access JWT for the private app: ")
         with connect(
             args.url,
             additional_headers={"Authorization": "Bearer " + token},
@@ -101,7 +101,7 @@ def main():
         sys.exit("Sign-in interrupted. Check account/read before retrying.")
     except (OSError, ValueError, WebSocketException, KeyError, AttributeError, TypeError, EOFError):
         # Socket and JSON errors can contain sensitive server data.
-        sys.exit("Could not confirm sign-in. Check the app address, bearer and login settings.")
+        sys.exit("Could not confirm sign-in. Check the app address, JWT and login settings.")
     sys.exit("Login was not completed.")
 
 

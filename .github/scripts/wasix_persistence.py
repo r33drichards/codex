@@ -11,6 +11,8 @@ from uuid import UUID
 
 from websockets.sync.client import connect
 
+JWT_PATTERN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
 
 class _Failure(RuntimeError):
     """Only static diagnostics may escape the WebSocket session."""
@@ -40,8 +42,7 @@ def _session(origin, version, token):
             yield client
     except _Failure:
         raise
-    except Exception as exc:
-        # Transport exceptions can include headers, response bodies or frame data.
+    except Exception as exc:  # noqa: BLE001 - transport errors can expose credentials
         raise _Failure(f"Persistence WebSocket failed ({type(exc).__name__})") from None
 
 

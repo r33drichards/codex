@@ -1,8 +1,8 @@
 # Sign in to a private WASIX server with ChatGPT
 
-Use a dedicated app for one owner. **Everyone with the WebSocket bearer
-can use the same ChatGPT account, call allowed tools and manage sign-in.**
-The bearer also controls thread access. Use a fresh, private volume and
+Use a dedicated app for one owner. **The configured OIDC subject can
+use the ChatGPT account, manage its login, call allowed tools and access
+stored threads.** Use a fresh, private volume and
 restrict access to the app, deployment settings and backups. Keep the
 automated Edge test app on its synthetic provider.
 
@@ -15,8 +15,11 @@ Build the [normal release](README.md#build-and-verify). For Edge, start from
 1. Set `CODEX_CHATGPT_LOGIN=1`, `OPENAI_MODEL` to a Codex model available to
    your account and `MCP_SERVERS={}` to start with no tools. Add
    [trusted MCP servers](MULTI_MCP.md) later if needed.
-2. Generate a high-entropy `APP_TOKEN` for the WebSocket. Use separate
-   credentials for `MCP_TOKEN` and [heartbeats](HEARTBEATS.md) if enabled.
+2. Configure [WebSocket JWT authentication](README.md#websocket-authentication)
+   with `OIDC_ISSUER`, `OIDC_AUDIENCE` and the owner's exact `OIDC_SUBJECT`.
+   The owner's issuer login grants access to the app. ChatGPT device login
+   separately authorizes model requests. Use dedicated credentials for
+   `MCP_TOKEN` and [heartbeats](HEARTBEATS.md) if enabled.
    Store secrets outside manifests, command history and source control.
 3. For durable login, mount the private volume at `CODEX_STATE_DIR` (for
    example, `/data`). Set `CODEX_CHATGPT_AUTH_KEY` to a separate 32-byte
@@ -24,7 +27,7 @@ Build the [normal release](README.md#build-and-verify). For Edge, start from
    `openssl rand -hex 32` in a private terminal and keep it across releases.
    Without a volume, omit both variables. Each process then has its own
    in-memory login, which disappears when it stops.
-4. Remove `OPENAI_API_KEY`, `RESPONSES_URL` and `OIDC_ISSUER` entirely.
+4. Remove `OPENAI_API_KEY` and `RESPONSES_URL` entirely.
    Startup rejects these settings in ChatGPT mode. Allow HTTPS egress
    to `auth.openai.com` and `chatgpt.com`. ChatGPT requests reject
    redirects and ignore MCP proxy and extra CA settings.
@@ -66,7 +69,7 @@ the helper from this directory, replacing the host with your own app.
 python3 chatgpt_login.py wss://YOUR-PRIVATE-APP.wasmer.app/
 ```
 
-The helper reads `APP_TOKEN` or prompts privately. It checks for an
+The helper reads a short-lived JWT from `CODEX_JWT` or prompts privately. It checks for an
 existing login, displays the device verification URL and code in your
 terminal, waits for confirmation, and verifies the account. Keep the
 terminal open. Run it only for a server you trust. The server keeps the
@@ -74,7 +77,7 @@ OAuth tokens. For local testing you can use `ws://127.0.0.1:9000/`.
 
 ## Sign in over WebSocket
 
-Connect to `wss://<private-host>/` with `Authorization: Bearer <APP_TOKEN>`.
+Connect to `wss://<private-host>/` with `Authorization: Bearer <JWT>`.
 Send one JSON object per text frame. Wait for the matching response to
 each request before continuing.
 

@@ -32,7 +32,8 @@ Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 Run these commands in Bash from `codex-rs/app-server/wasix` so Cargo reads
 the WASIX registry overlay.
 Tested with cargo-wasix 0.1.28, the WASIX Rust 1.97 toolchain, Wasmer 7.6.0,
-and WASI SDK 35. Install ld.lld and host libclang (for example,
+and WASI SDK 35. The local OIDC tests use the OpenSSL 3 CLI to generate
+short-lived keys and a loopback TLS certificate. Install ld.lld and host libclang (for example,
 `libclang-dev` on Ubuntu) for the QuickJS bindings. Set `LIBCLANG_PATH`
 to its library directory if bindgen cannot locate it. The SDK is available from the
 [WASI SDK releases](https://github.com/WebAssembly/wasi-sdk/releases).
@@ -77,16 +78,16 @@ To inspect the linked dependencies and Tokio features, run
 ## Configuration
 
 Use a private environment file for local testing. Never commit credentials.
-Every deployment needs its own `APP_TOKEN`. MCP is optional. Tool discovery
+Every deployment requires [WebSocket authentication](#websocket-authentication).
+MCP is optional. Tool discovery
 and direct calls work without a model. For model turns, set `OPENAI_MODEL`
 and choose one authentication method.
 
 - For the default **API key** mode, set `OPENAI_API_KEY`. If you override
   `RESPONSES_URL`, the configured endpoint receives this key.
 - For **[ChatGPT device-code login](CHATGPT.md)**, use a private, single-tenant
-  deployment. Set `CODEX_CHATGPT_LOGIN=1` and unset `OIDC_ISSUER`,
-  `OPENAI_API_KEY` and `RESPONSES_URL`. Even empty values prevent startup.
-  Anyone with `APP_TOKEN` can use and manage the shared ChatGPT login.
+  deployment. Set `CODEX_CHATGPT_LOGIN=1` and pin `OIDC_SUBJECT` to the
+  owner. Remove `OPENAI_API_KEY` and `RESPONSES_URL` entirely.
   ChatGPT requests ignore `HTTPS_PROXY` and `EXTRA_CA_CERT_PEM`.
 
 | Variable | Purpose |
@@ -103,8 +104,9 @@ and choose one authentication method.
 | CODEX_CHATGPT_HTTPS_PROXY | Optional [dedicated ChatGPT HTTPS proxy](CHATGPT.md#managed-networks) |
 | CODEX_CHATGPT_PROXY_CA_PEM | Optional trusted proxy root for the dedicated ChatGPT client |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
-| APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets. Keep it distinct from all other secrets |
-| OIDC_ISSUER | Optional issuer URL for WebSocket authentication outside ChatGPT mode. The server validates JWT signature, issuer and expiry and accepts any valid token from the realm |
+| OIDC_ISSUER | Required HTTPS issuer URL. Must match the JWT `iss` and discovery document exactly |
+| OIDC_AUDIENCE | Required audience for this app. Must match the JWT `aud` string or an entry in its array |
+| OIDC_SUBJECT | Exact allowed `sub`. Required for ChatGPT, optional for other deployments |
 | MCP_SERVERS | [Named servers](MULTI_MCP.md) with per-server tools, token references and [event settings](EVENTS.md). Use `{}` for none. Omit the three legacy settings below when using this JSON object |
 | MCP_URL | Optional legacy server named `remote`. Requires HTTPS outside loopback |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
@@ -116,8 +118,33 @@ and choose one authentication method.
 | EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for MCP, OIDC and API-key requests |
 | PORT | Defaults to 9000 locally. app.yaml sets 8080 for Edge |
 
-With `OIDC_ISSUER` enabled, `APP_TOKEN` remains a valid fallback. All
-authenticated clients can spend model credits and call allowed tools
+### WebSocket authentication
+
+Obtain a short-lived RS256 JWT from the configured issuer. Send it as
+`Authorization: Bearer <JWT>` on the upgrade to `/`. The server discovers
+the issuer's public keys over HTTPS and checks the signature, issuer,
+audience, expiration, optional `nbf` and any configured subject. It caches
+keys for up to 15 minutes and rate limits refreshes for unknown key IDs.
+Authentication runs at connection time. Reconnect with a fresh JWT
+when the old one expires. Missing or invalid credentials return HTTP 401.
+
+For Keycloak, configure an audience mapper on the client scope to include
+this server's audience in access tokens. For example, a server with
+`OIDC_AUDIENCE=codex-wasix` requires `aud` to include `codex-wasix`.
+Check the token's `aud` claim explicitly. The OAuth client ID in `azp`
+does not establish the audience. Use the owner's stable `sub` for
+`OIDC_SUBJECT`. Keep JWTs on the client and out of server manifests and logs.
+
+**Migrating from `APP_TOKEN`** — Configure the issuer, audience and any
+subject restriction before upgrading. Verify that your client can obtain
+a matching JWT. The old shared bearer no longer grants access, even if
+it remains set. Remove it from runtime settings and client configuration
+after verifying a JWT connection. Preserve the existing volume and
+`CODEX_CHATGPT_AUTH_KEY` when migrating a signed-in account.
+
+Without a subject restriction, everyone with a JWT for this issuer and
+audience shares one tenant. All authenticated clients can spend model
+credits and call allowed tools
 directly. Tools run automatically without interactive approval. Start with
 read-only tools. The read-only sandbox field describes local execution
 only. Remote tools retain their own
@@ -135,7 +162,7 @@ a configured model. Use your own endpoint and allowlist for deployment.
 
 ## Client flow
 
-Connect to the WebSocket root with an Authorization bearer header. Use
+Connect to the WebSocket root with `Authorization: Bearer <JWT>`. Use
 wss over TLS outside localhost. GET /health is public and checks liveness.
 Send one JSON object per text frame, waiting for each response in sequence.
 
@@ -195,7 +222,7 @@ Resume returns the public completed turns, including the user's text. Add
 `"excludeTurns":true` to omit their display data from the response. The
 model uses the latest compacted context and subsequent history in either case. The server
 accepts only these two parameters. The server owns the storage path and
-model settings. Each app token represents one trusted tenant.
+model settings. Each deployment represents one trusted tenant.
 
 The volume holds one immutable record per accepted turn, including the raw
 model items, encrypted reasoning when provided, tool arguments, outputs
@@ -269,8 +296,9 @@ integration tests without deployment secrets.
 Restrict the [`wasmer-edge` GitHub environment](https://github.com/r33drichards/codex/settings/environments)
 to `main`. Its only required secret is `WASMER_TOKEN`, with permission to
 read the active app configuration, deploy versions and activate them.
-The workflow preserves the app's existing test bearer token in Wasmer and
-rotates a separate credential for the [one-minute heartbeat job](HEARTBEATS.md).
+Only the deploy job can request a short-lived GitHub Actions OIDC token
+for the synthetic app's WebSocket checks. It rotates a separate credential
+for the [one-minute heartbeat job](HEARTBEATS.md).
 
 Push to `main` or choose **Actions → Wasmer Edge → Run workflow** on `main`.
 The deploy job rebuilds the WebC from the tested WASM and requires a

@@ -9,23 +9,25 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
-
-import yaml
+from urllib.parse import parse_qs, urlsplit
 
 import deploy_wasix as deploy
 import wasix_persistence
+import yaml
 
 VERSION = "dav_Test1"
 PREVIOUS = "dav_Prev1"
-TOKEN = "a" * 40
+BASELINE = "dav_Baseline"
+TOKEN = "header.payload.signature"
+LEGACY = "legacy" * 8
 
 
 class RolloutTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"WASMER_TOKEN": "deploy"}, clear=True))
+        creds = {"WASMER_TOKEN": "deploy", "CODEX_JWT": TOKEN}
+        self.enterContext(patch.dict(os.environ, creds, clear=True))
         self.config = yaml.safe_load(deploy.MANIFEST.read_text())
-        self.config.pop("jobs")  # The first upgrade starts on an unscheduled version.
-        self.config["env"]["APP_TOKEN"] = TOKEN
+        self.active = PREVIOUS
         self.candidate = {"id": VERSION, "app": {"id": deploy.APP_ID}}
         self.timeline = []
         self.cli = self.enterContext(patch("deploy_wasix.subprocess.run", side_effect=self.run_cli))
@@ -41,13 +43,15 @@ class RolloutTests(unittest.TestCase):
         self.assertTrue(kwargs["capture_output"])
         self.assertTrue(kwargs["check"])
         self.assertNotIn(TOKEN, " ".join(args))
+        for key in ("CODEX_JWT", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "APP_TOKEN"):
+            self.assertNotIn(key, kwargs["env"])
         if args[1:3] == ["app", "get"]:
             self.assertEqual(args[3:], [deploy.APP_ID, "--format", "json"])
             result = {
                 "id": deploy.APP_ID,
                 "url": deploy.LIVE_URL,
                 "active_version": {
-                    "id": PREVIOUS,
+                    "id": self.active,
                     "user_yaml_config": yaml.safe_dump(self.config),
                 },
             }
@@ -62,17 +66,24 @@ class RolloutTests(unittest.TestCase):
             self.env_file = Path(args[args.index("--env-file") + 1])
             for path in (self.private_manifest, self.env_file):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                for token in (TOKEN, LEGACY):
+                    self.assertNotIn(token, path.read_text())
             env = dict(line.split("=", 1) for line in self.env_file.read_text().splitlines())
-            self.assertEqual(env["APP_TOKEN"], TOKEN)
+            self.assertEqual(set(env), {"STORAGE_SMOKE_GENERATION", "CODEX_HEARTBEAT_TOKEN"})
             self.assertRegex(env["STORAGE_SMOKE_GENERATION"], r"^[a-f0-9]{32}$")
             self.heartbeat = env["CODEX_HEARTBEAT_TOKEN"]
             self.assertRegex(self.heartbeat, r"^[a-f0-9]{64}$")
             self.assertNotIn(self.heartbeat, " ".join(args))
             self.rendered = yaml.safe_load(self.private_manifest.read_text())
             result = self.candidate
+            if "APP_TOKEN" in self.config["env"]:
+                result = {**result, "id": BASELINE}
         else:
             self.assertEqual(args[1:-1], ["app", "version", "activate"])
             self.timeline.append(("activate", args[-1]))
+            self.active = args[-1]
+            if self.active != PREVIOUS:
+                self.config = self.rendered
             result = None
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result).encode())
 
@@ -87,6 +98,99 @@ class RolloutTests(unittest.TestCase):
         self.check.assert_called_once_with(deploy.LIVE_URL, VERSION, TOKEN, "receipt")
         self.assertFalse(self.env_file.exists())
         self.assertFalse(self.private_manifest.exists())
+
+    def set_legacy(self):
+        for name in deploy.OIDC:
+            self.config["env"].pop(name)
+        self.config["env"]["APP_TOKEN"] = LEGACY
+
+    def test_legacy_migrates_before_seeding_without_reusing_old_token(self):
+        self.set_legacy()
+        deploy.main()
+        self.assertEqual(self.timeline, [
+            ("health", PREVIOUS), "stage", ("activate", BASELINE), ("health", BASELINE),
+            "seed", "stage", ("activate", VERSION), ("health", VERSION), "check",
+        ])
+        self.seed.assert_called_once_with(deploy.LIVE_URL, BASELINE, TOKEN)
+        self.check.assert_called_once_with(deploy.LIVE_URL, VERSION, TOKEN, "receipt")
+        self.assertEqual(self.tick.call_count, 2)
+        self.assertNotEqual(self.tick.call_args_list[0].args[1], self.heartbeat)
+
+    def test_failed_migration_restores_original_release(self):
+        self.set_legacy()
+        self.seed.side_effect = RuntimeError("JWT rejected")
+        with self.assertRaisesRegex(RuntimeError, "JWT rejected"):
+            deploy.main()
+        self.assertEqual(self.timeline[-2:], [("activate", PREVIOUS), ("health", PREVIOUS)])
+        self.check.assert_not_called()
+
+    def test_failed_post_migration_check_restores_original_release(self):
+        self.set_legacy()
+        self.check.side_effect = RuntimeError("recall failed")
+        with self.assertRaisesRegex(RuntimeError, "recall failed"):
+            deploy.main()
+        self.assertEqual(self.timeline[-2:], [("activate", PREVIOUS), ("health", PREVIOUS)])
+
+    @patch("deploy_wasix.build_opener")
+    def test_actions_jwt_is_scoped_and_refreshed_after_deploy(self, opener):
+        del os.environ["CODEX_JWT"]
+        os.environ.update({
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://pipelines.actions.githubusercontent.com/token?api-version=2",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-secret",
+        })
+        fresh = "header.payload.fresh"
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.read.side_effect = [json.dumps({"value": token}) for token in (TOKEN, fresh)]
+        deploy.main()
+        opener.assert_called_with(deploy.NoRedirect)
+        self.assertEqual(opener.return_value.open.call_count, 2)
+        req = opener.return_value.open.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), "Bearer request-secret")
+        self.assertEqual(parse_qs(urlsplit(req.full_url).query), {
+            "audience": [deploy.LIVE_URL], "api-version": ["2"],
+        })
+        self.seed.assert_called_once_with(deploy.LIVE_URL, PREVIOUS, TOKEN)
+        self.check.assert_called_once_with(deploy.LIVE_URL, VERSION, fresh, "receipt")
+
+    @patch("deploy_wasix.build_opener")
+    def test_failed_actions_request_is_private_and_never_stages(self, opener):
+        del os.environ["CODEX_JWT"]
+        os.environ.update({
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://pipelines.actions.githubusercontent.com/token",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-secret",
+        })
+        opener.return_value.open.side_effect = ValueError("Bearer request-secret " + TOKEN)
+        try:
+            deploy.main()
+        except RuntimeError:
+            diagnostic = traceback.format_exc()
+            self.assertIn("GitHub OIDC request failed", diagnostic)
+            self.assertNotIn(TOKEN, diagnostic)
+            self.assertNotIn("request-secret", diagnostic)
+        else:
+            self.fail("OIDC request failure was ignored")
+        self.assertNotIn("stage", self.timeline)
+
+    def test_static_token_never_used_for_bootstrap(self):
+        self.set_legacy()
+        os.environ["CODEX_JWT"] = LEGACY
+        with self.assertRaisesRegex(RuntimeError, "WebSocket JWT"):
+            deploy.main()
+        self.assertNotIn("stage", self.timeline)
+        self.seed.assert_not_called()
+
+    @patch("deploy_wasix.build_opener")
+    def test_grant_only_sent_to_github_actions_https_endpoint(self, opener):
+        del os.environ["CODEX_JWT"]
+        os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "request-secret"
+        for url in (
+            "http://pipelines.actions.githubusercontent.com/token",
+            "https://pipelines.actions.githubusercontent.com.example.org/token",
+        ):
+            os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] = url
+            with self.assertRaisesRegex(RuntimeError, "GitHub OIDC request failed"):
+                deploy.client_jwt()
+        opener.assert_not_called()
 
     def test_private_body_matches_rotated_runtime_token_only_on_pinned_job(self):
         source = deploy.MANIFEST.read_text()
@@ -114,10 +218,13 @@ class RolloutTests(unittest.TestCase):
     def test_token_collision_stops_before_upload(self):
         old = "b" * 64
         self.config["env"]["CODEX_HEARTBEAT_TOKEN"] = old
-        for token in (TOKEN, old, os.environ["WASMER_TOKEN"]):
-            with self.subTest(token=token), patch("deploy_wasix.secrets.token_hex", return_value=token):
-                with self.assertRaisesRegex(RuntimeError, "dedicated heartbeat"):
-                    deploy.main()
+        for token in (old, os.environ["WASMER_TOKEN"]):
+            with (
+                self.subTest(token=token),
+                patch("deploy_wasix.secrets.token_hex", return_value=token),
+                self.assertRaisesRegex(RuntimeError, "dedicated heartbeat"),
+            ):
+                deploy.main()
         self.assertNotIn("stage", self.timeline)
 
     def test_failed_deployment_removes_both_private_files(self):
@@ -174,7 +281,7 @@ class RolloutTests(unittest.TestCase):
             job["action"]["fetch"][key] = value
             self.reject_candidate({"jobs": [job]})
         env = yaml.safe_load(deploy.MANIFEST.read_text())["env"]
-        for key in ("CODEX_HEARTBEAT_TOKEN", "APP_TOKEN"):
+        for key in ("CODEX_HEARTBEAT_TOKEN", "APP_TOKEN", "CODEX_JWT", *deploy.OIDC):
             self.reject_candidate({"env": {**env, key: "embedded"}})
 
     def reject_candidate(self, override):
@@ -208,7 +315,7 @@ class RolloutTests(unittest.TestCase):
                 self.cli.assert_not_called()
 
     def test_live_volume_and_fixture_must_match(self):
-        for key in ["CODEX_STATE_DIR", "RESPONSES_URL", "MCP_URL", "APP_TOKEN"]:
+        for key in ["CODEX_STATE_DIR", "RESPONSES_URL", "MCP_URL", "APP_TOKEN", *deploy.OIDC]:
             with self.subTest(key=key), patch.dict(self.config["env"], {key: "wrong"}):
                 with self.assertRaises(RuntimeError):
                     deploy.main()

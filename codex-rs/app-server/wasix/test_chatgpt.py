@@ -72,7 +72,7 @@ def check_private(value):
         JWT_HEADER,
         "fixture-refresh-",
     ):
-        assert secret.encode() not in data, "Private fixture data leaked"
+        assert secret is None or secret.encode() not in data, "Private fixture data leaked"
 
 
 class ChatGPT(test.Mock):
@@ -393,7 +393,9 @@ def check(server, volume, trace):
 def check_release():
     # Run the exact artifact destined for Edge. No network or credentials needed.
     env = {
-        "APP_TOKEN": test.TEST_TOKEN,
+        "OIDC_ISSUER": "https://example.invalid/realms/test",
+        "OIDC_AUDIENCE": "codex",
+        "OIDC_SUBJECT": "owner",
         "OPENAI_MODEL": "fixture",
         "MCP_URL": "https://example.invalid/mcp",
         "CODEX_CHATGPT_LOGIN": "1",
@@ -402,13 +404,20 @@ def check_release():
         ("CODEX_TEST_CHATGPT_ORIGIN", "http://127.0.0.1:8080", "endpoint overrides are disabled"),
         ("CODEX_CHATGPT_HTTPS_PROXY", "https://user@example.invalid", "invalid ChatGPT proxy"),
         ("CODEX_CHATGPT_PROXY_CA_PEM", "unused", "ChatGPT proxy CA requires"),
-        ("OIDC_ISSUER", "https://example.invalid", "unset OIDC_ISSUER"),
+        ("OIDC_ISSUER", None, "OIDC_ISSUER"),
+        ("OIDC_AUDIENCE", None, "OIDC_AUDIENCE"),
+        ("OIDC_SUBJECT", None, "OIDC_SUBJECT"),
         ("OPENAI_API_KEY", "fixture", "unset OPENAI_API_KEY"),
         ("RESPONSES_URL", "https://example.invalid", "unset RESPONSES_URL"),
-        ("MCP_TOKEN", test.TEST_TOKEN, "separate MCP_TOKEN"),
+        ("MCP_TOKEN", TOKEN, "separate MCP_TOKEN"),
         ("CODEX_STATE_DIR", "/tmp", "set CODEX_CHATGPT_AUTH_KEY"),
     ):
         options = {**env, key: value}
+        if value is None:
+            del options[key]
+            options["APP_TOKEN"] = secrets.token_hex(32)
+        if key == "MCP_TOKEN":
+            options["CODEX_HEARTBEAT_TOKEN"] = TOKEN
         args = [
             "wasmer",
             "run",

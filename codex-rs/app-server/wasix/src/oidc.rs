@@ -1,96 +1,147 @@
-//! OIDC bearer-token validation against an issuer's JWKS.
-//!
-//! When `OIDC_ISSUER` is set, a WebSocket client may authenticate with a
-//! JWT issued by that issuer (e.g. a Keycloak realm) instead of the shared
-//! `APP_TOKEN`. Any valid token from the realm is accepted; there is no
-//! audience or role gate. RS256 verification is hand-rolled on pure-Rust
-//! `rsa`/`sha2` so the WASIX build needs no native crypto.
+//! Authenticate a WebSocket upgrade with an issuer-signed RS256 JWT.
+//! Only the operator's HTTPS discovery URL determines which keys we trust.
 
+use anyhow::{Context, Result, ensure};
 use base64ct::{Base64UrlUnpadded, Encoding};
-use reqwest::Client;
+use reqwest::{Client, Url};
 use rsa::{Pkcs1v15Sign, RsaPublicKey, traits::PublicKeyParts};
 use serde_json::Value as V;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    env,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Mutex;
 
-/// Clock-skew allowance for `exp`/`nbf`, in seconds.
-const LEEWAY_SECS: i64 = 60;
-/// Minimum interval between JWKS refreshes triggered by an unknown `kid`.
+/// Bound the lifetime of removed keys, even if clients keep presenting the same kid.
+const KEY_TTL: Duration = Duration::from_secs(15 * 60);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Oidc {
-    issuer: String,
+    policy: Policy,
     client: Client,
-    keys: Mutex<HashMap<String, RsaPublicKey>>,
-    last_refresh: Mutex<Option<Instant>>,
+    cache: Mutex<KeyCache>,
+}
+
+struct Policy {
+    issuer: String,
+    audience: String,
+    subject: Option<String>,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    keys: HashMap<String, RsaPublicKey>,
+    fetched: Option<Instant>,
+    attempted: Option<Instant>,
+}
+
+fn https_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn setting(name: &str) -> Result<String> {
+    let value =
+        env::var(name).with_context(|| format!("set {name} for WebSocket authentication"))?;
+    ensure!(!value.is_empty() && value.trim() == value, "invalid {name}");
+    Ok(value)
+}
+
+impl Policy {
+    fn configured(private_account: bool) -> Result<Self> {
+        let issuer = setting("OIDC_ISSUER")?;
+        ensure!(
+            https_url(&issuer) && !issuer.contains('?') && !issuer.chars().any(char::is_whitespace),
+            "OIDC_ISSUER must be an HTTPS issuer URL"
+        );
+        let audience = setting("OIDC_AUDIENCE")?;
+        // A ChatGPT login, its credentials and its threads all belong to one owner.
+        let subject = (private_account || env::var_os("OIDC_SUBJECT").is_some())
+            .then(|| setting("OIDC_SUBJECT"))
+            .transpose()?;
+        Ok(Self {
+            issuer,
+            audience,
+            subject,
+        })
+    }
+
+    fn accepts(&self, claims: &V, now: u64) -> bool {
+        if claims["iss"].as_str() != Some(&self.issuer)
+            || !claims["exp"].as_u64().is_some_and(|exp| now < exp)
+            || claims
+                .get("nbf")
+                .is_some_and(|nbf| !nbf.as_u64().is_some_and(|t| t <= now))
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|s| claims["sub"].as_str() != Some(s))
+        {
+            return false;
+        }
+        match &claims["aud"] {
+            V::String(aud) => aud == &self.audience,
+            V::Array(aud) => {
+                aud.iter().all(V::is_string)
+                    && aud.iter().any(|v| v.as_str() == Some(&self.audience))
+            }
+            _ => false,
+        }
+    }
 }
 
 fn b64url(data: &str) -> Option<Vec<u8>> {
     Base64UrlUnpadded::decode_vec(data).ok()
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+struct Jwt<'a> {
+    kid: String,
+    signed: &'a str,
+    payload: &'a str,
+    signature: Vec<u8>,
 }
 
-/// Verify signature and claims for `token` against a single key.
-/// Split out from JWKS fetching so tests can exercise it directly.
-fn verify_with_key(token: &str, issuer: &str, key: &RsaPublicKey, now: i64) -> bool {
-    let mut parts = token.split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Some(header_json) = b64url(header) else {
-        return false;
-    };
-    let Ok(header_json) = serde_json::from_slice::<V>(&header_json) else {
-        return false;
-    };
-    if header_json["alg"] != "RS256" {
-        return false;
+impl<'a> Jwt<'a> {
+    fn parse(token: &'a str) -> Option<Self> {
+        let (signed, signature) = token.rsplit_once('.')?;
+        let (header, payload) = signed.split_once('.')?;
+        let header: V = serde_json::from_slice(&b64url(header)?).ok()?;
+        let kid = header["kid"].as_str()?;
+        if header["alg"] != "RS256"
+            || header.get("crit").is_some()
+            || kid.is_empty()
+            || payload.is_empty()
+            || payload.contains('.')
+            || signature.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            kid: kid.to_owned(),
+            signed,
+            payload,
+            signature: b64url(signature)?,
+        })
     }
-    let Some(payload_json) = b64url(payload) else {
-        return false;
-    };
-    let Ok(claims) = serde_json::from_slice::<V>(&payload_json) else {
-        return false;
-    };
-    if claims["iss"].as_str() != Some(issuer) {
-        return false;
-    }
-    let Some(exp) = claims["exp"].as_i64() else {
-        return false;
-    };
-    if now > exp + LEEWAY_SECS {
-        return false;
-    }
-    if let Some(nbf) = claims["nbf"].as_i64()
-        && now + LEEWAY_SECS < nbf
-    {
-        return false;
-    }
-    let Some(signature) = b64url(signature) else {
-        return false;
-    };
-    let hashed = Sha256::digest(format!("{header}.{payload}").as_bytes());
-    key.verify(Pkcs1v15Sign::new::<Sha256>(), &hashed, &signature)
-        .is_ok()
-}
 
-/// Extract `kid` from a token header without verifying anything.
-fn token_kid(token: &str) -> Option<String> {
-    let header = token.split('.').next()?;
-    let header_json = serde_json::from_slice::<V>(&b64url(header)?).ok()?;
-    header_json["kid"].as_str().map(str::to_owned)
+    fn verify(&self, policy: &Policy, key: &RsaPublicKey, now: u64) -> bool {
+        let hashed = Sha256::digest(self.signed.as_bytes());
+        if key
+            .verify(Pkcs1v15Sign::new::<Sha256>(), &hashed, &self.signature)
+            .is_err()
+        {
+            return false;
+        }
+        b64url(self.payload)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .is_some_and(|claims| policy.accepts(&claims, now))
+    }
 }
 
 /// Parse a JWKS document into RSA keys by `kid`. Non-RSA keys are skipped.
@@ -100,7 +151,14 @@ fn parse_jwks(doc: &V) -> HashMap<String, RsaPublicKey> {
         return keys;
     };
     for entry in entries {
-        if entry["kty"] != "RSA" {
+        if entry["kty"] != "RSA"
+            || entry.get("alg").is_some_and(|alg| alg != "RS256")
+            || entry.get("use").is_some_and(|use_| use_ != "sig")
+            || entry.get("key_ops").is_some_and(|ops| {
+                !ops.as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op == "verify"))
+            })
+        {
             continue;
         }
         let (Some(kid), Some(n), Some(e)) = (
@@ -117,7 +175,10 @@ fn parse_jwks(doc: &V) -> HashMap<String, RsaPublicKey> {
             rsa::BigUint::from_bytes_be(&n),
             rsa::BigUint::from_bytes_be(&e),
         );
-        if let Ok(key) = key {
+        if let Ok(key) = key
+            && key.n().bits() >= 2048
+            && !kid.is_empty()
+        {
             keys.insert(kid.to_owned(), key);
         }
     }
@@ -125,87 +186,76 @@ fn parse_jwks(doc: &V) -> HashMap<String, RsaPublicKey> {
 }
 
 impl Oidc {
-    pub fn new(issuer: String, client: Client) -> Self {
-        Self {
-            issuer: issuer.trim_end_matches('/').to_owned(),
+    pub fn configured(client: Client, private_account: bool) -> Result<Self> {
+        Ok(Self {
+            policy: Policy::configured(private_account)?,
             client,
-            keys: Mutex::new(HashMap::new()),
-            last_refresh: Mutex::new(None),
-        }
+            cache: Mutex::default(),
+        })
     }
 
-    async fn refresh_keys(&self) -> bool {
+    async fn fetch(&self, url: &str) -> Option<V> {
+        self.client
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+
+    async fn discover(&self) -> Option<HashMap<String, RsaPublicKey>> {
+        let issuer = &self.policy.issuer;
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            issuer.trim_end_matches('/')
+        );
+        let doc = self.fetch(&url).await?;
+        if doc["issuer"].as_str() != Some(issuer) {
+            return None;
+        }
+        let jwks_uri = doc["jwks_uri"].as_str().filter(|uri| https_url(uri))?;
+        let keys = parse_jwks(&self.fetch(jwks_uri).await?);
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    async fn key(&self, kid: &str) -> Option<RsaPublicKey> {
+        // Coalesce concurrent cold starts. An unknown kid can trigger a refresh
+        // for key rotation, but never more than once per minute.
+        let mut cache = self.cache.lock().await;
+        if cache.fetched.is_some_and(|t| t.elapsed() < KEY_TTL)
+            && let Some(key) = cache.keys.get(kid)
         {
-            let mut last = self.last_refresh.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < REFRESH_INTERVAL) {
-                return false;
-            }
-            *last = Some(Instant::now());
+            return Some(key.clone());
         }
-        let discovery_url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let Ok(doc) = self
-            .client
-            .get(&discovery_url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-        else {
-            return false;
-        };
-        let Ok(doc) = doc.json::<V>().await else {
-            return false;
-        };
-        if doc["issuer"].as_str() != Some(self.issuer.as_str()) {
-            return false;
+        if cache
+            .attempted
+            .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
+        {
+            return None;
         }
-        let Some(jwks_uri) = doc["jwks_uri"].as_str() else {
-            return false;
-        };
-        let Ok(jwks) = self
-            .client
-            .get(jwks_uri)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-        else {
-            return false;
-        };
-        let Ok(jwks) = jwks.json::<V>().await else {
-            return false;
-        };
-        let keys = parse_jwks(&jwks);
-        if keys.is_empty() {
-            return false;
-        }
-        *self.keys.lock().unwrap() = keys;
-        true
+        cache.attempted = Some(Instant::now());
+        cache.keys = self.discover().await?;
+        cache.fetched = Some(Instant::now());
+        cache.keys.get(kid).cloned()
     }
 
-    /// True when `token` is a valid JWT from the configured issuer.
-    /// Fails closed on any fetch or parse error.
     pub async fn validate(&self, token: &str) -> bool {
-        let Some(kid) = token_kid(token) else {
+        let Some(jwt) = Jwt::parse(token) else {
             return false;
         };
-        let key = self.keys.lock().unwrap().get(&kid).cloned();
-        let key = match key {
-            Some(key) => Some(key),
-            None => {
-                self.refresh_keys().await;
-                self.keys.lock().unwrap().get(&kid).cloned()
-            }
-        };
-        let Some(key) = key else {
+        let Some(key) = self.key(&jwt.kid).await else {
             return false;
         };
-        verify_with_key(token, &self.issuer, &key, now_secs())
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        jwt.verify(&self.policy, &key, now.as_secs())
     }
-}
-
-// RsaPublicKey is Clone in rsa 0.9; keep the parts trait import used.
-#[allow(dead_code)]
-fn _key_size(key: &RsaPublicKey) -> usize {
-    key.size()
 }
 
 #[cfg(test)]
@@ -251,51 +301,103 @@ mod tests {
         RsaPublicKey::new(bigint(N), bigint(E)).unwrap()
     }
 
-    #[test]
-    fn valid_token_accepted() {
-        let token = sign(json!({"iss": ISSUER, "exp": 2000, "sub": "user"}));
-        assert!(verify_with_key(&token, ISSUER, &public_key(), 1000));
-        assert_eq!(token_kid(&token).as_deref(), Some("test-key"));
+    fn policy() -> Policy {
+        Policy {
+            issuer: ISSUER.to_owned(),
+            audience: "codex".to_owned(),
+            subject: Some("owner".to_owned()),
+        }
+    }
+
+    fn claims() -> V {
+        json!({"iss": ISSUER, "aud": "codex", "sub": "owner", "exp": 2000})
     }
 
     #[test]
-    fn expired_token_rejected() {
-        let token = sign(json!({"iss": ISSUER, "exp": 900}));
-        assert!(!verify_with_key(&token, ISSUER, &public_key(), 1000));
+    fn signed_access_token() {
+        let token = sign(claims());
+        let jwt = Jwt::parse(&token).unwrap();
+        assert_eq!(jwt.kid, "test-key");
+        assert!(jwt.verify(&policy(), &public_key(), 1000));
+        assert!(!jwt.verify(&policy(), &public_key(), 2000));
     }
 
     #[test]
-    fn wrong_issuer_rejected() {
-        let token = sign(json!({"iss": "https://evil.example/realms/codex", "exp": 2000}));
-        assert!(!verify_with_key(&token, ISSUER, &public_key(), 1000));
+    fn issuer_audience_and_subject_must_match() {
+        let mut c = claims();
+        c["aud"] = json!(["other", "codex"]);
+        assert!(policy().accepts(&c, 1000));
+        for (name, value) in [
+            ("iss", json!("https://example.invalid")),
+            ("aud", json!("other")),
+            ("aud", json!(["codex", 1])),
+            ("sub", json!("someone-else")),
+            ("nbf", json!(1001)),
+            ("nbf", json!("1000")),
+            ("exp", json!(999)),
+        ] {
+            let mut invalid = c.clone();
+            invalid[name] = value;
+            assert!(!policy().accepts(&invalid, 1000), "{name}");
+        }
+        for name in ["iss", "aud", "sub", "exp"] {
+            let mut missing = c.clone();
+            missing.as_object_mut().unwrap().remove(name);
+            assert!(!policy().accepts(&missing, 1000), "{name}");
+        }
+    }
+
+    #[test]
+    fn subject_filter_is_optional_for_an_api_key_provider() {
+        let mut p = policy();
+        p.subject = None;
+        let mut c = claims();
+        c["sub"] = json!("another-user");
+        assert!(p.accepts(&c, 1000));
+        c["aud"] = json!("another-app");
+        assert!(!p.accepts(&c, 1000));
+    }
+
+    #[test]
+    fn reject_static_bearer_and_unsupported_algorithms() {
+        assert!(Jwt::parse("old-opaque-websocket-secret").is_none());
+        for header in [
+            json!({"alg":"none","kid":"test-key"}),
+            json!({"alg":"HS256","kid":"test-key"}),
+            json!({"alg":"RS256"}),
+            json!({"alg":"RS256","kid":"test-key","crit":["unknown"]}),
+        ] {
+            let header = Base64UrlUnpadded::encode_string(header.to_string().as_bytes());
+            assert!(Jwt::parse(&format!("{header}.e30.AA")).is_none());
+        }
     }
 
     #[test]
     fn bad_signature_rejected() {
-        let token = sign(json!({"iss": ISSUER, "exp": 2000}));
+        let token = sign(claims());
         let mut parts: Vec<&str> = token.split('.').collect();
-        let forged_payload = Base64UrlUnpadded::encode_string(
-            json!({"iss": ISSUER, "exp": 9999}).to_string().as_bytes(),
+        let mut modified = claims();
+        modified["exp"] = json!(9999);
+        let payload = Base64UrlUnpadded::encode_string(modified.to_string().as_bytes());
+        parts[1] = &payload;
+        assert!(
+            !Jwt::parse(&parts.join("."))
+                .unwrap()
+                .verify(&policy(), &public_key(), 1000)
         );
-        parts[1] = &forged_payload;
-        assert!(!verify_with_key(
-            &parts.join("."),
-            ISSUER,
-            &public_key(),
-            1000
-        ));
     }
 
     #[test]
-    fn jwks_parsing_and_unknown_kid() {
+    fn jwks_only_accepts_rsa_signing_keys() {
         let doc = json!({"keys": [
             {"kty": "RSA", "kid": "test-key", "n": N, "e": E},
+            {"kty": "RSA", "kid": "enc", "n": N, "e": E, "use":"enc"},
+            {"kty": "RSA", "kid": "other", "n": N, "e": E, "alg":"RS512"},
             {"kty": "EC", "kid": "ec-key", "n": N, "e": E},
             {"kty": "RSA", "kid": "broken", "n": "!!!", "e": E}
         ]});
         let keys = parse_jwks(&doc);
         assert_eq!(keys.len(), 1);
         assert!(keys.contains_key("test-key"));
-        assert!(!keys.contains_key("unknown-kid"));
     }
 }

@@ -10,7 +10,7 @@ Deployment manifests can leave optional features disabled.
 | [Turn loop](../../core/src/session/turn_loop.rs) | Ported | The shared driver controls model sampling, ordered tool follow-ups, final answer selection and stopping. |
 | [Client protocol](README.md#client-flow) | Partial | WebSocket JSON at `/`, initialization, streamed items and deltas, turn interruption. One interactive thread per socket. |
 | [Model backend](README.md#configuration) | Partial | JSON and SSE Responses API calls with an API key or ChatGPT. Only API-key mode allows `RESPONSES_URL`. |
-| [Incoming authentication](src/oidc.rs) | Host feature | `APP_TOKEN` or an optional issuer JWT. OIDC accepts any valid token from the issuer and is disabled in ChatGPT mode. |
+| [Incoming authentication](src/oidc.rs) | Host feature | RS256 JWT required. The server checks issuer, audience and lifetime, and requires an exact subject for ChatGPT. |
 | [ChatGPT device login](CHATGPT.md) | Ported | Sign in, cancel, read account and sign out. A private app shares one account. Standard ChatGPT backend only. |
 | [Automatic refresh](src/account/session.rs) | Ported | Rotation before expiry, forced refresh and one recovery attempt after a model HTTP 401. |
 | [Encrypted credentials](src/account/vault.rs) | Ported | Optional private volume and separate key. Authenticated encryption covers the account record. Threads and tool results are stored separately. |
