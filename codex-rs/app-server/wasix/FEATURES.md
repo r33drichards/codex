@@ -1,30 +1,36 @@
-# WASIX App Server feature coverage
+# WASIX app-server feature coverage
 
-This table compares the [native App Server protocol](../../app-server-protocol/src/protocol/common.rs)
-with the [WASIX request handlers](src/main.rs) in this checkout.
-**New** marks support added since `7f7c9c1`. **WASIX extension** marks
-features specific to the Wasmer host.
+This table compares the [native app-server protocol](../README.md) with
+the [WASIX server](src/main.rs) in this checkout. Ported means the named
+workflow runs in the WASIX guest. Partial describes a supported subset.
+Deployment manifests can leave optional features disabled.
 
-| Feature | WASIX status | Scope and limits |
+| Feature | WASIX status | Behavior and limits |
 | --- | --- | --- |
-| [Turn loop](../../core/src/session/turn_loop.rs) | Ported | Both builds share sampling, tool follow-ups, final answer selection and stopping. The [WASIX runtime](../../core/src/wasix.rs) supplies model and tool I/O. |
-| [Client protocol](README.md#client-flow) | Partial | Send one JSON object per WebSocket text frame to `/`. `initialize` opens the remote MCP connection. Native stdio and Unix sockets are unavailable. |
-| [Text turns](src/turn.rs) | Ported | `turn/start` streams turn and item events, including `item/agentMessage/delta`. Use `turn/interrupt` on the same socket. Only successful turns enter history. |
-| [Model backend](README.md#configuration) | Partial | Set `OPENAI_MODEL` and choose an API key or ChatGPT. Only API-key turns allow a `RESPONSES_URL` override. The runtime accepts JSON and server-sent events (SSE). |
-| [WebSocket authentication](src/oidc.rs) (#10) | WASIX extension | Configure `APP_TOKEN` for every deployment. Outside ChatGPT mode, `OIDC_ISSUER` also allows RS256 JWTs from that issuer without audience or role filtering. |
-| [ChatGPT device-code login](CHATGPT.md) | Ported · **New** | `CODEX_CHATGPT_LOGIN=1` enables one shared account for a private, single-tenant deployment. Supports `account/read`, `account/login/start` with `chatgptDeviceCode`, `account/login/cancel`, `account/logout` and token refresh. |
-| [Threads and storage](DURABILITY.md) | Partial | `thread/start` opens one thread per socket. Threads are ephemeral by default. Mount a private volume at `CODEX_STATE_DIR` to enable `thread/resume` by ID with the full model history. |
-| [Remote MCP tools](src/mcp.rs) | Partial | One Streamable HTTP server named `remote`. `mcpServerStatus/list` shows allowed tools. `MCP_TOOLS` controls both `mcpServer/tool/call` and ordered model calls. `MCP_TOKEN` is optional. |
-| [In-process hooks](README.md#in-process-hooks) (#7) | Partial | Rust callbacks cover session, prompt, model tool calls, interrupt, stop, `AfterAgent` and history. Direct tool calls bypass turn hooks. CLI hook files, subprocesses and MCP hook handlers are unavailable. |
-| [Scheduled heartbeats](HEARTBEATS.md) (#12) | WASIX extension | `heartbeat/set`, `heartbeat/get` and `heartbeat/delete` manage one schedule per durable thread. A separately authenticated POST to `/internal/heartbeat` runs due turns with the native heartbeat format. |
-| [Client-controlled MCP events](../README.md#client-controlled-subscriptions) (#2) | Not ported | Native clients use `mcpServer/event/stream/start` and `mcpServer/event/stream/stop` for subscriptions with optional wakeups. The WASIX MCP client reads SSE only for matching replies. |
-| [Automatic MCP subscriptions](../README.md#automatic-subscriptions) (#4) | Not ported | Native interactive threads can open configured streams, reconnect and wake on events. A WASIX heartbeat runs on a timer. |
-| Other MCP features | Not ported | Multiple servers, stdio MCP, resource reads, MCP OAuth and configuration reload. |
-| Thread management and compaction | Not ported | Listing, searching, forking, archiving, reverting and compacting threads. Start a new thread when the [context limit](README.md#client-flow) is reached. |
-| Other turn modes | Not ported | `turn/steer`, image input, realtime audio, review sessions and subagents. |
-| Local tools and approvals | Not ported | Shell, terminal, file editing, local sandbox execution and interactive approvals. Allowed remote tools run automatically with the remote server's permissions. |
-| Native settings and extensions | Not ported | Provider catalogs, saved account switching, plugin and skill management, and native configuration APIs. |
+| [Turn loop](../../core/src/session/turn_loop.rs) | Ported | The shared driver controls model sampling, ordered tool follow-ups, final answer selection and stopping. |
+| [Client protocol](README.md#client-flow) | Partial | WebSocket JSON at `/`, initialization, streamed items and deltas, turn interruption. One interactive thread per socket. |
+| [Model backend](README.md#configuration) | Partial | JSON and SSE Responses API calls with an API key or ChatGPT. Only API-key mode allows `RESPONSES_URL`. |
+| [Incoming authentication](src/oidc.rs) | Host feature | `APP_TOKEN` or an optional issuer JWT. OIDC accepts any valid token from the issuer and is disabled in ChatGPT mode. |
+| [ChatGPT device login](CHATGPT.md) | Ported | Sign in, cancel, read account and sign out. A private app shares one account. Standard ChatGPT backend only. |
+| [Automatic refresh](src/account/session.rs) | Ported | Rotation before expiry, forced refresh and one recovery attempt after a model HTTP 401. |
+| [Encrypted credentials](src/account/vault.rs) | Ported | Optional private volume and separate key. Authenticated encryption covers the account record. Threads and tool results are stored separately. |
+| [ChatGPT heartbeats](HEARTBEATS.md) | Ported | Scheduled turns restore the same managed login after restart. The Edge timer needs its own secret. |
+| [Durable threads](DURABILITY.md) | Partial | Start and resume by ID, including tool history and compacted context. Listing, searching, branching, archiving and reverting are unavailable. |
+| [Remote MCP tools](MULTI_MCP.md) | Ported | Zero to 16 named Streamable HTTP servers with independent credentials, sessions and tool allowlists. Legacy single-server configuration still works. |
+| [Explicit subscriptions](EVENTS.md) (#2) | Ported | Experimental clients can start and stop named MCP streams on an open thread. |
+| [Automatic subscriptions](EVENTS.md#configure-subscriptions) (#4) | Ported | Configured listeners open on interactive thread start and resume, and reconnect with backoff. |
+| [Event-triggered turns](EVENTS.md#turn-behavior-and-limits) | Ported | Opt-in wakeups deliver native MCP tool results. Listeners need a live connection. Deduplication and rate limits are per socket. |
+| [Context compaction](COMPACTION.md) | Ported | Manual or threshold-based model summaries. Public transcript survives restart. Compaction does not reclaim volume space. |
+| [Subagents](AGENTS_WASIX.md) | Partial | An opt-in parent can spawn, message, wait for and close up to four concurrent children per turn. No recursive or persistent children. |
+| [Skills and plugins](EXTENSIONS.md) | Partial | Mounted SKILL.md and plugin manifests, discovery, explicit references and on-demand skill loading. No marketplace, installer, executable scripts or plugin-managed servers. |
+| [Multimodal input](MULTIMODAL.md) | Partial | Text, image and audio, including provider file IDs. Model support varies. Local paths, uploads and live audio are unavailable. |
+| [In-process hooks](README.md#in-process-hooks) | Partial | Lifecycle, tool, interrupt, stop, AfterAgent and history callbacks. No subprocess or CLI hook files. |
+| [Scheduled heartbeats](HEARTBEATS.md) | Host feature | One schedule per durable thread. Wasmer calls a separately authenticated endpoint that runs due turns, including without a connected client. |
+| Other MCP transports and resources | Not ported | Stdio, resource reads, MCP OAuth and live configuration reload. |
+| Other turn modes | Not ported | Mid-turn steering, realtime audio and review sessions. |
+| Local tools and approvals | Intentionally excluded | Terminal, shell, file editing, local sandbox execution and interactive approvals. Allowed remote tools run with the remote server's permissions. |
+| Native settings | Not ported | Provider catalogs, saved account switching and native configuration writes. |
 
-For local verification, see the [build instructions](README.md#build-and-verify)
-and the tests for [turns and tools](test.py), [restart and resume](test_resume.py),
-[scheduled turns](test_heartbeat.py) and [ChatGPT login](test_chatgpt.py).
+See [build and verification](README.md#build-and-verify). The
+[workflow](../../../.github/workflows/wasmer-edge.yml) uses synthetic
+services. Real ChatGPT authorization is a separate operator action.

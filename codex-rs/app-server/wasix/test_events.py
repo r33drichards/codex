@@ -1,0 +1,320 @@
+"""Exercise live MCP events and unsolicited turns under Wasmer over loopback."""
+
+import json
+from contextlib import contextmanager
+from queue import Empty, Queue
+from tempfile import TemporaryDirectory
+from threading import Event
+
+import test
+from test_resume import start
+from websockets.exceptions import ConnectionClosedError
+from websockets.sync.client import connect
+
+START = "mcpServer/event/stream/start"
+STOP = "mcpServer/event/stream/stop"
+SUB = {"subscriptionId": "updates"}
+TAG = "io.modelcontextprotocol/subscriptionId"
+MODERN = "2026-07-28"
+FILTER = {"name": "issue.updated", "arguments": {"project": "private-filter"}}
+
+
+class Stream:
+    def __init__(self, body):
+        assert body["params"] == FILTER
+        self.id = body["id"]
+        self.outbox = Queue()
+        self.cancelled = Event()
+
+    def notify(self, kind, *, tag=None, **fields):
+        self.outbox.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/events/" + kind,
+                "params": {
+                    "_meta": {TAG: self.id if tag is None else tag, "provider": "private-metadata"},
+                    **fields,
+                },
+            }
+        )
+
+    def send_event(self, event_id, **kwargs):
+        self.notify(
+            "event",
+            name=FILTER["name"],
+            data={"issue": 42},
+            eventId=event_id,
+            timestamp="2026-09-01T12:00:00Z",
+            **kwargs,
+        )
+
+
+class Events(test.Mock):
+    def respond(self, step):
+        self.start()
+        item = dict(test.message(f"event {step}"), id=f"answer_{step}")
+        self.wfile.write(json.dumps({"id": f"response_{step}", "output": [item]}).encode())
+
+    def mcp(self, body):
+        assert self.headers["Authorization"] == "Bearer mcp-test"
+        if self.headers["MCP-Protocol-Version"] == MODERN:
+            assert self.headers["Mcp-Method"] == body["method"]
+            meta = body["params"].pop("_meta")
+            assert meta["io.modelcontextprotocol/protocolVersion"] == MODERN
+            if body["method"] == "server/discover":
+                self.start()
+                result = {"resultType": "complete", "supportedVersions": [MODERN]}
+                reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+                self.wfile.write(json.dumps(reply).encode())
+                return
+            if body["method"] == "events/stream":
+                assert self.headers["Mcp-Name"] == FILTER["name"]
+        else:
+            if body["method"] not in ("events/stream", "notifications/cancelled"):
+                return super().mcp(body)
+            assert self.headers["Mcp-Session-Id"] == "session-test"
+            assert self.headers["MCP-Protocol-Version"] == "2025-06-18"
+        assert "text/event-stream" in self.headers["Accept"]
+        if body["method"] == "notifications/cancelled":
+            stream = self.server.active[body["params"]["requestId"]]
+            stream.cancelled.set()
+            stream.outbox.put(None)
+            self.send_response(202)
+            self.end_headers()
+            return
+        stream = Stream(body)
+        self.server.active[stream.id] = stream
+        if self.server.unavailable:
+            self.server.unavailable = False
+            self.send_response(503)
+            self.end_headers()
+            return
+        self.start(stream=True)
+        self.server.opened.put(stream)
+        while True:
+            try:
+                body = stream.outbox.get(timeout=30)
+            except Empty:
+                return
+            if body is None:
+                return
+            frame = f": keepalive\r\nevent: message\r\ndata: {json.dumps(body)}\r\n\r\n"
+            self.wfile.write(frame.encode())
+            if body["method"].endswith("/terminated"):
+                return
+
+
+@contextmanager
+def instance(server, volume=None, *, automatic=False):
+    server.RequestHandlerClass = Events
+    server.opened, server.active = Queue(), {}
+    server.unavailable = automatic
+    config = {"url": f"http://127.0.0.1:{server.server_port}/mcp", "tokenEnv": "MCP_TOKEN_EVENTS"}
+    servers = {
+        "issues": {
+            **config,
+            "events": True,
+            "wake_on_event": True,
+            "subscriptions": [FILTER, {"name": "paused", "enabled": False}] if automatic else [],
+        },
+        "observe": {**config, "protocolVersion": MODERN, "events": True, "subscriptions": [FILTER]},
+        "blocked": config,
+    }
+    options = {"MCP_SERVERS": json.dumps(servers), "MCP_TOKEN_EVENTS": "mcp-test"}
+    with test.host(
+        server,
+        volume,
+        extra_env=options,
+        remove_env=("MCP_URL", "MCP_TOOLS", "MCP_TOKEN"),
+    ) as url:
+        yield url
+
+
+@contextmanager
+def session(url, *, experimental=True):
+    with connect(url, additional_headers={"Authorization": "Bearer " + test.TEST_TOKEN}) as ws:
+        client = test.Session(ws)
+        params = {
+            "clientInfo": {"name": "event-test", "version": "1"},
+            "capabilities": {"experimentalApi": experimental},
+        }
+        client.rpc("initialize", params, "InitializeResponse")
+        ws.send('{"method":"initialized"}')
+        yield client
+
+
+def notice(client, kind, stream):
+    event = client.receive()
+    assert event["method"] == "mcpServer/event/stream/notification", event
+    params = event["params"]
+    test.validator("McpServerEventStreamNotification").validate(params)
+    assert params["subscriptionId"] == SUB["subscriptionId"]
+    raw = params["notification"]
+    assert raw["method"] == "notifications/events/" + kind
+    assert raw["params"]["_meta"][TAG] == stream.id
+
+
+def ack(client, request_id):
+    assert client.receive() == {"id": request_id, "result": {}}
+
+
+def wake(client, server, tid, event_id, step):
+    started = client.receive()
+    assert started["method"] == "turn/started" and started["params"]["threadId"] == tid
+    while True:
+        message = client.receive()
+        method = message["method"]
+        assert method in test.NOTIFICATIONS, message
+        test.validator(test.NOTIFICATIONS[method]).validate(message["params"])
+        if method == "turn/completed":
+            turn = message["params"]["turn"]
+            assert turn["status"] == "completed" and turn["items"][-1]["text"] == f"event {step}"
+            break
+    assert len(server.samples) == step
+    prompt = server.samples[-1]
+    for secret in ("private-filter", "private-metadata", "mcp-test", TAG):
+        assert secret not in json.dumps(prompt)
+    item = prompt["input"][-1]
+    assert item["type"] == "function_call_output" and not item.get("call_id")
+    assert item["name"] == "event" and item["namespace"] == "mcp"
+    assert json.loads(item["output"]) == {
+        "server": "issues",
+        "name": "issue.updated",
+        "eventId": event_id,
+        "timestamp": "2026-09-01T12:00:00Z",
+        "data": {"issue": 42},
+    }
+
+
+def explicit():
+    with test.fixture() as server, instance(server) as url:
+        with session(url, experimental=False) as client:
+            tid = start(client, expect_ephemeral=True)
+            assert client.rpc(START, {**FILTER, **SUB, "threadId": tid, "server": "issues"}) < 0
+        with session(url) as client:
+            params = {**FILTER, **SUB, "threadId": tid, "server": "issues"}
+            assert client.rpc(START, params) < 0
+            tid = start(client, expect_ephemeral=True)
+            params["threadId"] = tid
+            assert client.rpc(START, dict(params, server="blocked")) < 0
+            request = client.send(START, params)
+            stream = server.opened.get(timeout=10)
+            stream.notify("active", tag="wrong-subscription")
+            stream.send_event("before-activation")
+            notice(client, "event", stream)
+            assert client.rpc(START, params) < 0
+            stream.notify("active")
+            notice(client, "active", stream)
+            ack(client, request)
+            stream.notify("heartbeat")
+            stream.notify("event", name="wrong-event", data={})
+            stream.send_event("first", tag="wrong-subscription")
+            stream.send_event("first")
+            for kind in ("heartbeat", "event", "event"):
+                notice(client, kind, stream)
+            wake(client, server, tid, "first", 1)
+            stream.send_event("first")
+            notice(client, "event", stream)
+            ack(client, client.send(STOP, SUB))
+            assert stream.cancelled.wait(5)
+
+            # A reused ID cannot receive queued notifications from a stopped generation.
+            request = client.send(START, dict(params, server="observe"))
+            stream = server.opened.get(timeout=10)
+            stream.notify("active")
+            notice(client, "active", stream)
+            ack(client, request)
+            stream.send_event("no-wake")
+            stream.notify("terminated")
+            notice(client, "event", stream)
+            notice(client, "terminated", stream)
+            assert len(server.samples) == 1
+
+            request = client.send(START, params)
+            stream = server.opened.get(timeout=10)
+            stop = client.send(STOP, SUB)
+            error = client.receive()
+            assert error["id"] == request and "error" in error
+            ack(client, stop)
+            assert stream.cancelled.wait(5)
+
+
+def automatic():
+    with (
+        TemporaryDirectory() as volume,
+        test.fixture() as server,
+        instance(server, volume, automatic=True) as url,
+    ):
+        with session(url, experimental=False) as client:
+            tid = start(client)
+            first = server.opened.get(timeout=10)
+            assert len(server.active) == 2  # Automatic startup retried a 503.
+            first.notify("active")
+            first.send_event("first")
+            wake(client, server, tid, "first", 1)
+            first.outbox.put(None)
+            retry = server.opened.get(timeout=10)
+            assert retry.id != first.id
+            retry.send_event("inactive")
+            retry.notify("active")
+            retry.send_event("first")
+            retry.send_event("second")
+            wake(client, server, tid, "second", 2)
+        assert retry.cancelled.wait(5)
+        with session(url) as client:
+            resumed = client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            assert len(resumed["thread"]["turns"]) == 2
+            last = server.opened.get(timeout=10)
+            last.notify("active")
+            last.send_event("resumed")
+            wake(client, server, tid, "resumed", 3)
+
+            # Both delivery orders share the wake cache, while the explicit
+            # subscription still receives its own copy of each notification.
+            request = client.send(START, {**FILTER, **SUB, "threadId": tid, "server": "issues"})
+            overlap = server.opened.get(timeout=10)
+            overlap.notify("active")
+            notice(client, "active", overlap)
+            ack(client, request)
+            overlap.send_event("resumed")
+            overlap.send_event("explicit")
+            notice(client, "event", overlap)
+            notice(client, "event", overlap)
+            wake(client, server, tid, "explicit", 4)
+            last.send_event("explicit")
+            last.send_event("automatic")
+            wake(client, server, tid, "automatic", 5)
+            ack(client, client.send(STOP, SUB))
+            assert overlap.cancelled.wait(5)
+
+            # Another subscriber sees the same stored revision until the
+            # first client commits. A stale event cannot invoke the model.
+            with session(url, experimental=False) as sibling:
+                sibling.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+                stale = server.opened.get(timeout=10)
+                stale.notify("active")
+                last.send_event("winner")
+                wake(client, server, tid, "winner", 6)
+                stale.send_event("stale")
+                try:
+                    unexpected = sibling.receive()
+                    raise AssertionError(f"Expected a stale socket close, got {unexpected}")
+                except ConnectionClosedError as closed:
+                    assert closed.rcvd is not None and closed.rcvd.code == 1013
+                    assert closed.rcvd.reason == "Thread changed or busy. Reconnect and resume."
+                assert len(server.samples) == 6
+            assert stale.cancelled.wait(5)
+            last.notify("terminated")
+            try:
+                server.opened.get(timeout=1.5)
+                raise AssertionError("An explicitly terminated subscription reconnected")
+            except Empty:
+                pass
+
+
+if __name__ == "__main__":
+    explicit()
+    automatic()
+    print(
+        "Wasmer MCP event activation, cancellation, retry, wake deduplication and stale socket checks passed"
+    )

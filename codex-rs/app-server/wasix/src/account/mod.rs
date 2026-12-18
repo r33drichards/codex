@@ -89,10 +89,40 @@ impl Account {
             );
             None
         };
-        // Neither MCP-specific proxy settings nor extra trust roots affect ChatGPT.
-        let http = Client::builder()
+        // Never inherit MCP proxy settings or trust roots. Managed networks
+        // require an explicit, operator-approved HTTPS CONNECT proxy.
+        let mut builder = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(raw) = env::var_os("CODEX_CHATGPT_HTTPS_PROXY") {
+            ensure!(!LOOPBACK_ONLY, "ChatGPT proxies are disabled for fixtures");
+            let url = raw
+                .to_str()
+                .and_then(|value| reqwest::Url::parse(value).ok())
+                .context("invalid ChatGPT proxy")?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/",
+                "invalid ChatGPT proxy"
+            );
+            builder = builder.proxy(reqwest::Proxy::https(url)?);
+            if let Some(pem) = env::var_os("CODEX_CHATGPT_PROXY_CA_PEM") {
+                let ca = reqwest::Certificate::from_pem(pem.as_encoded_bytes())
+                    .map_err(|_| anyhow::anyhow!("invalid ChatGPT proxy CA"))?;
+                builder = builder.add_root_certificate(ca);
+            }
+        } else {
+            ensure!(
+                env::var_os("CODEX_CHATGPT_PROXY_CA_PEM").is_none(),
+                "ChatGPT proxy CA requires CODEX_CHATGPT_HTTPS_PROXY"
+            );
+        }
+        let http = builder
             .user_agent(concat!("codex_cli_rs/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(90))
             .build()?;

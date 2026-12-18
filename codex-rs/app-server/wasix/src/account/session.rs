@@ -143,6 +143,17 @@ enum Refresh {
 }
 
 impl Account {
+    pub(crate) async fn current_login(&self) -> Result<Option<Uuid>> {
+        Ok(self
+            .vault
+            .lock()
+            .await?
+            .state
+            .active
+            .as_ref()
+            .map(|login| login.generation))
+    }
+
     pub(crate) async fn session(self: &Arc<Self>) -> Result<Session> {
         let guard = self.vault.lock().await?;
         let login = guard.state.active.as_ref().context("signed out")?;

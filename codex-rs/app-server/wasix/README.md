@@ -1,11 +1,14 @@
 # Codex on Wasmer with remote MCP tools
 
-The WASIX app server runs text turns inside WebAssembly. Connect a client over
-WebSocket. For model turns, use a Responses API key or
-[sign in with ChatGPT](CHATGPT.md). The server discovers tools from one
-remote MCP server over Streamable HTTP, runs allowed calls in order and
-passes the results back to the model. Model weights and the MCP server run
-elsewhere.
+The app server runs Codex turns inside WebAssembly. Connect over WebSocket
+and use a Responses API key or [sign in with ChatGPT](CHATGPT.md).
+Configure [remote MCP servers](MULTI_MCP.md) to add tools and
+[event-driven turns](EVENTS.md). Inference runs on the model provider.
+
+- Send [text, images and audio](MULTIMODAL.md) on the same thread.
+- [Compact context](COMPACTION.md) manually or at a configurable threshold.
+- Opt in to [subagents](AGENTS_WASIX.md) and [mounted skills and plugins](EXTENSIONS.md).
+- See the [feature table](FEATURES.md) for limits and differences from native Codex.
 
 ## What the port shares with native Codex
 
@@ -18,7 +21,7 @@ elsewhere.
   `codex-core`, `codex-api` and `codex-protocol`. The WASIX app has its own lockfile.
 - The [feature table](FEATURES.md) compares the WebSocket adapter with the
   native App Server. WASIX omits the terminal, local command and file tools,
-  stdio MCP, MCP OAuth, multi-agent service and automatic compaction. The host can run
+  stdio MCP and MCP OAuth. The host can run
   [in-process Codex hooks](#in-process-hooks) and optionally
   [persist threads on a Wasmer volume](DURABILITY.md) and
   [schedule native heartbeats](HEARTBEATS.md).
@@ -39,6 +42,10 @@ python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
+for suite in multi_mcp events compact agents extensions multimodal; do
+  WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
+done
+WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
 ```
 
 The build writes `target/wasm32-wasmer-wasi/release/codex-mcp-wasix.wasm`.
@@ -65,7 +72,7 @@ To inspect the linked dependencies and Tokio features, run
 ## Configuration
 
 Use a private environment file for local testing. Never commit credentials.
-Every deployment needs its own `APP_TOKEN` and an `MCP_URL`. Tool discovery
+Every deployment needs its own `APP_TOKEN`. MCP is optional. Tool discovery
 and direct calls work without a model. For model turns, set `OPENAI_MODEL`
 and choose one authentication method.
 
@@ -83,10 +90,16 @@ and choose one authentication method.
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
 | CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
+| CODEX_AUTO_COMPACT_BYTES | [Context compaction](COMPACTION.md) threshold in bytes. Defaults to 1048576. Zero disables automatic compaction |
+| CODEX_SUBAGENTS | Set to `1` to enable [turn-scoped child agents](AGENTS_WASIX.md) |
+| CODEX_EXTENSIONS_DIR | Trusted, operator-mounted directory for [skills and plugins](EXTENSIONS.md) |
+| CODEX_CHATGPT_HTTPS_PROXY | Optional [dedicated ChatGPT HTTPS proxy](CHATGPT.md#managed-networks) |
+| CODEX_CHATGPT_PROXY_CA_PEM | Optional trusted proxy root for the dedicated ChatGPT client |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | APP_TOKEN | Required high-entropy bearer token of at least 24 characters for incoming WebSockets. Keep it distinct from all other secrets |
 | OIDC_ISSUER | Optional issuer URL for WebSocket authentication outside ChatGPT mode. The server validates JWT signature, issuer and expiry and accepts any valid token from the realm |
-| MCP_URL | Required HTTPS MCP endpoint, including its path. Loopback HTTP is accepted for tests |
+| MCP_SERVERS | [Named servers](MULTI_MCP.md) with per-server tools, token references and [event settings](EVENTS.md). Use `{}` for none. Omit the three legacy settings below when using this JSON object |
+| MCP_URL | Optional legacy server named `remote`. Requires HTTPS outside loopback |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
 | MCP_TOOLS | Comma-separated exact tool names. Empty allows no tools |
 | OPENAI_API_KEY | Responses API key for model turns in the default mode |
@@ -153,8 +166,9 @@ resumed thread and any remote tool effects before repeating a request.
 
 The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
-32 model steps per turn and 32 tool calls per step. Once the context is
-full, start a new thread on a new socket.
+32 model steps per turn and 32 tool calls per step. Use
+[compaction](COMPACTION.md) before the model limit. Long-lived
+[event streams](EVENTS.md) have separate timeouts.
 
 ## Resuming a thread
 
@@ -172,7 +186,7 @@ of `thread/start`.
 
 Resume returns the public completed turns, including the user's text. Add
 `"excludeTurns":true` to omit their display data from the response. The
-model still sees the complete stored context in either case. The server
+model uses the latest compacted context and subsequent history in either case. The server
 accepts only these two parameters. The server owns the storage path and
 model settings. Each app token represents one trusted tenant.
 
@@ -207,10 +221,10 @@ hooks.lifecycle.register(HookEventName::PreToolUse, Arc::new(|event| {
 
 - `SessionStart` receives `startup` or `resume`. `SessionEnd` runs on
   connection teardown and is never required to save a turn.
-- `UserPromptSubmit` runs once per text turn. `PreToolUse` precedes each
+- `UserPromptSubmit` receives the text portion of each user turn. `PreToolUse` precedes each
   validated model tool call. `PostToolUse` receives the parsed tool response.
   Direct `mcpServer/tool/call` requests are outside the agent turn and do
-  not enter model history. Use `MCP_TOOLS` to restrict both paths.
+  not enter model history. Each server’s tool allowlist restricts both paths.
 - `Interrupt` runs on an accepted interruption. A final answer runs `Stop`
   and then native `AfterAgent` handlers. Register a
   [`HistoryHook`](../../hooks/wasix/lib.rs) in `hooks.history` to borrow

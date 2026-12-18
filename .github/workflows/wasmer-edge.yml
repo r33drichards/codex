@@ -55,6 +55,17 @@ jobs:
           WASM=target/codex-mcp.webc python test.py
           WASM=target/codex-mcp.webc python test_resume.py
           WASM=target/codex-mcp.webc python test_heartbeat.py
+      - name: Verify MCP events, compaction, subagents, skills and media
+        working-directory: codex-rs/app-server/wasix
+        env:
+          WASM: target/codex-mcp.webc
+        run: |
+          python test_multi_mcp.py
+          python test_events.py
+          python test_compact.py
+          python test_agents.py
+          python test_extensions.py
+          python test_multimodal.py
       - name: Verify scheduled recall with the synthetic provider
         working-directory: codex-rs/app-server/wasix
         run: |

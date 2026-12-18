@@ -10,12 +10,15 @@ from base64 import urlsafe_b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
+from unittest.mock import patch
 from urllib.parse import parse_qsl
 from uuid import UUID
 
+import chatgpt_login
 import test
 from test_heartbeat import TOKEN, heartbeat, tick
 from test_resume import session, start
+from websockets.sync.client import connect
 
 AUTH_KEY = secrets.token_hex(32)
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -320,6 +323,29 @@ def check(server, volume, trace):
             read(peer, False, refresh=True)
             read(client, False)
 
+    # Exercise the private terminal helper without an MCP connection or a real login.
+    server.grants.clear()
+    server.approved.clear()
+    server.refresh_error = None
+    displayed = []
+
+    def approve(verification, user_code):
+        assert verification == server.origin + "/codex/device"
+        assert user_code == server.device["user_code"]
+        displayed.append(True)
+        server.approved.set()
+
+    headers = {"Authorization": "Bearer " + test.TEST_TOKEN}
+    with (
+        test.host(server, chatgpt_key="", remove_env=("MCP_URL", "MCP_TOOLS", "MCP_TOKEN")) as url,
+        patch.object(chatgpt_login, "DEVICE_URL", server.origin + "/codex/device"),
+    ):
+        for _ in range(2):
+            with connect(chatgpt_login.endpoint(url), additional_headers=headers) as ws:
+                assert chatgpt_login.login(ws, approve)
+        assert displayed == [True]
+        assert server.grants == ["authorization_code"]
+
 
 def check_release():
     # Run the exact artifact destined for Edge. No network or credentials needed.
@@ -331,6 +357,8 @@ def check_release():
     }
     for key, value, diagnostic in (
         ("CODEX_TEST_CHATGPT_ORIGIN", "http://127.0.0.1:8080", "endpoint overrides are disabled"),
+        ("CODEX_CHATGPT_HTTPS_PROXY", "https://user@example.invalid", "invalid ChatGPT proxy"),
+        ("CODEX_CHATGPT_PROXY_CA_PEM", "unused", "ChatGPT proxy CA requires"),
         ("OIDC_ISSUER", "https://example.invalid", "unset OIDC_ISSUER"),
         ("OPENAI_API_KEY", "fixture", "unset OPENAI_API_KEY"),
         ("RESPONSES_URL", "https://example.invalid", "unset RESPONSES_URL"),

@@ -434,7 +434,10 @@ def fixture():
 
 
 @contextmanager
-def host(server, volume=None, *, hook_trace=None, heartbeat_token=None, chatgpt_key=None):
+def host(
+    server, volume=None, *, hook_trace=None, heartbeat_token=None, chatgpt_key=None,
+    extensions=None, extra_env=None, remove_env=(),
+):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -464,6 +467,12 @@ def host(server, volume=None, *, hook_trace=None, heartbeat_token=None, chatgpt_
         env["CODEX_HOOK_TRACE"] = "1"
     if heartbeat_token is not None:
         env["CODEX_HEARTBEAT_TOKEN"] = heartbeat_token
+    if extensions is not None:
+        args.extend(["--volume", f"{extensions}:/extensions"])
+        env["CODEX_EXTENSIONS_DIR"] = "/extensions"
+    for key in remove_env:
+        env.pop(key, None)
+    env.update(extra_env or {})
     args.extend(f"--env={k}={v}" for k, v in env.items())
     args.append(binary)
     process = subprocess.Popen(args, stdout=hook_trace)

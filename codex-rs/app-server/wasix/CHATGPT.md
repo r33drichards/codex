@@ -13,9 +13,8 @@ Build the [normal release](README.md#build-and-verify). For Edge, start from
 [volume setup and retention](DURABILITY.md) before deploying.
 
 1. Set `CODEX_CHATGPT_LOGIN=1`, `OPENAI_MODEL` to a Codex model available to
-   your account and `MCP_URL` to a trusted Streamable HTTP endpoint.
-   The server connects to MCP during initialization. Leave `MCP_TOOLS` empty
-   to start with no allowed tools.
+   your account and `MCP_SERVERS={}` to start with no tools. Add
+   [trusted MCP servers](MULTI_MCP.md) later if needed.
 2. Generate a high-entropy `APP_TOKEN` for the WebSocket. Use separate
    credentials for `MCP_TOKEN` and [heartbeats](HEARTBEATS.md) if enabled.
    Store secrets outside manifests, command history and source control.
@@ -26,9 +25,33 @@ Build the [normal release](README.md#build-and-verify). For Edge, start from
    Without a volume, omit both variables. Each process then has its own
    in-memory login, which disappears when it stops.
 4. Remove `OPENAI_API_KEY`, `RESPONSES_URL` and `OIDC_ISSUER` entirely.
-   Startup rejects these settings in ChatGPT mode. The server needs direct
-   HTTPS egress to `auth.openai.com` and `chatgpt.com`. ChatGPT requests
-   reject redirects and ignore MCP proxy and extra CA settings.
+   Startup rejects these settings in ChatGPT mode. Allow HTTPS egress
+   to `auth.openai.com` and `chatgpt.com`. ChatGPT requests reject
+   redirects and ignore MCP proxy and extra CA settings.
+
+## Managed networks
+
+Direct connections are the default. For a managed network that requires an
+explicit CONNECT proxy, set `CODEX_CHATGPT_HTTPS_PROXY` to its HTTP or
+HTTPS origin without credentials. If required, supply its public root
+certificate in `CODEX_CHATGPT_PROXY_CA_PEM`. Trusting a TLS-inspecting
+proxy lets its operator see sign-in credentials, prompts and results.
+Keep both variables unset unless you trust that operator.
+
+## Sign in from a private terminal
+
+Install the [Python prerequisites](README.md#build-and-verify) and run
+the helper from this directory, replacing the host with your own app.
+
+```sh
+python3 chatgpt_login.py wss://YOUR-PRIVATE-APP.wasmer.app/
+```
+
+The helper reads `APP_TOKEN` or prompts privately. It checks for an
+existing login, displays the device verification URL and code in your
+terminal, waits for confirmation, and verifies the account. Keep the
+terminal open. Run it only for a server you trust. The server keeps the
+OAuth tokens. For local testing you can use `ws://127.0.0.1:9000/`.
 
 ## Sign in over WebSocket
 

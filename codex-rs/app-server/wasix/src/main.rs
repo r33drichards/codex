@@ -1,5 +1,10 @@
-// Reduced app-server protocol for a single remote MCP server per connection.
+// WASIX app-server protocol for remote tools and managed model turns.
 mod account;
+mod agents;
+mod compact;
+mod events;
+mod extensions;
+mod input;
 mod mcp;
 mod model;
 mod oidc;
@@ -7,6 +12,7 @@ mod recurrence;
 mod scheduler;
 mod storage;
 mod thread;
+mod tools;
 mod turn;
 use anyhow::{Result, ensure};
 use axum::{
@@ -14,7 +20,7 @@ use axum::{
     body::Bytes,
     extract::{
         DefaultBodyLimit,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -36,20 +42,8 @@ fn millis() -> u64 {
         .as_millis() as u64
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
-    let auth = env::var("APP_TOKEN")?;
-    ensure!(
-        auth.len() >= 24 && !auth.chars().any(char::is_whitespace),
-        "APP_TOKEN must be at least 24 characters"
-    );
-    mcp::endpoint("MCP_URL")?;
-    let port = env::var("PORT")
-        .unwrap_or_else(|_| "9000".into())
-        .parse::<u16>()?;
-    let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(90));
+pub(crate) fn http_client() -> Result<reqwest::ClientBuilder> {
+    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
     // WASIX has no host trust store. A managed network may require an
     // explicit HTTP CONNECT proxy and its public signing certificate.
     if let Ok(proxy) = env::var("HTTPS_PROXY") {
@@ -58,7 +52,22 @@ async fn main() -> Result<()> {
     if let Ok(pem) = env::var("EXTRA_CA_CERT_PEM") {
         builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?);
     }
-    let client = builder.build()?;
+    Ok(builder)
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let auth = env::var("APP_TOKEN")?;
+    ensure!(
+        auth.len() >= 24 && !auth.chars().any(char::is_whitespace),
+        "APP_TOKEN must be at least 24 characters"
+    );
+    Mcp::validate_config()?;
+    extensions::init()?;
+    let port = env::var("PORT")
+        .unwrap_or_else(|_| "9000".into())
+        .parse::<u16>()?;
+    let client = http_client()?.timeout(Duration::from_secs(90)).build()?;
     let storage = env::var_os("CODEX_STATE_DIR")
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;
@@ -126,7 +135,8 @@ async fn main() -> Result<()> {
             if !authorized {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
-            ws.max_message_size(256 * 1024)
+            ws.max_message_size(4 * 1024 * 1024)
+                .max_frame_size(4 * 1024 * 1024)
                 .on_upgrade(move |socket| async move {
                     let _ = serve(socket, provider, storage, hooks).await;
                 })
@@ -176,12 +186,52 @@ async fn serve_requests(
     thread: &mut Option<thread::Thread>,
 ) -> Result<()> {
     let mut login = account::LoginFlow::default();
-    let mut remote = None;
+    let mut remote: Option<Mcp> = None;
+    let mut experimental = false;
+    let mut streams = events::Streams::default();
+    let mut subscription_login = None;
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     loop {
         let frame = tokio::select! {
             notices = login.completion(), if login.pending() => {
+                if notices.iter().any(|v| v["method"]=="account/updated") {
+                    for msg in streams.clear() { send(&mut ws, msg).await?; }
+                    if let (Some(account), Some(m), Some(_)) = (&provider.account, &remote, &thread) {
+                        subscription_login = account.current_login().await?;
+                        if subscription_login.is_some() { streams.automatic(m); }
+                    }
+                }
                 for notice in notices { send(&mut ws,notice).await?; }
+                continue;
+            }
+            delivery = streams.next() => {
+                if let Some(account) = &provider.account
+                    && (subscription_login.is_none() || account.current_login().await? != subscription_login)
+                {
+                    for id in delivery.messages.iter().filter_map(|v| v.get("id")) {
+                        send(&mut ws, error(id, -32000, "MCP event stream canceled")).await?;
+                    }
+                    for msg in streams.clear() { send(&mut ws, msg).await?; }
+                    continue;
+                }
+                for msg in delivery.messages { send(&mut ws, msg).await?; }
+                if let (Some(item), Some(active), Some(m)) = (delivery.wake, thread.as_mut(), remote.as_mut()) {
+                    // An event queued during a turn must never overwrite a newer durable revision.
+                    if active.check_writable().is_err() || heartbeat_store.is_some_and(|store|
+                        active.is_durable() && scheduler::check_interactive(store, active).is_err())
+                    {
+                        // A sibling writer (including the scheduler) owns the newer
+                        // state. Reopening restores all configured listeners together.
+                        ws.send(Message::Close(Some(CloseFrame {
+                            code: 1013,
+                            reason: "Thread changed or busy. Reconnect and resume.".into(),
+                        }))).await?;
+                        return Ok(());
+                    }
+                    if let Ok(model) = provider.client().await {
+                        turn::run(&mut ws, active, &model, m, provider, turn::Trigger::Event(item)).await?;
+                    }
+                }
                 continue;
             }
             frame = ws.recv() => frame,
@@ -197,6 +247,17 @@ async fn serve_requests(
         let Some(id) = req.get("id") else { continue };
         let params = &req["params"];
         let method = req["method"].as_str().unwrap_or("");
+        if text.len() > 256 * 1024
+            && !(method == "turn/start"
+                && params["input"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|p| matches!(p["type"].as_str(), Some("image" | "audio")))
+                }))
+        {
+            send(&mut ws, error(id, -32602, "Request exceeds size limit")).await?;
+            continue;
+        }
         if method == "initialize" {
             if remote.is_some() {
                 send(&mut ws, error(id, -32600, "Already initialized")).await?;
@@ -204,6 +265,7 @@ async fn serve_requests(
             }
             match Mcp::open(provider.http.clone()).await {
                 Ok(m) => {
+                    experimental = params["capabilities"]["experimentalApi"] == true;
                     remote = Some(m);
                     send(&mut ws,json!({"id":id,"result":{"userAgent":"codex-mcp-wasix/0.1","codexHome":"/","platformFamily":"wasm","platformOs":"wasi"}})).await?;
                 }
@@ -224,14 +286,62 @@ async fn serve_requests(
         if let Some(account) = &provider.account
             && method.starts_with("account/")
         {
+            if method == "account/logout" {
+                for msg in streams.clear() {
+                    send(&mut ws, msg).await?;
+                }
+                subscription_login = None;
+            }
             for message in login.request(account, id, method, params).await {
                 send(&mut ws, message).await?;
             }
             continue;
         }
+        if let Some(result) = extensions::request(method, params) {
+            let message = match result {
+                Ok(value) => json!({"id":id,"result":value}),
+                Err(_) => error(id, -32602, "Invalid skill or plugin request"),
+            };
+            send(&mut ws, message).await?;
+            continue;
+        }
+        if matches!(method, "turn/start" | "thread/start")
+            && !params["disabledPluginIds"].is_null()
+            && !params["disabledPluginIds"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            send(
+                &mut ws,
+                error(id, -32602, "Per-request plugin settings are unsupported"),
+            )
+            .await?;
+            continue;
+        }
         let reply = match method {
-            "mcpServerStatus/list" => {
-                json!({"data":[{"name":"remote","tools":m.tools,"resources":[],"resourceTemplates":[],"authStatus":if env::var_os("MCP_TOKEN").is_some(){"bearerToken"}else{"unsupported"}}],"nextCursor":null})
+            "mcpServerStatus/list" => m.status(),
+            "mcpServer/event/stream/start" | "mcpServer/event/stream/stop" if experimental => {
+                if method.ends_with("/start")
+                    && let Some(account) = &provider.account
+                {
+                    let current = account.current_login().await?;
+                    if current != subscription_login {
+                        for msg in streams.clear() {
+                            send(&mut ws, msg).await?;
+                        }
+                    }
+                    subscription_login = current;
+                    if current.is_none() {
+                        send(&mut ws, error(id, -32000, "Sign in before subscribing")).await?;
+                        continue;
+                    }
+                }
+                for msg in
+                    streams.request(m, thread.as_ref().map(|t| t.core.id), id, method, params)
+                {
+                    send(&mut ws, msg).await?;
+                }
+                continue;
             }
             "thread/resume" if storage.is_none() => {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
@@ -248,6 +358,12 @@ async fn serve_requests(
                 {
                     Ok((opened, response)) => {
                         *thread = Some(opened);
+                        if let Some(account) = &provider.account {
+                            subscription_login = account.current_login().await?;
+                        }
+                        if provider.account.is_none() || subscription_login.is_some() {
+                            streams.automatic(m);
+                        }
                         response
                     }
                     Err(_) => {
@@ -289,7 +405,7 @@ async fn serve_requests(
                     }
                 }
             }
-            "turn/start" | "mcpServer/tool/call"
+            "turn/start" | "thread/compact/start" | "mcpServer/tool/call"
                 if thread
                     .as_ref()
                     .is_none_or(|t| params["threadId"] != t.core.id.to_string()) =>
@@ -299,12 +415,17 @@ async fn serve_requests(
             }
             "mcpServer/tool/call" => {
                 let tool = params["tool"].as_str().unwrap_or("");
-                if params["server"] != "remote" || !m.tools.contains_key(tool) {
+                let server = params["server"].as_str().unwrap_or("");
+                if !m.has_tool(server, tool) {
                     send(&mut ws, error(id, -32602, "Unknown or disabled MCP tool")).await?;
                     continue;
                 }
                 match m
-                    .call(tool, params.get("arguments").cloned().unwrap_or(json!({})))
+                    .call(
+                        server,
+                        tool,
+                        params.get("arguments").cloned().unwrap_or(json!({})),
+                    )
                     .await
                 {
                     Ok(value) => value,
@@ -314,7 +435,7 @@ async fn serve_requests(
                     }
                 }
             }
-            "turn/start" => {
+            "turn/start" | "thread/compact/start" => {
                 let Ok(model) = provider.client().await else {
                     let message = if provider.account.is_some() {
                         "ChatGPT sign-in required or account unavailable"
@@ -322,10 +443,6 @@ async fn serve_requests(
                         "Model not configured"
                     };
                     send(&mut ws, error(id, -32000, message)).await?;
-                    continue;
-                };
-                let Some(input) = turn::text_input(&params["input"]) else {
-                    send(&mut ws, error(id, -32602, "Nonempty text input required")).await?;
                     continue;
                 };
                 let Some(active) = thread.as_mut() else {
@@ -347,13 +464,36 @@ async fn serve_requests(
                     .await?;
                     continue;
                 }
-                turn::run(&mut ws, active, &model, m, input, &params["threadId"], id).await?;
+                if method == "thread/compact/start" {
+                    compact::start(&mut ws, active, &model, id).await?;
+                    continue;
+                }
+                let Ok(input) = input::parse(&params["input"]) else {
+                    send(
+                        &mut ws,
+                        error(id, -32602, "Invalid or unsupported turn input"),
+                    )
+                    .await?;
+                    continue;
+                };
+                turn::run(
+                    &mut ws,
+                    active,
+                    &model,
+                    m,
+                    provider,
+                    turn::Trigger::Client {
+                        input,
+                        id: id.clone(),
+                    },
+                )
+                .await?;
                 continue;
             }
             _ => {
                 send(
                     &mut ws,
-                    error(id, -32601, "Method unavailable in the MCP-only WASIX build"),
+                    error(id, -32601, "Method unavailable in this WASIX session"),
                 )
                 .await?;
                 continue;

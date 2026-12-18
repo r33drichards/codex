@@ -283,7 +283,17 @@ impl Scheduler {
         )
         .await?;
         let result = match thread.check_writable() {
-            Ok(()) => turn::heartbeat(&mut thread, &model, &mut remote, turn_id, envelope).await,
+            Ok(()) => {
+                turn::heartbeat(
+                    &mut thread,
+                    &model,
+                    &mut remote,
+                    turn_id,
+                    envelope,
+                    &self.provider,
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         // A teardown callback cannot roll back a turn already committed to storage.
