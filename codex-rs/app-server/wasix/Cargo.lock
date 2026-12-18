@@ -506,6 +506,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-code-mode-protocol"
+version = "0.1.0"
+dependencies = [
+ "codex-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "codex-core"
 version = "0.1.0"
 dependencies = [
@@ -520,6 +531,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -572,10 +584,12 @@ dependencies = [
  "base64ct",
  "chrono",
  "codex-api",
+ "codex-code-mode-protocol",
  "codex-core",
  "codex-hooks",
  "codex-protocol",
  "codex-utils-stream-parser",
+ "codex-utils-string",
  "mcp-js-runtime",
  "pretty_assertions",
  "reqwest",
@@ -590,6 +604,7 @@ dependencies = [
  "signature",
  "thiserror",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -2079,8 +2094,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "mcp-js-runtime"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de033c64010c1808e1550c25ee751ccc3314b8dafd9e9c0b25ca2f5bfadaab26"
+source = "git+https://github.com/r33drichards/mcp-js?rev=8e7c4d6f22921a5ba0a62062d25ed25000d29eab#8e7c4d6f22921a5ba0a62062d25ed25000d29eab"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2096,6 +2110,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "swc_core",
  "thiserror",
  "tracing",
@@ -3947,6 +3962,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

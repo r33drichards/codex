@@ -24,7 +24,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use codex_api::{ResponsesApiRequest, ResponsesApiTools};
-use codex_hooks::{HookPayload, Hooks, after_agent_payload, lifecycle::Session};
+use codex_hooks::{
+    HookPayload, Hooks, after_agent_payload,
+    lifecycle::{Lifecycle, Session},
+};
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::{
@@ -34,8 +37,8 @@ use codex_protocol::models::{
 use heartbeat::{HEARTBEAT_CONTENT_KIND, Heartbeat, UserInputOrigin};
 use reqwest::Response;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
-use tokio::time::timeout_at;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
 use wasix_response::Sample;
 
@@ -121,31 +124,139 @@ pub trait RemoteTools: Send {
     fn resolve(&self, name: &str) -> Option<&str>;
     fn call(&mut self, name: &str, arguments: Value) -> impl Future<Output = Result<Value>> + Send;
 
-    /// Only a host function can request nested calls during its invocation.
+    /// Stop background work before committing a completed turn.
+    fn finish(&mut self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Only a host function can grant a cell access to nested calls.
     fn call_host(
         &mut self,
+        _call_id: &str,
         name: &str,
         arguments: Value,
-        _nested: &mut NestedTools<'_>,
+        _nested: &mut NestedTools,
     ) -> impl Future<Output = Result<Value>> + Send {
         self.call(name, arguments)
     }
 }
 
-/// Scoped to the current host invocation. Nested MCP actions are visible in
-/// turn events, but only the host function returns a result to model history.
-pub struct NestedTools<'a> {
-    session: Session<'a>,
-    turn_id: &'a str,
-    events: &'a mpsc::Sender<TurnEvent>,
-    call_ids: &'a mut HashSet<String>,
-    remaining: &'a mut usize,
-    aborted: bool,
+/// A cell keeps the call budget of the model step that started it. A hook veto
+/// anywhere in the turn also stops cells that have already yielded.
+#[derive(Clone)]
+pub struct NestedTools {
+    turn: Arc<ToolTurn>,
+    slots: Arc<Mutex<Vec<String>>>,
 }
 
-impl NestedTools<'_> {
-    /// Resolve a model-visible name against the connected MCP catalog. Neither
-    /// a server address nor a raw tool name can be supplied by the guest.
+struct ToolTurn {
+    lifecycle: Lifecycle,
+    thread_id: ThreadId,
+    model: String,
+    turn_id: String,
+    events: mpsc::WeakSender<TurnEvent>,
+    aborted: CancellationToken,
+    notifications: Mutex<Notifications>,
+}
+
+#[derive(Default)]
+struct Notifications {
+    closed: bool,
+    pending: Vec<ResponseItem>,
+    count: usize,
+    bytes: usize,
+}
+
+enum CallLimit {
+    Direct,
+    Deadline(Instant),
+    Cell(CancellationToken),
+}
+
+impl CallLimit {
+    fn expired(&self) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Deadline(deadline) => Instant::now() >= *deadline,
+            Self::Cell(cancel) => cancel.is_cancelled(),
+        }
+    }
+
+    async fn cancelled(&self) {
+        match self {
+            Self::Direct => std::future::pending().await,
+            Self::Deadline(deadline) => tokio::time::sleep_until((*deadline).into()).await,
+            Self::Cell(cancel) => cancel.cancelled().await,
+        }
+    }
+}
+
+impl NestedTools {
+    fn new(
+        lifecycle: Lifecycle,
+        thread_id: ThreadId,
+        model: &str,
+        turn_id: &str,
+        events: &mpsc::Sender<TurnEvent>,
+    ) -> Self {
+        Self {
+            turn: Arc::new(ToolTurn {
+                lifecycle,
+                thread_id,
+                model: model.to_owned(),
+                turn_id: turn_id.to_owned(),
+                // A yielded cell must not keep the turn's event drain open.
+                events: events.downgrade(),
+                aborted: CancellationToken::new(),
+                notifications: Mutex::default(),
+            }),
+            slots: Arc::default(),
+        }
+    }
+
+    fn reserve(&mut self, call_ids: &mut HashSet<String>, count: usize) {
+        let mut slots = Vec::with_capacity(count);
+        let mut index = call_ids.len();
+        while slots.len() < count {
+            let id = format!("nested-{}-{index}", self.turn.turn_id);
+            index += 1;
+            if call_ids.insert(id.clone()) {
+                slots.push(id);
+            }
+        }
+        slots.reverse();
+        self.slots = Arc::new(Mutex::new(slots));
+    }
+
+    /// Supplemental outputs follow the original exec output in the next prompt.
+    /// The limits apply to the entire turn, even after the queue has drained.
+    pub async fn notify(&self, call_id: &str, message: String) -> Result<()> {
+        let mut queue = self.turn.notifications.lock().await;
+        ensure!(
+            !queue.closed && !self.turn.aborted.is_cancelled(),
+            "nested execution stopped"
+        );
+        ensure!(
+            queue.count < 32 && message.len() <= 128 * 1024 - queue.bytes,
+            "notification limit reached"
+        );
+        queue.count += 1;
+        queue.bytes += message.len();
+        queue.pending.push(
+            ResponseInputItem::CustomToolCallOutput {
+                call_id: call_id.to_owned(),
+                name: Some("exec".into()),
+                output: FunctionCallOutputPayload::from_text(message),
+            }
+            .into(),
+        );
+        Ok(())
+    }
+
+    async fn flush(&self, history: &mut Vec<ResponseItem>) {
+        history.append(&mut self.turn.notifications.lock().await.pending);
+    }
+
     pub async fn call(
         &mut self,
         tools: &mut impl RemoteTools,
@@ -153,28 +264,66 @@ impl NestedTools<'_> {
         args: Value,
         deadline: Instant,
     ) -> Result<Value> {
-        ensure!(!self.aborted, "nested execution stopped");
-        ensure!(Instant::now() < deadline, "MCP deadline elapsed");
+        self.invoke(tools, name, args, CallLimit::Deadline(deadline))
+            .await
+    }
+
+    pub async fn call_cancellable(
+        &self,
+        tools: &mut impl RemoteTools,
+        name: &str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        self.invoke(tools, name, args, CallLimit::Cell(cancel))
+            .await
+    }
+
+    /// Resolve a model-visible name against the connected MCP catalog. Neither
+    /// a server address nor a raw tool name can be supplied by the guest.
+    async fn invoke(
+        &self,
+        tools: &mut impl RemoteTools,
+        name: &str,
+        args: Value,
+        limit: CallLimit,
+    ) -> Result<Value> {
+        ensure!(
+            !self.turn.aborted.is_cancelled(),
+            "nested execution stopped"
+        );
+        ensure!(!limit.expired(), "MCP request cancelled or expired");
         ensure!(args.is_object(), "invalid MCP arguments");
         ensure!(tools.server(name).is_some(), "MCP tool unavailable");
         let tool = tools
             .resolve(name)
             .context("MCP tool unavailable")?
             .to_owned();
-        ensure!(*self.remaining > 0, "tool call limit reached");
-        *self.remaining -= 1;
-        let id = format!("nested-{}-{}", self.turn_id, self.call_ids.len());
-        ensure!(self.call_ids.insert(id.clone()), "duplicate call ID");
-
-        // A hook veto or cancellation must survive a guest catching the error.
-        self.aborted = true;
-        let result = self
-            .call_mcp(tools, &id, name, &tool, args, Some(deadline))
-            .await?;
-        self.aborted = false;
-        let mut output = result.context("MCP request failed")?;
+        let id = self
+            .slots
+            .lock()
+            .await
+            .pop()
+            .context("tool call limit reached")?;
+        let mut output = self
+            .call_mcp(tools, &id, name, &tool, args, limit)
+            .await
+            // Hook errors must survive a guest catching them. Failed transport
+            // and explicit cell termination return Ok(None) and stay local.
+            .inspect_err(|_| self.turn.aborted.cancel())?
+            .context("MCP request failed")?;
         output.meta = None;
         Ok(serde_json::to_value(output)?)
+    }
+
+    async fn send(&self, event: TurnEvent) -> Result<()> {
+        self.turn
+            .events
+            .upgrade()
+            .context("turn closed")?
+            .send(event)
+            .await?;
+        Ok(())
     }
 
     async fn call_mcp(
@@ -184,26 +333,31 @@ impl NestedTools<'_> {
         name: &str,
         tool: &str,
         args: Value,
-        deadline: Option<Instant>,
+        limit: CallLimit,
     ) -> Result<Option<CallToolResult>> {
-        self.session
-            .pre_tool_use(self.turn_id, call_id, name, &args)
+        let session = self
+            .turn
+            .lifecycle
+            .session(self.turn.thread_id, &self.turn.model);
+        session
+            .pre_tool_use(&self.turn.turn_id, call_id, name, &args)
             .await?;
         let server = tools.server(name).unwrap_or("remote");
         let mut item = json!({"id":call_id, "type":"mcpToolCall", "server":server,
             "tool":tool, "arguments":args, "status":"inProgress"});
-        self.events.send(TurnEvent::Started(item.clone())).await?;
-        // No automatic retries: the server may have committed a side effect.
-        let request = async {
-            // Hooks and event delivery may have used up the guest's budget.
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                return None;
-            }
-            tools.call(name, args).await.ok()
-        };
-        let response = match deadline {
-            Some(limit) => timeout_at(limit.into(), request).await.ok().flatten(),
-            None => request.await,
+        self.send(TurnEvent::Started(item.clone())).await?;
+        // Hooks and event delivery may have used up the guest's budget. Never
+        // retry an interrupted request: it may have committed a side effect.
+        let response = tokio::select! {
+            biased;
+            _ = self.turn.aborted.cancelled() => anyhow::bail!("nested execution stopped"),
+            _ = limit.cancelled() => None,
+            response = async {
+                if limit.expired() {
+                    return None;
+                }
+                tools.call(name, args).await.ok()
+            } => response,
         };
         let result =
             response.and_then(|value| serde_json::from_value::<CallToolResult>(value).ok());
@@ -214,9 +368,9 @@ impl NestedTools<'_> {
                 "failed"
             });
             item["result"] = serde_json::to_value(output)?;
-            self.session
+            session
                 .post_tool_use(
-                    self.turn_id,
+                    &self.turn.turn_id,
                     call_id,
                     name,
                     &item["arguments"],
@@ -227,7 +381,7 @@ impl NestedTools<'_> {
             item["status"] = json!("failed");
             item["error"] = json!({"message":"MCP request failed"});
         }
-        self.events.send(TurnEvent::Completed(item)).await?;
+        self.send(TurnEvent::Completed(item)).await?;
         Ok(result)
     }
 }
@@ -394,15 +548,25 @@ impl CodexThread {
             .history
             .iter()
             .filter_map(|item| match item {
-                ResponseItem::FunctionCall { call_id, .. } => Some(call_id.clone()),
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } => Some(call_id.clone()),
                 _ => None,
             })
             .collect();
         let mut history = self.history.clone();
         history.push(item);
         let definitions = serde_json::value::to_raw_value(&tools.definitions())?;
+        let nested = NestedTools::new(
+            self.hooks.lifecycle.clone(),
+            self.id,
+            &model.model,
+            turn_id,
+            &events,
+        );
+        let aborted = nested.turn.aborted.clone();
+        let _cancel_on_exit = aborted.clone().drop_guard();
         let mut turn = RemoteTurn {
-            thread_id: self.id,
+            nested,
             session,
             turn_id,
             model,
@@ -416,9 +580,13 @@ impl CodexThread {
         };
         // Drop the staged history on cancellation or failure. Never put half a
         // tool-call/output pair into a subsequent prompt.
-        let answer = turn_loop::run_turn(&mut turn, false)
-            .await?
-            .context("no assistant answer")?;
+        let answer = tokio::select! {
+            biased;
+            _ = aborted.cancelled() => anyhow::bail!("nested execution stopped"),
+            result = turn_loop::run_turn(&mut turn, false) => result?.context("no assistant answer")?,
+        };
+        turn.tools.finish().await?;
+        ensure!(!aborted.is_cancelled(), "nested execution stopped");
         session.stop(turn_id, &answer).await?;
         Ok(StagedTurn {
             public_input,
@@ -444,7 +612,7 @@ impl CodexThread {
 }
 
 struct RemoteTurn<'a, T> {
-    thread_id: ThreadId,
+    nested: NestedTools,
     session: Session<'a>,
     turn_id: &'a str,
     model: &'a ModelClient,
@@ -489,39 +657,62 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
         Ok(body)
     }
 
-    async fn dispatch(
-        &mut self,
-        call_id: &str,
-        name: &str,
-        arguments: &str,
-        remaining: &mut usize,
-    ) -> Result<ResponseItem> {
-        let args = serde_json::from_str::<Value>(arguments)
-            .ok()
-            .filter(Value::is_object);
-        let failure = |message: &str| ResponseInputItem::FunctionCallOutput {
-            call_id: call_id.to_owned(),
-            output: FunctionCallOutputPayload::from_text(message.into()),
+    async fn dispatch(&mut self, item: &ResponseItem) -> Result<ResponseItem> {
+        let (call_id, name, args, custom) = match item {
+            ResponseItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => (
+                call_id,
+                name,
+                serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .filter(Value::is_object),
+                false,
+            ),
+            ResponseItem::CustomToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } => (call_id, name, Some(json!({"code":input})), true),
+            _ => anyhow::bail!("expected tool call"),
         };
+        let response = |text: String| {
+            let output = FunctionCallOutputPayload::from_text(text);
+            if custom {
+                ResponseInputItem::CustomToolCallOutput {
+                    call_id: call_id.clone(),
+                    name: None,
+                    output,
+                }
+            } else {
+                ResponseInputItem::FunctionCallOutput {
+                    call_id: call_id.clone(),
+                    output,
+                }
+            }
+        };
+        let failure = |message: &str| response(message.to_owned());
         let input = match (self.tools.resolve(name).map(str::to_owned), args) {
             (None, _) => failure("Unknown or unavailable MCP tool"),
             (_, None) => failure("Invalid tool arguments. Supply a JSON object."),
             (Some(tool), Some(args)) => {
-                let mut nested = NestedTools {
-                    session: self.session,
-                    turn_id: self.turn_id,
-                    events: &self.events,
-                    call_ids: &mut self.call_ids,
-                    remaining,
-                    aborted: false,
-                };
                 if let Some(item) = self.tools.local_item(call_id, name, &args, None) {
                     self.session
                         .pre_tool_use(self.turn_id, call_id, name, &args)
                         .await?;
                     self.events.send(TurnEvent::Started(item)).await?;
-                    let result = self.tools.call_host(name, args.clone(), &mut nested).await;
-                    ensure!(!nested.aborted, "nested execution stopped");
+                    let result = self
+                        .tools
+                        .call_host(call_id, name, args.clone(), &mut self.nested)
+                        .await;
+                    ensure!(
+                        !self.nested.turn.aborted.is_cancelled(),
+                        "nested execution stopped"
+                    );
                     let success = result
                         .as_ref()
                         .is_ok_and(|out| out.get("error").is_none_or(Value::is_null));
@@ -538,22 +729,24 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                     self.events.send(TurnEvent::Completed(completed)).await?;
                     let text = match output {
                         Value::String(value) => value,
+                        other if !success && matches!(name.as_str(), "exec" | "wait") => {
+                            other["error"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| other.to_string())
+                        }
                         other => other.to_string(),
                     };
-                    return turn_loop::response_input_to_response_item(
-                        &ResponseInputItem::FunctionCallOutput {
-                            call_id: call_id.into(),
-                            output: FunctionCallOutputPayload::from_text(text),
-                        },
-                    )
-                    .context("invalid host tool output");
+                    return turn_loop::response_input_to_response_item(&response(text))
+                        .context("invalid host tool output");
                 }
-                match nested
-                    .call_mcp(self.tools, call_id, name, &tool, args, None)
+                match self
+                    .nested
+                    .call_mcp(self.tools, call_id, name, &tool, args, CallLimit::Direct)
                     .await?
                 {
                     Some(output) => ResponseInputItem::McpToolCallOutput {
-                        call_id: call_id.into(),
+                        call_id: call_id.clone(),
                         output,
                     },
                     None => failure("MCP request failed. Execution status is unknown."),
@@ -572,8 +765,13 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
     async fn sample(&mut self, _drain_input: bool) -> Result<Step<(), ()>> {
         self.requests += 1;
         ensure!(self.requests <= 32, "turn exceeded model request limit");
+        self.nested.flush(&mut self.history).await;
         let prompt = self.build_prompt()?;
-        let response = self.model.transport.send(self.thread_id, prompt).await?;
+        let response = self
+            .model
+            .transport
+            .send(self.nested.turn.thread_id, prompt)
+            .await?;
         ensure!(
             response.status().is_success(),
             "Model HTTP error {}",
@@ -585,26 +783,17 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         // Like native AfterCompleteResponse, admit calls only after the provider
         // has completed. Record all responses first, then drain tools in call order.
         // Reserve the model's calls first so a host function cannot starve later siblings.
-        let mut remaining = MAX_TOOL_CALLS_PER_STEP.saturating_sub(
-            output
-                .iter()
-                .filter(|item| matches!(item, ResponseItem::FunctionCall { .. }))
-                .count(),
-        );
+        let calls = output.iter().filter(|item| {
+            matches!(
+                item,
+                ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. }
+            )
+        });
+        let remaining = MAX_TOOL_CALLS_PER_STEP.saturating_sub(calls.clone().count());
+        self.nested.reserve(&mut self.call_ids, remaining);
         let mut answers = vec![];
-        for item in &output {
-            if let ResponseItem::FunctionCall {
-                name,
-                call_id,
-                arguments,
-                ..
-            } = item
-            {
-                answers.push(
-                    self.dispatch(call_id, name, arguments, &mut remaining)
-                        .await?,
-                );
-            }
+        for item in calls {
+            answers.push(self.dispatch(item).await?);
         }
         self.history.extend(output);
         self.history.extend(answers);
@@ -629,6 +818,13 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
     }
 
     async fn stop(&mut self, _: ()) -> Result<ControlFlow<Option<String>>> {
+        // A yielded cell may have notified us while the model generated
+        // its last response. Decide under the same lock used by notify().
+        let mut queue = self.nested.turn.notifications.lock().await;
+        if !queue.pending.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        queue.closed = true;
         Ok(ControlFlow::Break(self.answer.take()))
     }
 }
@@ -670,14 +866,9 @@ mod tests {
     async fn nested_timeout_uses_one_slot_and_records_failure_without_retrying() -> Result<()> {
         let hooks = Hooks::default();
         let (tx, mut rx) = mpsc::channel(4);
-        let mut nested = NestedTools {
-            session: hooks.lifecycle.session(ThreadId::from_u128(1), "test"),
-            turn_id: "turn",
-            events: &tx,
-            call_ids: &mut HashSet::new(),
-            remaining: &mut 1,
-            aborted: false,
-        };
+        let mut nested =
+            NestedTools::new(hooks.lifecycle, ThreadId::from_u128(1), "test", "turn", &tx);
+        nested.reserve(&mut HashSet::new(), 1);
         let mut mcp = TestMcp::default();
         let name = "mcp__test__echo";
         let future = || Instant::now() + Duration::from_secs(1);
@@ -700,7 +891,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!nested.aborted);
+        assert!(!nested.turn.aborted.is_cancelled());
         assert!(
             nested
                 .call(&mut mcp, name, json!({}), future())
@@ -715,6 +906,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminated_cell_fails_only_its_pending_call_and_keeps_the_original_budget()
+    -> Result<()> {
+        fn owned<T: Clone + Send + Sync + 'static>() {}
+        owned::<NestedTools>();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut nested = NestedTools::new(
+            Lifecycle::default(),
+            ThreadId::from_u128(1),
+            "test",
+            "turn",
+            &tx,
+        );
+        let mut ids = HashSet::from(["nested-turn-1".to_owned()]);
+        nested.reserve(&mut ids, 1);
+        let cell = nested.clone();
+        let sibling = cell.clone();
+        nested.reserve(&mut ids, 1);
+        assert_eq!(ids.len(), 3);
+
+        let mut mcp = TestMcp::default();
+        let name = "mcp__test__echo";
+        let cancel = CancellationToken::new();
+        let (result, started) = tokio::join!(
+            cell.call_cancellable(&mut mcp, name, json!({"stall":true}), cancel.clone()),
+            async {
+                let item = rx.recv().await;
+                cancel.cancel();
+                item
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(mcp.calls, 1);
+        assert!(matches!(started, Some(TurnEvent::Started(item)) if item["id"] == "nested-turn-2"));
+        assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "failed"));
+        assert!(
+            sibling
+                .call_cancellable(&mut mcp, name, json!({}), CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            nested
+                .call_cancellable(&mut mcp, name, json!({}), cancel)
+                .await
+                .is_err()
+        );
+        nested
+            .call_cancellable(&mut mcp, name, json!({}), CancellationToken::new())
+            .await?;
+        assert_eq!(mcp.calls, 2);
+        assert!(
+            matches!(rx.try_recv()?, TurnEvent::Started(item) if item["id"] == "nested-turn-3")
+        );
+        assert!(
+            matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "completed")
+        );
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supplemental_exec_outputs_are_ordered_and_bounded_across_samples() -> Result<()> {
+        let (tx, _rx) = mpsc::channel(1);
+        let nested = NestedTools::new(
+            Lifecycle::default(),
+            ThreadId::from_u128(1),
+            "test",
+            "turn",
+            &tx,
+        );
+        let cell = nested.clone();
+        cell.notify("exec-id", "hello".into()).await?;
+        nested.notify("exec-id", "world".into()).await?;
+        let mut history = Vec::new();
+        nested.flush(&mut history).await;
+        nested.flush(&mut history).await;
+        assert_eq!(history.len(), 2);
+        for (item, expected) in history.iter().zip(["hello", "world"]) {
+            assert!(matches!(item,
+                ResponseItem::CustomToolCallOutput { call_id, name: Some(name), output, .. }
+                if name == "exec" && call_id == "exec-id" && output.text_content() == Some(expected)
+            ));
+        }
+        assert!(
+            cell.notify("exec-id", "x".repeat(128 * 1024 - 9))
+                .await
+                .is_err()
+        );
+        cell.notify("exec-id", "x".repeat(128 * 1024 - 10)).await?;
+        for _ in 3..32 {
+            nested.notify("exec-id", String::new()).await?;
+        }
+        assert!(cell.notify("exec-id", String::new()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn nested_hook_veto_stops_the_host_even_if_the_guest_catches_it() {
         for event in [HookEventName::PreToolUse, HookEventName::PostToolUse] {
             let mut hooks = Hooks::default();
@@ -723,25 +1012,24 @@ mod tests {
                 Arc::new(|_| Box::pin(async { HookResult::FailedAbort("denied".into()) })),
             );
             let (tx, _rx) = mpsc::channel(4);
-            let mut nested = NestedTools {
-                session: hooks.lifecycle.session(ThreadId::from_u128(1), "test"),
-                turn_id: "turn",
-                events: &tx,
-                call_ids: &mut HashSet::new(),
-                remaining: &mut 2,
-                aborted: false,
-            };
+            let mut nested =
+                NestedTools::new(hooks.lifecycle, ThreadId::from_u128(1), "test", "turn", &tx);
+            let mut ids = HashSet::new();
+            nested.reserve(&mut ids, 1);
+            let mut cell = nested.clone();
+            nested.reserve(&mut ids, 1);
             let mut mcp = TestMcp::default();
-            for _ in 0..2 {
+            for caller in [&mut cell, &mut nested] {
                 let deadline = Instant::now() + Duration::from_secs(1);
                 assert!(
-                    nested
+                    caller
                         .call(&mut mcp, "mcp__test__echo", json!({}), deadline)
                         .await
                         .is_err()
                 );
-                assert!(nested.aborted);
+                assert!(caller.turn.aborted.is_cancelled());
             }
+            assert!(nested.notify("exec-id", "late".into()).await.is_err());
             assert_eq!(mcp.calls, usize::from(event == HookEventName::PostToolUse));
         }
     }

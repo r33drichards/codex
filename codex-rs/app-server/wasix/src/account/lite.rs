@@ -28,12 +28,13 @@ pub(super) fn prepare(prompt: &mut Value) -> Result<()> {
         .and_then(Value::as_str)
         .map(|thread| content_uuid(Uuid::NAMESPACE_OID, thread.as_bytes()));
     let mut prefix = Vec::with_capacity(2);
-    // WASIX exposes only function tools, with MCP destinations already encoded
-    // in their names. Native Lite groups them in a single functions namespace.
+    // Native Lite groups freeform exec and JSON functions such as wait in
+    // the same namespace. Preserve each declaration's own input format.
     if let Some(tools) = body.remove("tools") {
         let members = tools.as_array().context("invalid tool declarations")?;
         ensure!(
-            members.iter().all(|tool| tool["type"] == "function"),
+            members.iter().all(|tool| tool["type"] == "function"
+                || (tool["type"] == "custom" && tool["name"] == "exec")),
             "unsupported Lite tool declaration"
         );
         if !members.is_empty() {
@@ -135,6 +136,32 @@ mod tests {
         assert_eq!(input[1]["type"], "message");
         assert_eq!(&input[2..], history.as_array().unwrap().as_slice());
         assert_eq!(body["reasoning"]["effort"], "medium");
+        Ok(())
+    }
+
+    #[test]
+    fn lite_keeps_exec_freeform_and_wait_a_function() -> Result<()> {
+        let tools = json!([
+            {"type":"custom", "name":"exec", "description":"Run JavaScript.",
+             "format":{"type":"grammar", "syntax":"lark", "definition":"start: /.+/"}},
+            {"type":"function", "name":"wait", "description":"Wait for a cell.",
+             "parameters":{"type":"object","properties":{"cell_id":{"type":"string"}}}}
+        ]);
+        let history = json!([
+            {"type":"custom_tool_call", "name":"exec", "namespace":"functions",
+             "call_id":"a", "input":"text('hello')"},
+            {"type":"custom_tool_call_output", "call_id":"a", "output":"running"},
+            {"type":"function_call", "name":"wait", "call_id":"b", "arguments":"{}"},
+            {"type":"function_call_output", "call_id":"b", "output":"hello"}
+        ]);
+        let mut body = json!({"input":history, "tools":tools, "prompt_cache_key":"thread"});
+        prepare(&mut body)?;
+        assert!(body.get("tools").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[0]["tools"][0]["name"], "functions");
+        assert_eq!(input[0]["tools"][0]["tools"], tools);
+        assert_eq!(&input[1..], history.as_array().unwrap().as_slice());
         Ok(())
     }
 }

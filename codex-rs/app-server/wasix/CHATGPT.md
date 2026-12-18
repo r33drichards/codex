@@ -45,8 +45,8 @@ reader even without an SSE content type. API-key backends still support
 both JSON and SSE.
 
 The WASIX app exposes configured tools directly and offers [embedded
-QuickJS](QUICKJS.md) through `run_js`. Native Code Mode sessions with
-`exec` and `wait` remain unavailable.
+QuickJS](QUICKJS.md) through `run_js` and Code Mode sessions. Responses Lite
+includes the freeform `exec` tool and JSON `wait` function in the same namespace.
 
 ## Managed networks
 

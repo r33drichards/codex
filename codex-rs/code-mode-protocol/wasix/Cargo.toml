@@ -1,0 +1,22 @@
+[package]
+name = "codex-code-mode-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+workspace = "../../app-server/wasix"
+
+[lints]
+workspace = true
+
+[lib]
+path = "lib.rs"
+doctest = false
+test = false
+
+[dependencies]
+codex-protocol = { path = "../../protocol/wasix" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }

@@ -1,6 +1,7 @@
 // WASIX app-server protocol for remote tools and managed model turns.
 mod account;
 mod agents;
+mod code_mode;
 mod compact;
 mod events;
 mod extensions;

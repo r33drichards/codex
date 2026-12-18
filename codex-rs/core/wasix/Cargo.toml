@@ -24,7 +24,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 schemars = "0.8.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
 pretty_assertions = "1"

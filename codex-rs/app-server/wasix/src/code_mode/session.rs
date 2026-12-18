@@ -1,0 +1,357 @@
+//! Adapt an embedded engine's session handle to the native Codex traits.
+use super::{
+    draft::Draft,
+    host::{Host, Worker},
+};
+use crate::{quickjs, thread::CodeModeState};
+use codex_code_mode_protocol::{
+    CellId, CodeModeSession, CodeModeSessionDelegate, CodeModeSessionProvider,
+    CodeModeSessionProviderFuture, CodeModeSessionResultFuture, DEFAULT_EXEC_YIELD_TIME_MS,
+    ExecuteRequest, FunctionCallOutputContentItem, RuntimeResponse, StartedCell, TerminateRequest,
+    WaitOutcome, WaitRequest,
+};
+use mcp_js_runtime::{Config, Event, ExecutionRequest, ExecutionStatus, Observation, Runtime};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+pub(super) struct Provider(pub Arc<CodeModeState>);
+
+impl CodeModeSessionProvider for Provider {
+    fn create_session(&self) -> CodeModeSessionProviderFuture<'_> {
+        Box::pin(async {
+            let draft = Arc::new(Draft::new(self.0.snapshot())?);
+            let config = Config {
+                policy: Some(format!(
+                    r#"{}
+allow if {{ input.capability == "cancel_execution" }}"#,
+                    quickjs::POLICY
+                )),
+                init_script: Some(include_str!("tools.js").into()),
+                ..Config::default()
+            };
+            // QuickJS starts and initializes a dedicated thread synchronously.
+            let runtime = tokio::task::spawn_blocking(move || Runtime::quickjs(config))
+                .await
+                .map_err(|_| "Code Mode runtime initialization failed")?
+                .map_err(|_| "Unable to open the Code Mode session")?;
+            Ok(Arc::new(Adapter {
+                runtime,
+                draft,
+                active: Mutex::default(),
+                state: self.0.clone(),
+            }) as Arc<dyn CodeModeSession>)
+        })
+    }
+}
+
+struct Adapter {
+    runtime: Runtime,
+    draft: Arc<Draft>,
+    active: Mutex<HashMap<CellId, Worker>>,
+    state: Arc<CodeModeState>,
+}
+
+impl Adapter {
+    fn worker(&self, id: &CellId) -> Option<Worker> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    fn stop(&self) -> Result<Vec<Worker>, String> {
+        let workers = std::mem::take(&mut *self.active.lock().unwrap_or_else(|e| e.into_inner()));
+        let stopped = self.runtime.shutdown_executions();
+        for worker in workers.values() {
+            worker.stop.cancel();
+        }
+        stopped.map_err(|_| "Code Mode shutdown failed")?;
+        Ok(workers.into_values().collect())
+    }
+}
+
+async fn drain(worker: Worker) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(2), worker.closed.cancelled())
+        .await
+        .map_err(|_| "Code Mode worker did not stop".to_owned())
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        // Interrupt and disconnected turns bypass finish. Never publish their store.
+        let _ = self.stop();
+    }
+}
+
+impl CodeModeSession for Adapter {
+    fn execute<'a>(
+        &'a self,
+        request: ExecuteRequest,
+        delegate: Arc<dyn CodeModeSessionDelegate>,
+        preempt: Option<CancellationToken>,
+    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
+        Box::pin(async move {
+            let (code, large_seed) = seed(&self.draft, request.source)?;
+            let host = Arc::new(Host::new(
+                request.enabled_tools,
+                delegate,
+                self.draft.clone(),
+                large_seed,
+            )?);
+            let input = ExecutionRequest {
+                code,
+                call_id: request.tool_call_id,
+                host: Some(host.clone()),
+                heap_memory_max_mb: Some(16),
+                execution_timeout_secs: Some(30),
+                ..Default::default()
+            };
+            let id = CellId::new(
+                self.runtime
+                    .submit_execution_async(input)
+                    .await
+                    .map_err(|_| "Unable to start Code Mode cell")?,
+            );
+            host.started(id.clone());
+            let worker = host.worker.clone();
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, worker| !worker.closed.is_cancelled());
+            active.insert(id.clone(), worker.clone());
+            let ms = request.yield_time_ms.unwrap_or(DEFAULT_EXEC_YIELD_TIME_MS);
+            let runtime = self.runtime.clone();
+            Ok(StartedCell::from_future(id.clone(), async move {
+                Ok(observe(runtime, id, ms, preempt, Some(worker))
+                    .await?
+                    .into())
+            }))
+        })
+    }
+
+    fn wait<'a>(
+        &'a self,
+        request: WaitRequest,
+        preempt: Option<CancellationToken>,
+    ) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
+        Box::pin(observe(
+            self.runtime.clone(),
+            request.cell_id.clone(),
+            request.yield_time_ms,
+            preempt,
+            self.worker(&request.cell_id),
+        ))
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        request: TerminateRequest,
+    ) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
+        Box::pin(async move {
+            let id = request.cell_id;
+            let worker = self.worker(&id);
+            // Signal QuickJS before waking a blocked MCP callback. Cancellation
+            // leaves a final observation for the waiter, even for a live cell.
+            let cancelled = self.runtime.cancel_execution(id.as_str());
+            if let Some(worker) = worker {
+                worker.stop.cancel();
+                drain(worker).await?;
+            }
+            let runtime = self.runtime.clone();
+            let key = id.clone();
+            let observation = tokio::task::spawn_blocking(move || {
+                // A cell which finished just before cancel can have buffered
+                // yields. Consume them with its terminal result exactly once.
+                let mut output = Vec::new();
+                loop {
+                    let mut observed = runtime
+                        .wait_execution(key.as_str(), Duration::ZERO)
+                        .map_err(|_| "Code Mode observation failed")?;
+                    if cancelled.is_err() && observed.status != ExecutionStatus::Unknown {
+                        return Err("Code Mode cancellation failed");
+                    }
+                    output.append(&mut observed.output);
+                    if observed.status != ExecutionStatus::Yielded {
+                        observed.output = output;
+                        return Ok(observed);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "Code Mode observer stopped")??;
+            Ok(convert(id, observation))
+        })
+    }
+
+    fn shutdown(&self) -> CodeModeSessionResultFuture<'_, ()> {
+        Box::pin(async {
+            for worker in self.stop()? {
+                drain(worker).await?;
+            }
+            self.state.stage(self.draft.snapshot()?);
+            Ok(())
+        })
+    }
+}
+
+// Seed a fresh module from the current draft. Quote twice so that JSON is
+// data even if it contains quotes, executable text or a "__proto__" key.
+// Large maps can exceed the runtime's 256 KiB source limit once quoted.
+// Only those cells use a private, read-only host call for the same bytes.
+fn seed(draft: &Draft, source: String) -> Result<(String, Option<String>), String> {
+    let json = draft.snapshot()?.to_string();
+    let quoted = serde_json::to_string(&json).map_err(|_| "Invalid Code Mode state")?;
+    let line = format!("await globalThis.__codexSeed({quoted});\n");
+    if line.len() + source.len() <= 256 * 1024 {
+        Ok((line + source.as_str(), None))
+    } else {
+        Ok((
+            format!("await globalThis.__codexSeed();\n{source}"),
+            Some(json),
+        ))
+    }
+}
+
+// Observation is blocking. Its timeout and preemption leave guest work and
+// the original delegate alive, including any MCP request still in flight.
+async fn observe(
+    runtime: Runtime,
+    id: CellId,
+    ms: u64,
+    preempt: Option<CancellationToken>,
+    worker: Option<Worker>,
+) -> Result<WaitOutcome, String> {
+    let observer = runtime.clone();
+    let key = id.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        observer.wait_execution(key.as_str(), Duration::from_millis(ms.min(30_000)))
+    });
+    let result = if let Some(token) = preempt {
+        tokio::select! {
+            observed=&mut task => observed,
+            _=token.cancelled() => {
+                runtime.preempt_execution(id.as_str()).map_err(|_| "Unable to preempt execution")?;
+                task.await
+            }
+        }
+    } else {
+        task.await
+    };
+    let observed = result
+        .map_err(|_| "Code Mode observer stopped")?
+        .map_err(|_| "Code Mode observation failed")?;
+    // The runtime wakes terminal waiters just before releasing its host.
+    // Return the worker slot before the model can start another execution.
+    if observed.status != ExecutionStatus::Yielded
+        && let Some(worker) = worker
+    {
+        drain(worker).await?;
+    }
+    Ok(convert(id, observed))
+}
+
+fn convert(cell_id: CellId, observation: Observation) -> WaitOutcome {
+    let content_items = observation
+        .output
+        .into_iter()
+        .filter_map(|event| {
+            // Only explicitly tagged progress can fall back to buffered output.
+            // A cancellation racing with a write must never reveal the draft.
+            let text = match event {
+                Event::Text(text) => text,
+                Event::Notify(text) => text.strip_prefix("notify:")?.to_owned(),
+            };
+            Some(FunctionCallOutputContentItem::InputText { text })
+        })
+        .collect();
+    let response = match observation.status {
+        ExecutionStatus::Yielded => RuntimeResponse::Yielded {
+            cell_id,
+            content_items,
+            code_mode_host_duration: None,
+        },
+        ExecutionStatus::Terminated => RuntimeResponse::Terminated {
+            cell_id,
+            content_items,
+            code_mode_host_duration: None,
+        },
+        status => RuntimeResponse::Result {
+            cell_id,
+            content_items,
+            error_text: match status {
+                ExecutionStatus::Unknown => Some("Unknown or closed cell".into()),
+                ExecutionStatus::Failed => Some(
+                    observation
+                        .error
+                        .unwrap_or_else(|| "Execution failed".into()),
+                ),
+                _ => None,
+            },
+            result_buffered_for: Duration::ZERO,
+            code_mode_host_duration: None,
+        },
+    };
+    if observation.status == ExecutionStatus::Unknown {
+        WaitOutcome::MissingCell(response)
+    } else {
+        WaitOutcome::LiveCell(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
+
+    #[tokio::test]
+    async fn preempt_keeps_the_cell_alive_and_termination_closes_it_once() -> Result<(), String> {
+        let state = Arc::new(CodeModeState::default());
+        let session = Provider(state.clone()).create_session().await?;
+        let preempt = CancellationToken::new();
+        let request = ExecuteRequest {
+            tool_call_id: "call".into(),
+            enabled_tools: vec![],
+            source: "store('started', true); while (true) {}".into(),
+            yield_time_ms: Some(10_000),
+            max_output_tokens: None,
+        };
+        let cell = session
+            .execute(
+                request,
+                Arc::new(NoopCodeModeSessionDelegate),
+                Some(preempt.clone()),
+            )
+            .await?;
+        let id = cell.cell_id.clone();
+        let observation = tokio::spawn(cell.initial_response());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        preempt.cancel();
+        let yielded = tokio::time::timeout(Duration::from_secs(2), observation)
+            .await
+            .expect("preempt must wake the observer")
+            .expect("observer task")?;
+        assert!(matches!(yielded, RuntimeResponse::Yielded {cell_id, ..} if cell_id==id));
+        assert!(matches!(
+            session.terminate(id.clone().into()).await?,
+            WaitOutcome::LiveCell(RuntimeResponse::Terminated { .. })
+        ));
+        assert!(matches!(
+            session
+                .wait(
+                    WaitRequest {
+                        cell_id: id,
+                        yield_time_ms: 0,
+                        max_output_tokens: None
+                    },
+                    None
+                )
+                .await?,
+            WaitOutcome::MissingCell(_)
+        ));
+        session.shutdown().await?;
+        Ok(())
+    }
+}

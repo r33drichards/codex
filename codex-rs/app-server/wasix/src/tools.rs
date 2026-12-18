@@ -1,5 +1,8 @@
 //! One bounded tool set per parent turn. Child turns get the MCP catalog only.
-use crate::{agents::Agents, extensions, mcp::Mcp, model::Provider, quickjs, thread::Thread};
+use crate::{
+    agents::Agents, code_mode::CodeMode, extensions, mcp::Mcp, model::Provider, quickjs,
+    thread::Thread,
+};
 use anyhow::{Result, ensure};
 use codex_core::{NestedTools, RemoteTools};
 use codex_protocol::ThreadId;
@@ -9,6 +12,7 @@ pub struct Tools<'a> {
     parent: ThreadId,
     remote: &'a mut Mcp,
     agents: Agents,
+    code_mode: CodeMode,
 }
 
 impl<'a> Tools<'a> {
@@ -16,6 +20,7 @@ impl<'a> Tools<'a> {
         Self {
             parent: thread.core.id,
             remote,
+            code_mode: CodeMode::new(thread.begin_code_mode()),
             agents: Agents::new(provider, &thread.core.hooks),
         }
     }
@@ -29,7 +34,14 @@ impl RemoteTools for Tools<'_> {
         if quickjs::enabled() {
             definitions.push(quickjs::definition());
         }
+        if quickjs::cells_enabled() {
+            definitions.extend(CodeMode::definitions());
+        }
         definitions
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        self.code_mode.finish().await
     }
 
     fn server(&self, name: &str) -> Option<&str> {
@@ -64,10 +76,17 @@ impl RemoteTools for Tools<'_> {
 
     async fn call_host(
         &mut self,
+        call_id: &str,
         name: &str,
         args: Value,
-        nested: &mut NestedTools<'_>,
+        nested: &mut NestedTools,
     ) -> Result<Value> {
+        if CodeMode::handles(name) && quickjs::cells_enabled() {
+            return self
+                .code_mode
+                .call(call_id, name, args, self.remote, nested)
+                .await;
+        }
         if name == quickjs::TOOL && quickjs::enabled() {
             return quickjs::execute(args, self.remote, nested).await;
         }
@@ -92,5 +111,6 @@ impl RemoteTools for Tools<'_> {
 
 fn dynamic_tool(name: &str) -> bool {
     (name == quickjs::TOOL && quickjs::enabled())
+        || (CodeMode::handles(name) && quickjs::cells_enabled())
         || (name == extensions::TOOL && extensions::enabled())
 }

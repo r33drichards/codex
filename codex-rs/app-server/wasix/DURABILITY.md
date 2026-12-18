@@ -12,6 +12,13 @@ the store. Treat stored conversations and tool output as sensitive. Anyone
 with the app's bearer token can act as the same client. Thread IDs do not
 provide tenant isolation.
 
+[Code Mode](QUICKJS.md) stores changed JSON snapshots alongside the turn
+on this volume. The snapshot is private to the thread and counts toward
+its storage budget. It is not sent to the model or returned by `thread/resume`.
+A script can explicitly read and print these values. New releases read
+older records. Older binaries cannot replay records containing Code Mode
+calls or snapshots. Back up the volume before rolling back.
+
 ## Automated persistence test
 
 The [release workflow](README.md#automatic-deployment) uses

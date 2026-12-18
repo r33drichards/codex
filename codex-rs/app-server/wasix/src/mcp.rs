@@ -3,6 +3,10 @@ use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value as V, json};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::task::JoinSet;
 
 mod config;
@@ -130,7 +134,7 @@ fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) 
 struct Connection {
     server: EventServer,
     events: bool,
-    seq: u64,
+    seq: AtomicU64,
     tools: Map<String, V>,
 }
 
@@ -143,7 +147,7 @@ impl Connection {
         let mut connection = Self {
             server,
             events,
-            seq: 2,
+            seq: AtomicU64::new(2),
             tools: Map::new(),
         };
         if allow.is_empty() {
@@ -169,15 +173,18 @@ impl Connection {
         bail!("too many MCP pages")
     }
 
-    async fn rpc(&mut self, method: &str, params: V) -> Result<V> {
-        self.seq += 1;
-        self.server.rpc(self.seq, method, params).await
+    async fn rpc(&self, method: &str, params: V) -> Result<V> {
+        // Only initialize mutates session metadata. After the handshake,
+        // concurrent cells use the same client, session and request ID source.
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.server.clone().rpc(id, method, params).await
     }
 }
 
+#[derive(Clone)]
 pub struct Mcp {
-    servers: BTreeMap<String, Connection>,
-    model_to_raw: BTreeMap<String, Binding>,
+    servers: Arc<BTreeMap<String, Connection>>,
+    model_to_raw: Arc<BTreeMap<String, Binding>>,
 }
 
 // App-only tools must never be reachable through either model interface.
@@ -222,8 +229,8 @@ impl Mcp {
         // Filter after normalization to keep existing collision suffixes stable.
         model_to_raw.retain(|_, (server, raw)| model_visible(&servers[server].tools[raw]));
         Ok(Self {
-            servers,
-            model_to_raw,
+            servers: Arc::new(servers),
+            model_to_raw: Arc::new(model_to_raw),
         })
     }
 
@@ -272,7 +279,7 @@ impl Mcp {
             self.has_tool(server, raw) && args.is_object(),
             "tool unavailable or invalid arguments"
         );
-        let connection = self.servers.get_mut(server).context("unknown MCP server")?;
+        let connection = self.servers.get(server).context("unknown MCP server")?;
         connection
             .rpc("tools/call", json!({"name":raw,"arguments":args}))
             .await
