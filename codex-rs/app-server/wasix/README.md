@@ -23,7 +23,7 @@ Configure [remote MCP servers](MULTI_MCP.md) to add tools and
   `codex-core`, `codex-api` and `codex-protocol`. The WASIX app has its own lockfile.
 - The [feature table](FEATURES.md) compares the WebSocket adapter with the
   native App Server. WASIX omits the terminal, local command and file tools,
-  stdio MCP and MCP OAuth. The host can run
+  and stdio MCP. See [OAuth and resources](MULTI_MCP.md#oauth-and-resources). The host can run
   [in-process Codex hooks](#in-process-hooks) and optionally
   [persist threads on a Wasmer volume](DURABILITY.md) and
   [schedule native heartbeats](HEARTBEATS.md).
@@ -49,7 +49,7 @@ python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in quickjs code_mode multi_mcp events compact agents extensions multimodal persistent recovery; do
+for suite in quickjs code_mode multi_mcp events compact agents workflows extensions multimodal persistent recovery; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -104,6 +104,7 @@ and choose one authentication method.
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_AUTO_COMPACT_BYTES | [Context compaction](COMPACTION.md) threshold in bytes. Defaults to 1048576. Zero disables automatic compaction |
 | CODEX_SUBAGENTS | Set to `1` to enable [turn-scoped child agents](AGENTS_WASIX.md) |
+| CODEX_PERSISTENT_SUBAGENTS | Set to `1` with `CODEX_SUBAGENTS=1` and a private volume to [resume child agents](AGENTS_WASIX.md#durable-children) |
 | CODEX_EXTENSIONS_DIR | Trusted, operator-mounted directory for [skills and plugins](EXTENSIONS.md) |
 | CODEX_CHATGPT_HTTPS_PROXY | Optional [dedicated ChatGPT HTTPS proxy](CHATGPT.md#managed-networks) |
 | CODEX_CHATGPT_PROXY_CA_PEM | Optional trusted proxy root for the dedicated ChatGPT client |
@@ -190,10 +191,19 @@ its expected arguments.
 Each socket owns one thread at a time. A text turn emits `turn/started`,
 `item/started`, optional `item/agentMessage/delta`, `item/completed` and
 `turn/completed`. The same MCP allowlist applies to direct and model calls.
+To steer a running interactive turn on the same WebSocket, supply the exact
+active ID. Accepted input enters the next model request after the current
+sample and its tools finish. The turn keeps its ID. The server admits up
+to eight steering requests per turn, each at most 256 KiB.
+
+```jsonl
+{"id":6,"method":"turn/steer","params":{"threadId":"THREAD_ID","expectedTurnId":"TURN_ID","input":[{"type":"text","text":"Focus on tests first."}]}}
+```
+
 To interrupt a turn, use the ID returned by `turn/start` on the same socket.
 
 ```jsonl
-{"id":6,"method":"turn/interrupt","params":{"threadId":"THREAD_ID","turnId":"TURN_ID"}}
+{"id":7,"method":"turn/interrupt","params":{"threadId":"THREAD_ID","turnId":"TURN_ID"}}
 ```
 
 The runtime waits for a successful model completion before dispatching
@@ -236,7 +246,8 @@ and the public turn. Thread records exclude transport credentials. ChatGPT
 mode stores the encrypted account record separately on the same volume.
 Prompts and tool content may themselves contain secrets. There is no
 automatic pruning.
-Each thread is limited to 1,024 committed turns, 32,768 model items and
+See [thread management](DURABILITY.md#managing-durable-threads) for search, forks, archive and rollback.
+Each thread is limited to 1,024 revisions, 32,768 model items and
 16 MiB of turn records in addition to the model request limit above.
 A storage error or a conflicting revision fails the turn before local
 history advances. Reconnect and resume to read the latest committed state.

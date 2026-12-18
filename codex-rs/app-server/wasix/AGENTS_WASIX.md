@@ -23,11 +23,26 @@ if independent writes could conflict.
 
 Wait for remaining children by passing only their IDs. After a follow-up,
 wait reports the latest submission. A completed status carries the child's
-final answer. Intermediate responses and MCP calls stay in child memory.
+final answer. Intermediate responses and MCP calls stay in the child history.
 Delegated messages and results can appear in the parent's saved model
 history, and a completed wait item can include the final answer.
 
-## Limits and lifetime
+## Durable children
+
+Set `CODEX_PERSISTENT_SUBAGENTS=1` alongside `CODEX_SUBAGENTS=1` and
+`CODEX_STATE_DIR`. A durable parent keeps live workers between successful
+turns on the same connection. Each submission can run for up to 15 minutes.
+Use `close_agent` to release slots. The child history remains on the private
+volume under its parent's ID.
+
+After reconnecting, resume the parent. Its model can call `list_agents`
+with an empty object for up to 256 child IDs, then `resume_agent` with
+`{"target":"CHILD_ID"}` and `send_input` for follow-up work. Only committed
+submissions survive process loss. In-flight operations and queued messages
+are never replayed automatically. Check external effects before retrying.
+Forking the parent does not give the copy access to its children.
+
+## Default limits and lifetime
 
 - A parent turn can own four children at once and submit eight messages
   including initial tasks. Each WASIX process allows eight live children.
@@ -35,8 +50,7 @@ history, and a completed wait item can include the final answer.
   submission times out after 120 seconds. A wait accepts 1 to 60,000
   milliseconds and defaults to 30,000.
 - Children receive only the remote MCP catalog. Context forking, child
-  model selection, nested delegation and restoring a child on another
-  turn are unsupported.
+  model selection and nested delegation are unsupported.
 - Child sessions end with the parent turn, including on disconnect or
   interruption. Closing or interrupting a child cannot undo an external
   tool request that already reached the server.

@@ -30,6 +30,10 @@ pub struct Store {
 #[derive(Default)]
 pub struct Snapshot {
     pub revision: usize,
+    pub archived: bool,
+    pub receipts: Vec<Value>,
+    // Physical revision and active model item count for each retained turn.
+    retained: Vec<(usize, usize)>,
     pub created_at: Option<u64>,
     pub history: Vec<ResponseItem>,
     pub turns: Vec<Value>,
@@ -181,11 +185,29 @@ impl Store {
             effort,
             ..Snapshot::default()
         };
+        let mut live: Vec<Delta> = Vec::new();
         let mut progress = (0, 0);
         for revision in 1..=latest {
             let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
             ensure!(delta.before == progress, "inconsistent thread history");
             progress = delta.after;
+            if let Some(keep) = delta.turn["retain"].as_u64() {
+                ensure!(keep <= live.len() as u64, "invalid rollback");
+                live.truncate(keep as usize);
+                snapshot.retained.truncate(keep as usize);
+                ensure!(
+                    progress.1 == live.last().map_or(0, |d| d.after.1),
+                    "bad checkpoint"
+                );
+                snapshot.archived = delta.turn["archive"].as_bool().context("archive flag")?;
+            } else {
+                ensure!(!snapshot.archived, "archived thread");
+                snapshot.receipts.push(delta.turn["id"].clone());
+                snapshot.retained.push((revision, progress.1));
+                live.push(delta);
+            }
+        }
+        for delta in live {
             snapshot.effort = delta.effort.or(snapshot.effort);
             if delta.code_mode.is_some() {
                 snapshot.code_mode = delta.code_mode;
@@ -201,6 +223,74 @@ impl Store {
         }
         snapshot.revision = latest;
         Ok(snapshot)
+    }
+
+    // Replay only retained deltas when branching. Publish the entire new
+    // directory at once so an interrupted fork never becomes visible.
+    pub fn change(
+        &self,
+        id: ThreadId,
+        snapshot: &Snapshot,
+        keep: usize,
+        archive: bool,
+        fork: bool,
+    ) -> Result<ThreadId> {
+        ensure!(keep <= snapshot.turns.len(), "invalid boundary");
+        let (path, ThreadHeader(_, _, initial_effort)) = self.thread_path(id)?;
+        let revisions = &snapshot.retained[..keep];
+        if !fork {
+            let active = revisions.last().map_or(0, |r| r.1);
+            let control = serde_json::json!({"id":ThreadId::new(),"retain":keep,"active":active,"archive":archive});
+            self.append(id, snapshot.revision, &[], &control)?;
+            return Ok(id);
+        }
+        let target = ThreadId::new();
+        let stage = Store {
+            root: self.root.join(format!(".fork-{target}")),
+        };
+        fs::create_dir(&stage.root)?;
+        let result = (|| -> Result<()> {
+            stage.create_with_effort(target, initial_effort)?;
+            for (index, (revision, _)) in revisions.iter().copied().enumerate() {
+                let d = read_delta(&path, id, revision, MAX_BYTES)?;
+                stage.append_with_state(
+                    target,
+                    index,
+                    &d.items,
+                    &d.turn,
+                    d.code_mode.as_ref(),
+                    d.effort,
+                )?;
+            }
+            fs::rename(
+                stage.root.join(target.to_string()),
+                self.root.join(target.to_string()),
+            )?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&stage.root);
+        result?;
+        Ok(target)
+    }
+
+    pub fn ids(&self) -> Result<Vec<ThreadId>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if let Some(name) = name.to_str()
+                && let Ok(id) = ThreadId::from_string(name)
+                && name == id.to_string()
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn child_store(&self, parent: ThreadId) -> Result<Self> {
+        let root = self.root.join("children").join(parent.to_string());
+        fs::create_dir_all(&root)?;
+        Self::new(root)
     }
 
     pub fn append(
@@ -231,6 +321,10 @@ impl Store {
             (0, 0)
         } else {
             let prior = read_delta(&path, id, expected_revision, MAX_BYTES)?;
+            ensure!(
+                prior.turn["archive"] != true || turn["archive"] == false,
+                "archived thread"
+            );
             ensure!(turn["id"] != prior.turn["id"], "repeated turn ID");
             prior.after
         };
@@ -282,6 +376,20 @@ impl Store {
         let header: ThreadHeader = serde_json::from_slice(&read_record(&path, 96)?)?;
         ensure!(header.0 == id.to_string(), "wrong thread header");
         Ok((path, header))
+    }
+
+    // A stale interactive client may have missed a revert or archive.
+    // Never sample with the superseded context in that case.
+    pub fn check_controls(&self, id: ThreadId, revision: usize) -> Result<()> {
+        let path = self.root.join(id.to_string());
+        for next in revision + 1..=MAX_TURNS {
+            if !path.join(next.to_string()).try_exists()? {
+                break;
+            }
+            let delta = read_delta(&path, id, next, MAX_BYTES)?;
+            ensure!(delta.turn.get("retain").is_none(), "thread changed");
+        }
+        Ok(())
     }
 
     // Don't run unattended tools against a snapshot already known to be stale
@@ -404,7 +512,9 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         "unexpected compaction state"
     );
     // Compaction frees active model items, never immutable volume bytes.
-    let active = if is_compaction(&turn) {
+    let active = if turn.get("retain").is_some() {
+        turn["active"].as_u64().context("missing active count")? as usize
+    } else if is_compaction(&turn) {
         items.len()
     } else {
         before.1 + items.len()
@@ -458,6 +568,18 @@ fn is_compaction(turn: &Value) -> bool {
 }
 
 fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Result<()> {
+    if turn.get("retain").is_some() {
+        ensure!(
+            items.is_empty()
+                && turn["retain"].is_u64()
+                && turn["archive"].is_boolean()
+                && turn["active"]
+                    .as_u64()
+                    .is_some_and(|n| n <= MAX_ITEMS as u64),
+            "invalid thread control"
+        );
+        return Ok(());
+    }
     let raw = turn["id"].as_str().context("missing turn ID")?;
     ensure!(
         uuid::Uuid::parse_str(raw)?.to_string() == raw && turn["status"] == "completed",
@@ -513,6 +635,7 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
     for item in &items[1..] {
         match item {
             ResponseItem::Message { role, .. } if role == "assistant" => assistant = true,
+            ResponseItem::Message { role, .. } if role == "user" => assistant = false,
             ResponseItem::Reasoning { .. } => {}
             ResponseItem::FunctionCall { call_id, .. } => {
                 ensure!(
@@ -607,6 +730,41 @@ pub(crate) mod tests {
             Ok(())
         }
         clean(&dir).context("test volume cleanup")
+    }
+
+    #[test]
+    fn control_revisions_preserve_receipts_and_restore_private_state() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let prior = json!({"counter":1});
+            store.append_with_state(id, 0, &messages()?, &completed(1), Some(&prior), None)?;
+            store.append_with_state(
+                id,
+                1,
+                &messages()?,
+                &completed(2),
+                Some(&json!({"counter":2})),
+                None,
+            )?;
+            let source = store.load(id)?;
+            store.change(id, &source, 1, false, false)?;
+            assert!(store.change(id, &source, 0, false, false).is_err());
+            let restored = store.load(id)?;
+            assert_eq!(restored.history.len(), 2);
+            assert_eq!(restored.code_mode.as_ref(), Some(&prior));
+            assert_eq!(restored.receipts.len(), 2);
+            store.append(id, restored.revision, &messages()?, &completed(3))?;
+            let branch = store.change(id, &store.load(id)?, 2, false, true)?;
+            let copy = store.load(branch)?;
+            assert_eq!(copy.turns, vec![completed(1), completed(3)]);
+            assert_eq!(copy.code_mode, Some(prior));
+            store.change(id, &store.load(id)?, 0, false, false)?;
+            let empty = store.load(id)?;
+            assert!(
+                empty.turns.is_empty() && empty.history.is_empty() && empty.code_mode.is_none()
+            );
+            Ok(())
+        })
     }
 
     #[test]

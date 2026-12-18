@@ -330,9 +330,9 @@ fn reconcile(
     }
     let snapshot = store.load(id)?;
     if snapshot
-        .turns
+        .receipts
         .iter()
-        .any(|turn| turn["id"] == entry.turn_id)
+        .any(|turn| turn == entry.turn_id.as_str())
     {
         journal.clear()?;
         return Ok(None);

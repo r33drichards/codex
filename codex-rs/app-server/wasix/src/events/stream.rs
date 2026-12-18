@@ -87,7 +87,8 @@ impl Listener {
         let mut params = self.params.clone();
         let request = self
             .server
-            .prepare(&mut params, "events/stream")?
+            .prepare(&mut params, "events/stream")
+            .await?
             .header("Accept", "application/json, text/event-stream")
             .timeout(Duration::from_secs(3600))
             .json(&json!({"jsonrpc":"2.0","id":id,"method":"events/stream","params":params}));
@@ -202,10 +203,11 @@ impl Drop for Cancel {
             return;
         };
         let mut params = json!({"requestId":id,"reason":"event subscription closed"});
-        let Ok(request) = self.server.prepare(&mut params, "notifications/cancelled") else {
-            return;
-        };
+        let server = self.server.clone();
         tokio::spawn(async move {
+            let Ok(request) = server.prepare(&mut params, "notifications/cancelled").await else {
+                return;
+            };
             let _permit = permit;
             let _ = request
                 .header("Accept", "application/json, text/event-stream")

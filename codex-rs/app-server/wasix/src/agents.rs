@@ -1,8 +1,13 @@
-//! Model-driven collaboration. A parent turn owns all child IDs and mailboxes.
+//! Model-driven collaboration. Durable parents can retain child mailboxes across turns.
 //! Children run the same turn engine with a fresh allowlisted MCP client only.
-use crate::{mcp::Mcp, model::Provider, recovery::Guard};
+use crate::recovery::Guard;
+use crate::{mcp::Mcp, model::Provider};
+use crate::{
+    storage::{Snapshot, Store},
+    thread::Thread,
+};
 use anyhow::{Context, Result, bail, ensure};
-use codex_core::{CodexThread, ModelClient};
+use codex_core::ModelClient;
 use codex_hooks::Hooks;
 use codex_protocol::{ThreadId, protocol::AgentStatus};
 use serde::Deserialize;
@@ -18,7 +23,11 @@ const MAX_MESSAGES: usize = 8;
 const MAX_BYTES: usize = 16 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(8);
 
+#[derive(Clone, Default)]
+pub(crate) struct Parked(Arc<std::sync::Mutex<Option<(BTreeMap<String, Child>, Arc<Notify>)>>>);
+
 pub struct Agents {
+    parent: Option<(Store, ThreadId, Parked)>,
     enabled: bool,
     provider: Provider,
     hooks: Hooks,
@@ -30,25 +39,50 @@ pub struct Agents {
 }
 
 impl Agents {
-    pub fn new(provider: &Provider, hooks: &Hooks, guard: Option<Guard>) -> Self {
+    pub fn new(provider: &Provider, thread: &Thread, guard: Option<Guard>) -> Self {
+        let parent = thread
+            .store
+            .clone()
+            .filter(|_| env::var("CODEX_PERSISTENT_SUBAGENTS").as_deref() == Ok("1"))
+            .map(|store| (store, thread.core.id, thread.children.clone()));
+        let (children, changed) = parent
+            .as_ref()
+            .and_then(|(_, _, p)| p.0.lock().unwrap_or_else(|e| e.into_inner()).take())
+            .unwrap_or_default();
         Self {
             enabled: env::var("CODEX_SUBAGENTS").as_deref() == Ok("1"),
             provider: provider.clone(),
-            hooks: hooks.clone(),
+            hooks: thread.core.hooks.clone(),
             guard,
-            children: BTreeMap::new(),
+            parent,
+            children,
             spawned: None,
             messages: 0,
-            changed: Arc::new(Notify::new()),
+            changed,
         }
+    }
+
+    pub fn park(&mut self) {
+        if let Some((_, _, p)) = &self.parent {
+            *p.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((std::mem::take(&mut self.children), self.changed.clone()));
+        }
+    }
+
+    fn store(&self) -> Result<Option<Store>> {
+        self.parent
+            .as_ref()
+            .map(|(s, id, _)| s.child_store(*id))
+            .transpose()
     }
 
     pub fn handles(&self, name: &str) -> bool {
         self.enabled
-            && matches!(
-                name,
-                "spawn_agent" | "wait_agent" | "send_input" | "close_agent"
-            )
+            && ((self.parent.is_some() && matches!(name, "resume_agent" | "list_agents"))
+                || matches!(
+                    name,
+                    "spawn_agent" | "wait_agent" | "send_input" | "close_agent"
+                ))
     }
 
     /// A completed child still owns a mailbox and history until explicitly closed.
@@ -81,7 +115,7 @@ impl Agents {
                 "type":"object","properties":properties,"required":required,"additionalProperties":false
             }})
         };
-        vec![
+        let mut tools = vec![
             tool(
                 "spawn_agent",
                 "Delegate a task to an isolated child with the same remote tools. It only sees your message. Up to four concurrent children and eight total submissions per turn. Wait for results before finishing the turn.",
@@ -107,12 +141,50 @@ impl Agents {
                 json!({"target":target}),
                 &["target"],
             ),
-        ]
+        ];
+        if self.parent.is_some() {
+            tools[0]["description"] = json!(
+                "Delegate to an isolated child. Live children continue between turns on this socket. Use list_agents and resume_agent after reconnect. Close idle children to free slots."
+            );
+            tools.push(tool(
+                "list_agents",
+                "List durable child IDs owned by this parent, including closed children.",
+                json!({}),
+                &[],
+            ));
+            tools.push(tool("resume_agent","Restore a child by target ID with its committed context. Use send_input to continue.",json!({"target":target}),&["target"]));
+        }
+        tools
     }
 
     pub async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
         ensure!(self.handles(name), "unavailable agent tool");
         match name {
+            "list_agents" => {
+                let mut ids = self.store()?.context("children disabled")?.ids()?;
+                ids.sort_by_key(|id| std::cmp::Reverse(id.to_string()));
+                ids.truncate(256);
+                Ok(json!({"agent_ids":ids}))
+            }
+            "resume_agent" => {
+                let Close { target } = serde_json::from_value(arguments)?;
+                let id = ThreadId::from_string(&target)?;
+                ensure!(id.to_string() == target, "invalid ID");
+                if !self.children.contains_key(&target) {
+                    ensure!(self.children.len() < MAX_CHILDREN, "too many children");
+                    let child = Child::start(
+                        id,
+                        &self.provider,
+                        self.hooks.clone(),
+                        self.changed.clone(),
+                        self.store()?,
+                        true,
+                    )
+                    .await?;
+                    self.children.insert(target.clone(), child);
+                }
+                Ok(json!({"agent_id":target,"status":self.children[&target].status()}))
+            }
             "spawn_agent" => {
                 let Spawn { message } = serde_json::from_value(arguments)?;
                 self.check_message(&message)?;
@@ -123,10 +195,11 @@ impl Agents {
                     &self.provider,
                     self.hooks.clone(),
                     self.changed.clone(),
-                    self.guard.clone(),
+                    self.store()?,
+                    false,
                 )
                 .await?;
-                child.submit(message, false)?;
+                child.submit(message, false, self.guard.clone())?;
                 let key = id.to_string();
                 self.children.insert(key.clone(), child);
                 self.spawned = Some(key.clone());
@@ -141,7 +214,7 @@ impl Agents {
                 } = serde_json::from_value(arguments)?;
                 self.check_message(&message)?;
                 let child = self.children.get_mut(&target).context("unknown child")?;
-                let id = child.submit(message, interrupt)?;
+                let id = child.submit(message, interrupt, self.guard.clone())?;
                 self.messages += 1;
                 Ok(json!({"submission_id":id}))
             }
@@ -233,6 +306,13 @@ impl Agents {
             }
         };
         let tool = match name {
+            "list_agents" => "listAgents",
+            "resume_agent" => {
+                if let Some(id) = args["target"].as_str() {
+                    add(id);
+                }
+                "resumeAgent"
+            }
             "spawn_agent" => {
                 if done == Some(true)
                     && let Some(id) = &self.spawned
@@ -301,6 +381,7 @@ struct Close {
 }
 
 struct Submission {
+    guard: Option<Guard>,
     id: Uuid,
     epoch: usize,
     message: String,
@@ -320,20 +401,40 @@ impl Child {
         provider: &Provider,
         hooks: Hooks,
         changed: Arc<Notify>,
-        guard: Option<Guard>,
+        store: Option<Store>,
+        resume: bool,
     ) -> Result<Self> {
         let slot = SLOTS.try_acquire()?;
         let model = provider.client().await?;
         let client = provider.http.clone();
         let (queue, mut jobs) = mpsc::channel::<Submission>(MAX_MESSAGES);
         let (epoch, mut cancel) = watch::channel(0);
-        let (report, progress) = watch::channel((Uuid::nil(), AgentStatus::PendingInit));
+        let snapshot = if resume {
+            store.as_ref().context("missing volume")?.load(id)?
+        } else {
+            if let Some(s) = &store {
+                s.create_with_effort(id, None)?;
+            }
+            Snapshot::default()
+        };
+        let initial = if resume {
+            snapshot
+                .turns
+                .last()
+                .and_then(|v| v["answer"].as_str())
+                .map_or(AgentStatus::Interrupted, |text| {
+                    AgentStatus::Completed(Some(text.to_owned()))
+                })
+        } else {
+            AgentStatus::PendingInit
+        };
+        let persistent = store.is_some();
+        let (report, progress) = watch::channel((Uuid::nil(), initial));
         let task = tokio::spawn(async move {
             let _slot = slot;
             let session = hooks.lifecycle.session(id, &model.model);
-            if session.start(false).await.is_ok() {
-                let mut thread = CodexThread::new(id, Vec::new(), hooks.clone());
-                thread.set_operator_instructions(crate::thread::operator_instructions());
+            if session.start(resume).await.is_ok() {
+                let mut thread = Thread::child(id, store, snapshot, hooks.clone());
                 let mut remote = None;
                 while let Some(job) = jobs.recv().await {
                     if job.epoch != *cancel.borrow_and_update() {
@@ -341,11 +442,13 @@ impl Child {
                     }
                     let turn = job.id.to_string();
                     let running = async {
+                        thread.check_writable()?;
                         if remote.is_none() {
-                            let mut child_remote = Mcp::open(client.clone()).await?;
-                            child_remote.set_guard(guard.clone());
+                            let child_remote = Mcp::open(client.clone()).await?;
+
                             remote = Some(child_remote);
                         }
+                        remote.as_mut().context("no client")?.set_guard(job.guard);
                         run(
                             &mut thread,
                             &model,
@@ -364,7 +467,7 @@ impl Child {
                             if stop.is_err() { break; }
                             continue;
                         }
-                        result = timeout(Duration::from_secs(120), running) => result,
+                        result = timeout(Duration::from_secs(if persistent {900}else{120}), running) => result,
                     };
                     let status = match result {
                         Ok(Ok(answer)) => AgentStatus::Completed(Some(answer)),
@@ -391,7 +494,7 @@ impl Child {
         })
     }
 
-    fn submit(&mut self, message: String, interrupt: bool) -> Result<Uuid> {
+    fn submit(&mut self, message: String, interrupt: bool, guard: Option<Guard>) -> Result<Uuid> {
         let slot = self.queue.try_reserve()?;
         let mut epoch = *self.epoch.borrow();
         if interrupt {
@@ -400,6 +503,7 @@ impl Child {
         }
         self.latest = Uuid::new_v4();
         slot.send(Submission {
+            guard,
             id: self.latest,
             epoch,
             message,
@@ -427,14 +531,17 @@ impl Child {
 }
 
 async fn run(
-    thread: &mut CodexThread,
+    thread: &mut Thread,
     model: &ModelClient,
     remote: &mut Mcp,
     turn: &str,
     message: String,
 ) -> Result<String> {
     let (tx, mut rx) = mpsc::channel(16);
-    let running = thread.stage_turn(turn, model, remote, vec![message], tx);
+    let started = crate::millis() / 1000;
+    let running = thread
+        .core
+        .stage_turn(turn, model, remote, vec![message], tx);
     // The parent receives only the final answer. Keep draining intermediate
     // events so the child cannot stall a streaming turn on a full channel.
     let (staged, ()) = tokio::join!(running, async { while rx.recv().await.is_some() {} });
@@ -442,7 +549,9 @@ async fn run(
     let answer = staged.answer();
     ensure!(answer.len() <= MAX_BYTES, "child answer too long");
     let answer = answer.to_owned();
-    thread.commit(staged).await?;
+    let completed = json!({"id":turn,"status":"completed","startedAt":started,"completedAt":crate::millis()/1000,
+        "answer":answer,"items":[{"type":"agentMessage","id":format!("answer-{turn}"),"text":answer}]});
+    thread.commit(staged, &completed).await?;
     Ok(answer)
 }
 
@@ -457,7 +566,8 @@ mod tests {
             account: None,
             model: "fixture".into(),
         };
-        let mut agents = Agents::new(&provider, &Hooks::default(), None);
+        let thread = Thread::child(ThreadId::new(), None, Snapshot::default(), Hooks::default());
+        let mut agents = Agents::new(&provider, &thread, None);
         assert!(agents.can_checkpoint());
         assert!(agents.restore_submissions(MAX_MESSAGES + 1).is_err());
         agents.restore_submissions(MAX_MESSAGES)?;

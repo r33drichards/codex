@@ -28,6 +28,8 @@ struct CompletedStep {
     // FunctionCallOutputPayload omits this internal field on the wire.
     success: Vec<Option<bool>>,
     notifications: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steering: Vec<ResponseItem>,
 }
 
 impl TurnProgress {
@@ -37,6 +39,7 @@ impl TurnProgress {
                 .iter()
                 .chain(&step.answers)
                 .chain(&step.notifications)
+                .chain(&step.steering)
         })
     }
 
@@ -45,7 +48,17 @@ impl TurnProgress {
             history.extend(step.model);
             history.extend(step.answers);
             history.extend(step.notifications);
+            history.extend(step.steering);
         }
+    }
+
+    pub(super) fn steer(&mut self, item: ResponseItem) -> Result<()> {
+        self.steps
+            .last_mut()
+            .context("steering before initial sample")?
+            .steering
+            .push(item);
+        Ok(())
     }
 
     pub(super) fn record(&mut self, model: Vec<ResponseItem>, answers: Vec<ResponseItem>) {
@@ -62,6 +75,7 @@ impl TurnProgress {
             answers,
             success,
             notifications: vec![],
+            steering: vec![],
         });
     }
 
@@ -106,6 +120,12 @@ impl TurnProgress {
         let mut count = 0;
         let mut bytes = 0;
         for step in &mut self.steps {
+            ensure!(
+                step.steering
+                    .iter()
+                    .all(|item| matches!(item,ResponseItem::Message{role,..} if role=="user")),
+                "invalid checkpoint steering"
+            );
             ensure!(
                 step.answers.len() <= MAX_TOOL_CALLS_PER_STEP
                     && step.answers.len() == step.success.len(),

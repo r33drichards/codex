@@ -139,8 +139,14 @@ pub async fn run(
         items: vec![],
     };
     let (tx, mut events) = mpsc::channel(16);
+    let (steer, steering) = mpsc::channel(8);
+    let interactive = matches!(&trigger, Trigger::Client { .. });
+    let mut steering_count = 0;
     let result = {
         let running = async {
+            if let Some(store) = &thread.store {
+                store.check_controls(thread.core.id, thread.revision)?;
+            }
             if !run.durable() {
                 compact::before_turn(thread, model).await?;
             }
@@ -149,7 +155,7 @@ pub async fn run(
                 Trigger::Client { input, .. } => {
                     thread
                         .core
-                        .stage_input(&turn_id, model, &mut tools, input, tx)
+                        .stage_input(&turn_id, model, &mut tools, input, Some(steering), tx)
                         .await
                 }
                 Trigger::Event(item) => {
@@ -166,6 +172,23 @@ pub async fn run(
                 frame=ws.recv()=>match frame.transpose()?{
                     None|Some(Message::Close(_))=>return Ok(()),
                     Some(Message::Text(text))=>{
+                        if interactive && let Ok(req) = serde_json::from_str::<Value>(&text)
+                            && req["method"] == "turn/steer" {
+                            let p = &req["params"];
+                            let Some(id) = req.get("id") else { continue };
+                            let reply = if p["threadId"] != *thread_id || p["expectedTurnId"] != turn_id {
+                                error(id, -32602, "Unknown active turn")
+                            } else if text.len() > 256 * 1024 || steering_count >= 8 {
+                                error(id, -32602, "Steering limit exceeded")
+                            } else if let Ok(input) = crate::input::parse(&p["input"]) {
+                                if steer.try_send(input).is_ok() {
+                                    steering_count += 1;
+                                    json!({"id":id,"result":{"turnId":turn_id}})
+                                } else { error(id,-32000,"Turn is finishing") }
+                            } else { error(id,-32602,"Invalid steering input") };
+                            send(ws, reply).await?;
+                            continue;
+                        }
                         if interrupt_request(ws, &text, thread_id, &turn_id,fence.as_ref()).await?{break None}
                     }
                     _=>{}
@@ -277,7 +300,7 @@ pub(crate) async fn background(
                 Background::Recovered(input) => {
                     thread
                         .core
-                        .stage_input(turn_id, model, &mut tools, input, tx)
+                        .stage_input(turn_id, model, &mut tools, input, None, tx)
                         .await
                 }
             }

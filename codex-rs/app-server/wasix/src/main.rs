@@ -7,6 +7,7 @@ mod events;
 mod extensions;
 mod input;
 mod journal;
+mod management;
 mod mcp;
 mod model;
 mod oidc;
@@ -80,7 +81,9 @@ async fn main() -> Result<()> {
         provider.account.is_some(),
     )?);
     let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
-    let mut app = Router::new().route("/health", get(|| async { "ok" }));
+    let mut app = Router::new()
+        .route("/mcp/oauth/callback", get(mcp::oauth::callback))
+        .route("/health", get(|| async { "ok" }));
     // The Edge job can only request a scan. Neither the clock nor the
     // instructions are accepted from the HTTP caller.
     let heartbeat_enabled = env::var_os("CODEX_HEARTBEAT_TOKEN").is_some();
@@ -187,6 +190,7 @@ async fn serve_requests(
     thread: &mut Option<thread::Thread>,
 ) -> Result<()> {
     let mut login = account::LoginFlow::default();
+    let mut oauth = None;
     let mut remote: Option<Mcp> = None;
     let mut experimental = false;
     let mut streams = events::Streams::default();
@@ -194,6 +198,17 @@ async fn serve_requests(
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     loop {
         let frame = tokio::select! {
+            code=mcp::oauth::Login::wait(&mut oauth)=>{
+                if let (Some(flow),Some(m))=(oauth.take(),remote.as_mut()){
+                    let success=m.login(provider.http.clone(),&flow,code).await.is_ok();
+                    if success {
+                        for msg in streams.clear(){send(&mut ws,msg).await?;}
+                        if thread.is_some() && (provider.account.is_none() || subscription_login.is_some()){streams.automatic(m);}
+                    }
+                    send(&mut ws,json!({"method":"mcpServer/oauthLogin/completed","params":{"name":flow.name,"loginId":flow.id,"success":success,"threadId":null}})).await?;
+                }
+                continue;
+            }
             notices = login.completion(), if login.pending() => {
                 if notices.iter().any(|v| v["method"]=="account/updated") {
                     for msg in streams.clear() { send(&mut ws, msg).await?; }
@@ -319,8 +334,90 @@ async fn serve_requests(
             .await?;
             continue;
         }
+        let fork_params;
+        let (method, params) = if matches!(
+            method,
+            "thread/list"
+                | "thread/search"
+                | "thread/archive"
+                | "thread/unarchive"
+                | "thread/fork"
+                | "thread/revert"
+                | "thread/rollback"
+        ) {
+            let Some(store) = storage.cloned() else {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            };
+            let active = thread.as_ref().map(|t| (t.core.id, t.revision));
+            let op = method.to_owned();
+            let p = params.clone();
+            match tokio::task::spawn_blocking(move || management::request(&store, &op, &p, active))
+                .await?
+            {
+                Ok(management::Change::Fork(new_id)) => {
+                    fork_params =
+                        json!({"threadId":new_id,"excludeTurns":params["excludeTurns"]==true});
+                    ("thread/resume", &fork_params)
+                }
+                Ok(management::Change::Restore(target, snapshot, reply)) => {
+                    if let Some(t) = thread.as_mut().filter(|t| t.core.id == target) {
+                        t.restore(snapshot);
+                    }
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    continue;
+                }
+                Ok(management::Change::Reply(reply)) => {
+                    if method == "thread/archive"
+                        && thread
+                            .as_ref()
+                            .is_some_and(|t| params["threadId"] == t.core.id.to_string())
+                    {
+                        for msg in streams.clear() {
+                            send(&mut ws, msg).await?;
+                        }
+                        if let Some(t) = thread.take() {
+                            hooks
+                                .lifecycle
+                                .session(t.core.id, &provider.model)
+                                .end()
+                                .await?;
+                        }
+                    }
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    continue;
+                }
+                Err(_) => {
+                    send(
+                        &mut ws,
+                        error(id, -32602, "Invalid thread request or stale revision"),
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+        } else {
+            (method, params)
+        };
         let reply = match method {
             "mcpServerStatus/list" => m.status(),
+            "mcpServer/oauth/login" if oauth.is_none() => match mcp::oauth::Login::start(params) {
+                Ok((flow, reply)) => {
+                    oauth = Some(flow);
+                    reply
+                }
+                Err(_) => {
+                    send(&mut ws, error(id, -32602, "OAuth login unavailable")).await?;
+                    continue;
+                }
+            },
+            "mcpServer/resource/read" => match m.resource(params).await {
+                Ok(result) => result,
+                Err(_) => {
+                    send(&mut ws, error(id, -32602, "Resource unavailable")).await?;
+                    continue;
+                }
+            },
             "mcpServer/event/stream/start" | "mcpServer/event/stream/stop" if experimental => {
                 if method.ends_with("/start")
                     && let Some(account) = &provider.account

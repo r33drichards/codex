@@ -12,6 +12,9 @@ use std::env;
 #[serde(deny_unknown_fields)]
 struct Entry {
     url: String,
+    oauth: Option<super::oauth::Settings>,
+    #[serde(default)]
+    resources: Vec<String>,
     #[serde(default)]
     tools: Vec<String>,
     #[serde(rename = "tokenEnv")]
@@ -55,6 +58,8 @@ impl<'de> Deserialize<'de> for Entries {
 pub(super) struct Config {
     pub name: String,
     pub url: Url,
+    pub oauth: Option<super::oauth::OAuth>,
+    pub resources: Vec<String>,
     pub token: Option<String>,
     pub version: String,
     pub tools: Vec<String>,
@@ -63,7 +68,7 @@ pub(super) struct Config {
     pub subscriptions: Vec<Value>,
 }
 
-fn token(key: &str) -> Result<String> {
+pub(super) fn token(key: &str) -> Result<String> {
     let value = env::var(key).ok().context("missing MCP bearer")?;
     ensure!(
         !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()),
@@ -142,7 +147,23 @@ fn parse(raw: &str) -> Result<Vec<Config>> {
         } else {
             None
         };
+        ensure!(
+            bearer.is_none() || entry.oauth.is_none(),
+            "choose one auth mode"
+        );
+        ensure!(
+            entry
+                .resources
+                .iter()
+                .all(|uri| !uri.is_empty() && !uri.chars().any(char::is_control)),
+            "invalid resource URI"
+        );
         configs.push(Config {
+            oauth: entry
+                .oauth
+                .map(|s| super::oauth::OAuth::new(s, &entry.url))
+                .transpose()?,
+            resources: entry.resources,
             name,
             url: checked_url(&entry.url)?,
             token: bearer,
@@ -179,6 +200,8 @@ pub(super) fn load() -> Result<Vec<Config>> {
     }
     Ok(vec![Config {
         name: "remote".into(),
+        oauth: None,
+        resources: vec![],
         url: super::endpoint("MCP_URL")?,
         token: env::var_os("MCP_TOKEN")
             .map(|_| token("MCP_TOKEN"))

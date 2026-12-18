@@ -169,3 +169,30 @@ wasmer deploy --owner "$WASMER_OWNER" --path "$manifest"
   Keep the `threads` volume in every deployment and rollback manifest.
   Wasmer documents daily backups. Confirm recovery and deletion requirements
   with the provider before relying on them.
+
+## Managing durable threads
+
+Use these WebSocket requests after initialization. Every authorized client
+can list, read and change the deployment's durable threads. Use a private
+volume and pin `OIDC_SUBJECT` for a single owner.
+
+| Method | Parameters and behavior |
+| --- | --- |
+| `thread/list` | Returns metadata with empty turns. Optional `searchTerm` filters the first 120 characters of the opening prompt. |
+| `thread/search` | Requires `searchTerm`. Case-insensitive substring search over public text returns a thread and snippet per match. |
+| `thread/fork` | On a fresh socket, send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens the independent durable copy. Schedules, child stores and live subscriptions are separate. |
+| `thread/archive` | Send `threadId` to hide a thread and disallow resume. Archiving the current thread detaches it. Disable schedules before archiving. |
+| `thread/unarchive` | Send `threadId` to restore visibility. Resume separately. |
+| `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Resume on a fresh socket to retrieve the retained transcript. |
+| `thread/rollback` | Send `threadId` and a positive `numTurns` to remove that many trailing records, including compactions. Returns the retained transcript. |
+
+List and search scan the volume. Both accept `archived` (default false),
+`sortKey` (`created_at` or `updated_at`), `sortDirection` (`desc` or `asc`),
+`limit` (1–100, default 25) and the previous page's `nextCursor` as `cursor`.
+Keep the filters unchanged between pages.
+
+Archive, unarchive and rollback append immutable control records. They
+consume the same revision and byte budget as turns. Rollback restores model
+history and Code Mode state without reclaiming space, deleting child
+histories, undoing external writes or forgetting webhook receipts. Older
+binaries cannot interpret these records. Back up the volume before upgrading.

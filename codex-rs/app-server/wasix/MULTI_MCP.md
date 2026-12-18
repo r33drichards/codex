@@ -68,3 +68,56 @@ tool names. The server rejects an ambiguous flattened name during discovery.
 
 Run `WASM=target/codex-mcp.webc python3 test_multi_mcp.py` after the
 [release build](README.md#build-and-verify). The test uses local fixtures.
+
+## OAuth and resources
+
+Configure registered clients in `MCP_SERVERS`. Each server accepts one of
+`tokenEnv` and `oauth`. The example uses browser authorization for docs
+and client credentials for a service account.
+
+```json
+{
+  "docs": {
+    "url": "https://docs.example.org/mcp",
+    "resources": ["docs://guide"],
+    "oauth": {
+      "clientId": "registered-client",
+      "authorizationUrl": "https://login.example.org/authorize",
+      "tokenUrl": "https://login.example.org/token",
+      "redirectUri": "https://your-app.example.org/mcp/oauth/callback",
+      "scopes": ["docs.read"]
+    }
+  },
+  "service": {
+    "url": "https://service.example.org/mcp",
+    "tools": ["lookup"],
+    "oauth": {
+      "clientId": "worker",
+      "clientSecretEnv": "MCP_OAUTH_SECRET_WORKER",
+      "tokenUrl": "https://login.example.org/token"
+    }
+  }
+}
+```
+
+Use HTTPS endpoints. HTTP is available for loopback tests. Supply secrets
+through `MCP_OAUTH_SECRET_*` variables. The token endpoint must accept form
+parameters, including `resource` and, for confidential clients, `client_secret`.
+Endpoints and scopes come from the deployment. Dynamic client registration
+and authorization server discovery are unavailable.
+
+Register the exact redirect URI and route its callback to the same process
+as the WebSocket. Send `mcpServer/oauth/login` with `{"name":"docs"}`, open
+the returned `authorizationUrl` in a browser, and keep the socket connected.
+The server checks single-use state, exchanges the code using S256 PKCE and
+sends `mcpServer/oauthLogin/completed`. On success, refresh the catalog
+and restart any explicit event subscriptions. Browser tokens stay in memory
+on that socket. They renew on demand when a refresh token is available.
+Sign in again after reconnect. Children and unattended jobs use separate
+MCP sessions and can use client credentials.
+
+`mcpServerStatus/list` includes discovered resources whose exact URI appears
+in that server's `resources` array. The default is empty. Read an entry with
+`mcpServer/resource/read` and `{"server":"docs","uri":"docs://guide"}`.
+Resource reads are client RPCs. Resource templates and subscriptions are
+unavailable.
