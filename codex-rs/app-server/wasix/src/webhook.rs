@@ -390,9 +390,9 @@ impl Receiver {
         Ok(self
             .store
             .load(self.thread_id)?
-            .turns
+            .receipts
             .iter()
-            .any(|t| t["id"] == turn))
+            .any(|t| t == turn))
     }
 
     async fn run(&self, id: &str, input: Value, trust_operator: bool) -> Result<()> {

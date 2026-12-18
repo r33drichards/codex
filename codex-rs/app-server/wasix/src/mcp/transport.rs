@@ -14,6 +14,7 @@ pub struct EventServer {
     client: Client,
     url: Url,
     token: Option<String>,
+    pub(super) oauth: Option<super::oauth::OAuth>,
     version: String,
     session: Option<String>,
 }
@@ -43,6 +44,7 @@ impl EventServer {
             client,
             url: config.url,
             token: config.token,
+            oauth: config.oauth,
             version: config.version,
             session: None,
         }
@@ -52,13 +54,16 @@ impl EventServer {
         self.token.is_some()
     }
 
-    pub fn prepare(&self, params: &mut V, method: &str) -> Result<RequestBuilder> {
+    pub async fn prepare(&self, params: &mut V, method: &str) -> Result<RequestBuilder> {
         let mut request = self.client.post(self.url.clone());
         if method != "initialize" {
             request = request.header("MCP-Protocol-Version", &self.version);
         }
         if let Some(session) = &self.session {
             request = request.header("Mcp-Session-Id", session);
+        }
+        if let Some(oauth) = &self.oauth {
+            request = request.bearer_auth(oauth.bearer(&self.client).await?);
         }
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
@@ -112,7 +117,7 @@ impl EventServer {
     }
 
     pub(super) async fn rpc(&mut self, id: u64, method: &str, mut params: V) -> Result<V> {
-        let request = self.prepare(&mut params, method)?;
+        let request = self.prepare(&mut params, method).await?;
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
         let notify = method.starts_with("notifications/");
         if !notify {

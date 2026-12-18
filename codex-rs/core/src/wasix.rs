@@ -523,7 +523,7 @@ impl CodexThread {
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
         let item = user_item(&input, UserInputOrigin::User)?;
-        self.stage(turn_id, model, tools, item, input, None, events)
+        self.stage(turn_id, model, tools, item, input, None, events, None)
             .await
     }
 
@@ -533,6 +533,7 @@ impl CodexThread {
         model: &ModelClient,
         tools: &mut impl RemoteTools,
         input: TurnInput,
+        steering: Option<mpsc::Receiver<TurnInput>>,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
         ensure!(!input.content.is_empty(), "empty user input");
@@ -550,6 +551,7 @@ impl CodexThread {
             input.text,
             Some(input.public),
             events,
+            steering,
         )
         .await
     }
@@ -569,8 +571,17 @@ impl CodexThread {
         } if ns == "mcp" && name == "event"),
             "invalid MCP event"
         );
-        self.stage(turn_id, model, tools, item, vec![], Some(vec![]), events)
-            .await
+        self.stage(
+            turn_id,
+            model,
+            tools,
+            item,
+            vec![],
+            Some(vec![]),
+            events,
+            None,
+        )
+        .await
     }
 
     /// Only the host scheduler calls this entry point. WebSocket input uses stage_turn.
@@ -585,7 +596,7 @@ impl CodexThread {
         let origin = UserInputOrigin::from_turn_trigger(Some(HEARTBEAT_TRIGGER));
         let input = vec![envelope];
         let item = user_item(&input, origin)?;
-        self.stage(turn_id, model, tools, item, input, None, events)
+        self.stage(turn_id, model, tools, item, input, None, events, None)
             .await
     }
 
@@ -598,6 +609,7 @@ impl CodexThread {
         input: Vec<String>,
         public_input: Option<Vec<Value>>,
         events: mpsc::Sender<TurnEvent>,
+        steering: Option<mpsc::Receiver<TurnInput>>,
     ) -> Result<StagedTurn> {
         let session = self.hooks.lifecycle.session(self.id, &model.model);
         if matches!(item, ResponseItem::Message { .. }) {
@@ -637,6 +649,8 @@ impl CodexThread {
             definitions: ResponsesApiTools::from(Arc::from(definitions)),
             events,
             progress,
+            steering,
+            input,
             answer: None,
             operator_instructions: self.operator_instructions.clone(),
             trusted_events: self.trusted_events,
@@ -655,7 +669,7 @@ impl CodexThread {
         Ok(StagedTurn {
             public_input,
             history: turn.history,
-            payload: after_agent_payload(self.id, turn_id, input, answer),
+            payload: after_agent_payload(self.id, turn_id, turn.input, answer),
             hooks: self.hooks.clone(),
         })
     }
@@ -686,6 +700,8 @@ struct RemoteTurn<'a, T> {
     definitions: ResponsesApiTools,
     events: mpsc::Sender<TurnEvent>,
     progress: TurnProgress,
+    steering: Option<mpsc::Receiver<TurnInput>>,
+    input: Vec<String>,
     answer: Option<String>,
     operator_instructions: Option<String>,
     trusted_events: bool,
@@ -847,6 +863,28 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
     type Lineage = ();
 
     async fn sample(&mut self, _drain_input: bool) -> Result<Step<(), ()>> {
+        // Apply steering only between complete request/tool batches.
+        if self.progress.requests > 0
+            && let Some(queue) = &mut self.steering
+        {
+            while let Ok(input) = queue.try_recv() {
+                self.session
+                    .user_prompt_submit(self.turn_id, &input.text)
+                    .await?;
+                self.input.extend(input.text);
+                let item = serde_json::json!({"type":"userMessage","id":ThreadId::new().to_string(),"clientId":null,"content":input.public});
+                self.events.send(TurnEvent::Started(item.clone())).await?;
+                self.events.send(TurnEvent::Completed(item)).await?;
+                self.progress.steer(
+                    ResponseInputItem::Message {
+                        role: "user".into(),
+                        content: input.content,
+                        phase: None,
+                    }
+                    .into(),
+                )?;
+            }
+        }
         self.progress
             .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
             .await?;
@@ -906,6 +944,13 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         let mut queue = self.nested.turn.notifications.lock().await;
         if !queue.pending.is_empty() {
             return Ok(ControlFlow::Continue(()));
+        }
+        if let Some(steering) = &mut self.steering {
+            if !steering.is_empty() {
+                return Ok(ControlFlow::Continue(()));
+            }
+            // No await between the empty check and closing admission.
+            steering.close();
         }
         queue.closed = true;
         Ok(ControlFlow::Break(self.answer.take()))

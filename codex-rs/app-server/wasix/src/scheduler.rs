@@ -336,9 +336,9 @@ fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal
             {
                 run.status = if store
                     .load(id)?
-                    .turns
+                    .receipts
                     .iter()
-                    .any(|turn| turn["id"] == run.turn_id)
+                    .any(|turn| turn == run.turn_id.as_str())
                 {
                     Status::Completed
                 } else {

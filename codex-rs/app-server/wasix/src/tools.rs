@@ -26,8 +26,10 @@ impl<'a> Tools<'a> {
         let guard = run.guard(thread);
         let mut remote = remote.clone();
         remote.set_guard(guard.clone());
-        let mut agents = Agents::new(provider, &thread.core.hooks, guard);
-        agents.restore_submissions(run.submissions())?;
+        let mut agents = Agents::new(provider, thread, guard);
+        if run.submissions() > 0 {
+            agents.restore_submissions(run.submissions())?;
+        }
         Ok(Self {
             parent: thread.core.id,
             remote,
@@ -77,7 +79,9 @@ impl RemoteTools for Tools<'_> {
     }
 
     async fn finish(&mut self) -> Result<()> {
-        self.code_mode.finish().await
+        self.code_mode.finish().await?;
+        self.agents.park();
+        Ok(())
     }
 
     fn server(&self, name: &str) -> Option<&str> {

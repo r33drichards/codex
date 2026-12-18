@@ -36,8 +36,9 @@ pub(crate) fn requested_effort(params: &Value) -> Result<Option<Effort>> {
 pub struct Thread {
     pub core: CodexThread,
     pub(crate) effort: Option<Effort>,
-    store: Option<Store>,
-    revision: usize,
+    pub(crate) children: crate::agents::Parked,
+    pub(crate) store: Option<Store>,
+    pub(crate) revision: usize,
     code_mode: Option<Arc<Value>>,
     restored_code_mode: Option<Arc<Value>>,
     active_code_mode: Mutex<Option<Arc<CodeModeState>>>,
@@ -184,6 +185,7 @@ impl Thread {
             ensure!(id.to_string() == raw, "noncanonical ID");
             let reader = store.clone();
             let snapshot = tokio::task::spawn_blocking(move || reader.load(id)).await??;
+            ensure!(!snapshot.archived, "thread archived");
             (id, Some(store), snapshot)
         } else {
             let id = ThreadId::new();
@@ -206,32 +208,13 @@ impl Thread {
             )
         };
         hooks.lifecycle.session(id, model).start(resume).await?;
-        let now = millis() / 1000;
-        let created = snapshot.created_at.unwrap_or(now);
-        let updated = snapshot
-            .turns
-            .last()
-            .and_then(|t| t["completedAt"].as_u64())
-            .unwrap_or(created);
-        let preview: String = snapshot
-            .turns
-            .first()
-            .and_then(|t| t["items"][0]["content"][0]["text"].as_str())
-            .unwrap_or_default()
-            .chars()
-            .take(120)
-            .collect();
-        if params["excludeTurns"] == true {
-            snapshot.turns.clear();
+        let mut metadata = crate::management::metadata(id, &snapshot, store.is_none());
+        if params["excludeTurns"] != true {
+            metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
         }
         let effort = snapshot.effort.or(default_effort);
         let mut reply = json!({
-            "thread": {
-                "id":id, "sessionId":id, "ephemeral":store.is_none(), "preview":preview,
-                "projectId":null, "modelProvider":"openai", "createdAt":created, "updatedAt":updated,
-                "status":{"type":"idle"}, "cwd":"/", "cliVersion":"0.1.0", "source":"appServer",
-                "turns":snapshot.turns
-            },
+            "thread":metadata,
             "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":"never",
             "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
         });
@@ -244,6 +227,7 @@ impl Thread {
             Self {
                 core,
                 effort,
+                children: Default::default(),
                 store: store.cloned(),
                 revision: snapshot.revision,
                 code_mode: snapshot.code_mode.map(Arc::new),
@@ -252,6 +236,32 @@ impl Thread {
             },
             reply,
         ))
+    }
+
+    pub fn child(id: ThreadId, store: Option<Store>, snapshot: Snapshot, hooks: Hooks) -> Self {
+        let mut thread = Self {
+            core: CodexThread::new(id, vec![], hooks),
+            effort: None,
+            restored_code_mode: None,
+            store,
+            revision: 0,
+            code_mode: None,
+            active_code_mode: Mutex::default(),
+            children: Default::default(),
+        };
+        thread.restore(snapshot);
+        thread
+    }
+
+    pub fn restore(&mut self, s: Snapshot) {
+        self.children = Default::default();
+        self.core = CodexThread::new(self.core.id, s.history, self.core.hooks.clone());
+        self.core.set_operator_instructions(operator_instructions());
+        self.effort = s.effort.or_else(|| Effort::configured().ok().flatten());
+        self.restored_code_mode = None;
+        self.revision = s.revision;
+        self.code_mode = s.code_mode.map(Arc::new);
+        self.active_code_mode = Mutex::default();
     }
 
     pub async fn compact(&mut self, model: &ModelClient, completed: &mut Value) -> Result<()> {
@@ -372,6 +382,7 @@ mod tests {
     #[test]
     fn only_changed_snapshots_from_the_active_turn_are_staged() {
         let mut thread = Thread {
+            children: Default::default(),
             core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
             effort: None,
             store: None,

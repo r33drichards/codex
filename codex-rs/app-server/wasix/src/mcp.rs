@@ -11,6 +11,7 @@ use std::sync::{
 use tokio::task::JoinSet;
 
 mod config;
+pub mod oauth;
 mod transport;
 pub use transport::EventServer;
 
@@ -134,6 +135,7 @@ fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) 
 
 struct Connection {
     server: EventServer,
+    resources: Vec<V>,
     events: bool,
     seq: AtomicU64,
     tools: Map<String, V>,
@@ -143,14 +145,41 @@ impl Connection {
     async fn open(client: Client, mut config: config::Config) -> Result<Self> {
         let allow = std::mem::take(&mut config.tools);
         let events = config.events;
+        let uris = std::mem::take(&mut config.resources);
         let mut server = EventServer::new(client, config);
         server.handshake().await?;
         let mut connection = Self {
             server,
+            resources: vec![],
             events,
             seq: AtomicU64::new(2),
             tools: Map::new(),
         };
+        if !uris.is_empty() {
+            let mut args = json!({});
+            let mut cursors = HashSet::new();
+            loop {
+                let page = connection.rpc("resources/list", args).await?;
+                for resource in page["resources"].as_array().context("invalid resources")? {
+                    if uris.iter().any(|uri| resource["uri"] == *uri) {
+                        connection.resources.push(resource.clone());
+                    }
+                }
+                ensure!(
+                    serde_json::to_vec(&connection.resources)?.len() <= MAX_BODY,
+                    "resources too large"
+                );
+                if page["nextCursor"].is_null() {
+                    break;
+                }
+                let next = page["nextCursor"].as_str().context("invalid cursor")?;
+                ensure!(
+                    cursors.len() < 15 && cursors.insert(next.to_owned()),
+                    "invalid resource pages"
+                );
+                args = json!({"cursor":next});
+            }
+        }
         if allow.is_empty() {
             return Ok(connection);
         }
@@ -184,7 +213,8 @@ impl Connection {
 
 #[derive(Clone)]
 pub struct Mcp {
-    servers: Arc<BTreeMap<String, Connection>>,
+    servers: Arc<BTreeMap<String, Arc<Connection>>>,
+    logged_out: Vec<String>,
     model_to_raw: Arc<BTreeMap<String, Binding>>,
     // Per-turn state travels with nested dispatchers, never the shared connections.
     guard: Option<Guard>,
@@ -212,6 +242,7 @@ impl Mcp {
     pub(crate) fn empty() -> Self {
         Self {
             servers: Arc::default(),
+            logged_out: vec![],
             model_to_raw: Arc::default(),
             guard: None,
             reasoning: None,
@@ -228,18 +259,50 @@ impl Mcp {
 
     pub async fn open(client: Client) -> Result<Self> {
         let mut pending = JoinSet::new();
+        let mut logged_out = vec![];
         for config in config::load()? {
+            if config.oauth.as_ref().is_some_and(|o| o.interactive()) {
+                logged_out.push(config.name);
+                continue;
+            }
             pending.spawn(Connection::open(client.clone(), config));
         }
         // Avoid a partial catalog. A missing server could change the mapping
         // of a colliding tool name retained in a resumed thread.
         let mut servers = BTreeMap::new();
-        let mut catalog_size = 0;
+
         while let Some(result) = pending.join_next().await {
             let connection = result??;
-            catalog_size += serde_json::to_vec(&connection.tools)?.len();
-            ensure!(catalog_size <= MAX_BODY, "combined MCP catalog too large");
-            servers.insert(connection.server.name.clone(), connection);
+            servers.insert(connection.server.name.clone(), Arc::new(connection));
+        }
+        Self::catalog(servers, logged_out)
+    }
+
+    pub async fn login(
+        &mut self,
+        client: Client,
+        login: &oauth::Login,
+        code: Option<String>,
+    ) -> Result<()> {
+        let config = login.finish(&client, code).await?;
+        let connection = Connection::open(client, config).await?;
+        let mut servers = (*self.servers).clone();
+        servers.insert(login.name.clone(), Arc::new(connection));
+        let mut pending = self.logged_out.clone();
+        pending.retain(|name| name != &login.name);
+        *self = Self::catalog(servers, pending)?;
+        Ok(())
+    }
+
+    fn catalog(
+        servers: BTreeMap<String, Arc<Connection>>,
+        logged_out: Vec<String>,
+    ) -> Result<Self> {
+        let mut size = 0;
+        for server in servers.values() {
+            size += serde_json::to_vec(&server.tools)?.len()
+                + serde_json::to_vec(&server.resources)?.len();
+            ensure!(size <= MAX_BODY, "combined MCP catalog too large");
         }
         let mut model_to_raw = model_bindings(servers.iter().flat_map(|(name, connection)| {
             connection
@@ -251,6 +314,7 @@ impl Mcp {
         model_to_raw.retain(|_, (server, raw)| model_visible(&servers[server].tools[raw]));
         Ok(Self {
             servers: Arc::new(servers),
+            logged_out,
             model_to_raw: Arc::new(model_to_raw),
             guard: None,
             reasoning: None,
@@ -284,11 +348,38 @@ impl Mcp {
     }
 
     pub fn status(&self) -> V {
-        let data = self.servers.iter().map(|(name, connection)| json!({
-            "name": name, "tools": connection.tools, "resources":[], "resourceTemplates":[],
-            "authStatus": if connection.server.authenticated() { "bearerToken" } else { "unsupported" },
+        let mut data = self.servers.iter().map(|(name, connection)| json!({
+            "name": name, "tools": connection.tools, "resources":connection.resources, "resourceTemplates":[],
+            "authStatus": if connection.server.oauth.is_some() {"oAuth"} else if connection.server.authenticated() { "bearerToken" } else { "unsupported" },
         })).collect::<Vec<_>>();
+        data.extend(self.logged_out.iter().map(|name|json!({"name":name,"tools":{},"resources":[],"resourceTemplates":[],"authStatus":"notLoggedIn"})));
         json!({"data": data, "nextCursor": null})
+    }
+
+    pub async fn resource(&self, p: &V) -> Result<V> {
+        ensure!(
+            p["target"].is_null()
+                && p["environmentId"].is_null()
+                && p["connectorId"].is_null()
+                && p["originCallId"].is_null(),
+            "unsupported scope"
+        );
+        let server = self
+            .servers
+            .get(p["server"].as_str().context("missing server")?)
+            .context("unknown server")?;
+        let uri = p["uri"].as_str().context("missing URI")?;
+        ensure!(
+            server.resources.iter().any(|r| r["uri"] == uri),
+            "resource unavailable"
+        );
+        let result = server.rpc("resources/read", json!({"uri":uri})).await?;
+        let contents = result["contents"].as_array().context("missing contents")?;
+        ensure!(
+            contents.iter().all(|c| c["uri"] == uri),
+            "unexpected resource"
+        );
+        Ok(json!({"contents":contents}))
     }
 
     pub fn has_tool(&self, server: &str, raw: &str) -> bool {
@@ -372,6 +463,8 @@ mod tests {
         let server = EventServer::new(
             Client::new(),
             config::Config {
+                oauth: None,
+                resources: Vec::new(),
                 name: "test".into(),
                 url: Url::parse("http://127.0.0.1:0")?,
                 token: None,
@@ -386,12 +479,13 @@ mod tests {
         tools.insert("write".into(), json!({}));
         remote.servers = Arc::new(BTreeMap::from([(
             "test".into(),
-            Connection {
+            Arc::new(Connection {
                 server,
+                resources: Vec::new(),
                 events: false,
                 seq: AtomicU64::new(2),
                 tools,
-            },
+            }),
         )]));
         with_store(|store, id| {
             store.create(id)?;

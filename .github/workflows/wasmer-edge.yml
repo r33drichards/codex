@@ -72,6 +72,7 @@ jobs:
           python test_events.py
           python test_compact.py
           python test_agents.py
+          python test_workflows.py
           python test_extensions.py
           python test_multimodal.py
       - name: Verify scheduled recall with the synthetic provider
