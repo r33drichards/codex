@@ -21,6 +21,7 @@ Deployment manifests can leave optional features disabled.
 | [Automatic subscriptions](EVENTS.md#configure-subscriptions) (#4) | Ported | Configured listeners open on interactive thread start and resume, and reconnect with backoff. |
 | [Event-triggered turns](EVENTS.md#turn-behavior-and-limits) | Ported | Opt-in wakeups deliver native MCP tool results. Listeners need a live connection. Deduplication and rate limits are per socket. |
 | [Context compaction](COMPACTION.md) | Ported | Manual or threshold-based model summaries. Public transcript survives restart. Compaction does not reclaim volume space. |
+| [Embedded QuickJS](QUICKJS.md) | Partial | Single-call JS/TS with allowed MCP tools and hooks. No persistent JS globals or native Code Mode sessions. |
 | [Subagents](AGENTS_WASIX.md) | Partial | An opt-in parent can spawn, message, wait for and close up to four concurrent children per turn. No recursive or persistent children. |
 | [Skills and plugins](EXTENSIONS.md) | Partial | Mounted SKILL.md and plugin manifests, discovery, explicit references and on-demand skill loading. No marketplace, installer, executable scripts or plugin-managed servers. |
 | [Multimodal input](MULTIMODAL.md) | Partial | Text, image and audio, including provider file IDs. Model support varies. Local paths, uploads and live audio are unavailable. |

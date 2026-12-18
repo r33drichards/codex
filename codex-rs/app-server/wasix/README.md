@@ -5,6 +5,7 @@ and use a Responses API key or [sign in with ChatGPT](CHATGPT.md).
 Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 [event-driven turns](EVENTS.md). Inference runs on the model provider.
 
+- Run [embedded QuickJS](QUICKJS.md) and call allowed MCP tools from JavaScript.
 - Send [text, images and audio](MULTIMODAL.md) on the same thread.
 - [Compact context](COMPACTION.md) manually or at a configurable threshold.
 - Opt in to [subagents](AGENTS_WASIX.md) and [mounted skills and plugins](EXTENSIONS.md).
@@ -28,13 +29,17 @@ Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 
 ## Build and verify
 
-Run from codex-rs/app-server/wasix so Cargo reads the WASIX registry overlay.
+Run these commands in Bash from `codex-rs/app-server/wasix` so Cargo reads
+the WASIX registry overlay.
 Tested with cargo-wasix 0.1.28, the WASIX Rust 1.97 toolchain, Wasmer 7.6.0,
-and WASI SDK 35. Put the SDK's bin directory on PATH for clang and llvm-ar.
-The host also needs ld.lld. The SDK is available from the
+and WASI SDK 35. Install ld.lld and host libclang (for example,
+`libclang-dev` on Ubuntu) for the QuickJS bindings. Set `LIBCLANG_PATH`
+to its library directory if bindgen cannot locate it. The SDK is available from the
 [WASI SDK releases](https://github.com/WebAssembly/wasi-sdk/releases).
 
-```sh
+```bash
+export WASI_SDK=/absolute/path/to/wasi-sdk
+source ./wasix-env.sh
 cargo wasix test --release --locked
 cargo wasix build --release --locked
 wasmer package build -o target/codex-mcp.webc
@@ -42,7 +47,7 @@ python3 -m pip install 'websockets>=14' jsonschema
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in multi_mcp events compact agents extensions multimodal; do
+for suite in quickjs multi_mcp events compact agents extensions multimodal; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -87,6 +92,7 @@ and choose one authentication method.
 | Variable | Purpose |
 | --- | --- |
 | CODEX_STATE_DIR | Optional absolute path to an existing, private, writable volume mount. Leave unset for ephemeral sessions |
+| CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
 | CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |

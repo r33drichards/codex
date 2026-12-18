@@ -8,6 +8,7 @@ mod input;
 mod mcp;
 mod model;
 mod oidc;
+mod quickjs;
 mod recurrence;
 mod scheduler;
 mod storage;
@@ -64,6 +65,7 @@ async fn main() -> Result<()> {
     );
     Mcp::validate_config()?;
     extensions::init()?;
+    quickjs::init()?;
     let port = env::var("PORT")
         .unwrap_or_else(|_| "9000".into())
         .parse::<u16>()?;

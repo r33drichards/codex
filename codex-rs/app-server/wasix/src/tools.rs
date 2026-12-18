@@ -1,7 +1,7 @@
 //! One bounded tool set per parent turn. Child turns get the MCP catalog only.
-use crate::{agents::Agents, extensions, mcp::Mcp, model::Provider, thread::Thread};
+use crate::{agents::Agents, extensions, mcp::Mcp, model::Provider, quickjs, thread::Thread};
 use anyhow::{Result, ensure};
-use codex_core::RemoteTools;
+use codex_core::{NestedTools, RemoteTools};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
@@ -26,6 +26,9 @@ impl RemoteTools for Tools<'_> {
         let mut definitions = self.remote.definitions();
         definitions.extend(self.agents.definitions());
         definitions.extend(extensions::definition());
+        if quickjs::enabled() {
+            definitions.push(quickjs::definition());
+        }
         definitions
     }
 
@@ -34,7 +37,7 @@ impl RemoteTools for Tools<'_> {
     }
 
     fn resolve(&self, name: &str) -> Option<&str> {
-        if self.agents.handles(name) || (extensions::enabled() && name == extensions::TOOL) {
+        if self.agents.handles(name) || dynamic_tool(name) {
             // Only used to mark a resolved host function. These functions
             // bypass MCP conversion and cannot target a remote server.
             Some("host")
@@ -47,7 +50,7 @@ impl RemoteTools for Tools<'_> {
         if self.agents.handles(name) {
             return Some(self.agents.item(self.parent, id, name, args, done));
         }
-        (extensions::enabled() && name == extensions::TOOL).then(|| {
+        dynamic_tool(name).then(|| {
             let status = match done {
                 None => "inProgress",
                 Some(true) => "completed",
@@ -57,6 +60,18 @@ impl RemoteTools for Tools<'_> {
                 "arguments":args, "status":status, "contentItems":null,
                 "success":done, "durationMs":null})
         })
+    }
+
+    async fn call_host(
+        &mut self,
+        name: &str,
+        args: Value,
+        nested: &mut NestedTools<'_>,
+    ) -> Result<Value> {
+        if name == quickjs::TOOL && quickjs::enabled() {
+            return quickjs::execute(args, self.remote, nested).await;
+        }
+        self.call(name, args).await
     }
 
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
@@ -73,4 +88,9 @@ impl RemoteTools for Tools<'_> {
             RemoteTools::call(self.remote, name, args).await
         }
     }
+}
+
+fn dynamic_tool(name: &str) -> bool {
+    (name == quickjs::TOOL && quickjs::enabled())
+        || (name == extensions::TOOL && extensions::enabled())
 }

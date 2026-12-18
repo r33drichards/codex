@@ -44,8 +44,9 @@ excluded from saved thread history. ChatGPT responses use the streaming
 reader even without an SSE content type. API-key backends still support
 both JSON and SSE.
 
-The WASIX app exposes the configured tools directly. The native Code Mode
-JavaScript session and its `exec` and `wait` tools are unavailable here.
+The WASIX app exposes configured tools directly and offers [embedded
+QuickJS](QUICKJS.md) through `run_js`. Native Code Mode sessions with
+`exec` and `wait` remain unavailable.
 
 ## Managed networks
 

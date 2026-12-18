@@ -180,6 +180,19 @@ pub struct Mcp {
     model_to_raw: BTreeMap<String, Binding>,
 }
 
+// App-only tools must never be reachable through either model interface.
+// Keep them accessible to an authorized app using the raw MCP methods.
+fn model_visible(tool: &V) -> bool {
+    let Some(ui) = tool["_meta"].get("ui") else {
+        return true;
+    };
+    ui.is_object()
+        && ui.get("visibility").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|items| items.iter().any(|item| item == "model"))
+        })
+}
+
 impl Mcp {
     pub fn validate_config() -> Result<()> {
         config::load().map(|_| ())
@@ -200,16 +213,36 @@ impl Mcp {
             ensure!(catalog_size <= MAX_BODY, "combined MCP catalog too large");
             servers.insert(connection.server.name.clone(), connection);
         }
-        let model_to_raw = model_bindings(servers.iter().flat_map(|(name, connection)| {
+        let mut model_to_raw = model_bindings(servers.iter().flat_map(|(name, connection)| {
             connection
                 .tools
                 .keys()
                 .map(move |raw| (name.clone(), raw.clone()))
         }))?;
+        // Filter after normalization to keep existing collision suffixes stable.
+        model_to_raw.retain(|_, (server, raw)| model_visible(&servers[server].tools[raw]));
         Ok(Self {
             servers,
             model_to_raw,
         })
+    }
+
+    /// Preserve the MCP input and output schemas for guest-side validation.
+    /// Do not copy server configuration, annotations or private metadata.
+    pub fn guest_tools(&self) -> Vec<V> {
+        self.model_to_raw
+            .iter()
+            .map(|(name, (server, raw))| {
+                let tool = &self.servers[server].tools[raw];
+                let mut descriptor = json!({"name": name, "inputSchema": tool["inputSchema"]});
+                for key in ["description", "outputSchema"] {
+                    if let Some(value) = tool.get(key) {
+                        descriptor[key] = value.clone();
+                    }
+                }
+                descriptor
+            })
+            .collect()
     }
 
     pub fn event_servers(&self) -> Vec<EventServer> {
@@ -329,6 +362,21 @@ mod tests {
         assert_eq!(names["mcp__remote__echo_example"], "echo.example");
         assert_eq!(tools["echo.example"]["name"], "echo.example");
         Ok(())
+    }
+
+    #[test]
+    fn app_only_tools_are_excluded_from_model_bindings() {
+        assert!(model_visible(&json!({})));
+        assert!(model_visible(
+            &json!({"_meta":{"ui":{"visibility":["app","model"]}}})
+        ));
+        for ui in [
+            json!({"visibility":["app"]}),
+            json!({"visibility":"model"}),
+            json!(null),
+        ] {
+            assert!(!model_visible(&json!({"_meta":{"ui":ui}})));
+        }
     }
 
     #[test]
