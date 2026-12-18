@@ -23,7 +23,7 @@ pub struct CodeMode {
 impl CodeMode {
     pub fn new(state: Arc<CodeModeState>) -> Self {
         Self {
-            provider: session::Provider(state),
+            provider: session::Provider::new(state),
             session: None,
         }
     }
@@ -33,6 +33,14 @@ impl CodeMode {
     }
     pub fn handles(name: &str) -> bool {
         matches!(name, PUBLIC_TOOL_NAME | WAIT_TOOL_NAME)
+    }
+
+    /// The JSON store is the only part of the session that survives a restart.
+    pub fn checkpoint(&self) -> anyhow::Result<Option<Value>> {
+        self.session
+            .as_ref()
+            .map(|_| self.provider.checkpoint())
+            .transpose()
     }
 
     pub async fn finish(&mut self) -> anyhow::Result<()> {

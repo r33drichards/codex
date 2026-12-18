@@ -1,5 +1,6 @@
 //! One authenticated WebSocket owns at most one open thread.
 use crate::millis;
+use crate::reasoning::Effort;
 use crate::storage::{Snapshot, Store};
 use anyhow::{Context, Result, ensure};
 use codex_core::{CodexThread, ModelClient, StagedTurn};
@@ -17,11 +18,28 @@ pub(crate) fn operator_instructions() -> Option<String> {
         .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
 }
 
+pub(crate) fn requested_effort(params: &Value) -> Result<Option<Effort>> {
+    let config = &params["config"];
+    ensure!(
+        config.is_null() || config.is_object(),
+        "invalid thread config"
+    );
+    let native = Effort::parse(&config["model_reasoning_effort"])?;
+    let direct = Effort::parse(&params["reasoningEffort"])?;
+    ensure!(
+        native.is_none() || direct.is_none() || native == direct,
+        "conflicting reasoning efforts"
+    );
+    Ok(native.or(direct))
+}
+
 pub struct Thread {
     pub core: CodexThread,
+    pub(crate) effort: Option<Effort>,
     store: Option<Store>,
     revision: usize,
     code_mode: Option<Arc<Value>>,
+    restored_code_mode: Option<Arc<Value>>,
     active_code_mode: Mutex<Option<Arc<CodeModeState>>>,
 }
 
@@ -95,9 +113,28 @@ pub fn configured_hooks(trace: bool) -> Hooks {
 }
 
 impl Thread {
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    pub(crate) fn revision(&self) -> usize {
+        self.revision
+    }
+
+    /// Only the recovery worker supplies a pending snapshot. Keep it separate
+    /// from committed state until the resumed turn publishes its revision.
+    pub(crate) fn restore_code_mode(&mut self, value: Value) -> Result<()> {
+        crate::storage::encode_snapshot(&value)?;
+        self.restored_code_mode = Some(Arc::new(value));
+        Ok(())
+    }
+
     pub(crate) fn begin_code_mode(&self) -> Arc<CodeModeState> {
         let state = Arc::new(CodeModeState {
-            prior: self.code_mode.clone(),
+            prior: self
+                .restored_code_mode
+                .clone()
+                .or_else(|| self.code_mode.clone()),
             ..CodeModeState::default()
         });
         // Replacing this handle discards any interrupted turn. A detached
@@ -127,6 +164,7 @@ impl Thread {
         model: &str,
         hooks: Hooks,
     ) -> Result<(Self, Value)> {
+        let default_effort = Effort::configured()?;
         let (id, store, mut snapshot) = if resume {
             let store = storage.context("persistence disabled")?;
             // Never take a rollout path, model configuration or replacement history from a client.
@@ -149,15 +187,23 @@ impl Thread {
             (id, Some(store), snapshot)
         } else {
             let id = ThreadId::new();
+            let effort = requested_effort(params)?.or(default_effort);
             ensure!(
                 params["ephemeral"].is_null() || params["ephemeral"].is_boolean(),
                 "invalid ephemeral"
             );
             let store = storage.filter(|_| params["ephemeral"] != true);
             if let Some(store) = store {
-                store.create(id)?;
+                store.create_with_effort(id, effort)?;
             }
-            (id, store, Snapshot::default())
+            (
+                id,
+                store,
+                Snapshot {
+                    effort,
+                    ..Snapshot::default()
+                },
+            )
         };
         hooks.lifecycle.session(id, model).start(resume).await?;
         let now = millis() / 1000;
@@ -178,7 +224,8 @@ impl Thread {
         if params["excludeTurns"] == true {
             snapshot.turns.clear();
         }
-        let reply = json!({
+        let effort = snapshot.effort.or(default_effort);
+        let mut reply = json!({
             "thread": {
                 "id":id, "sessionId":id, "ephemeral":store.is_none(), "preview":preview,
                 "projectId":null, "modelProvider":"openai", "createdAt":created, "updatedAt":updated,
@@ -188,14 +235,19 @@ impl Thread {
             "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":"never",
             "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
         });
+        if let Some(effort) = effort {
+            reply["reasoningEffort"] = json!(effort);
+        }
         let mut core = CodexThread::new(id, snapshot.history, hooks);
         core.set_operator_instructions(operator_instructions());
         Ok((
             Self {
                 core,
+                effort,
                 store: store.cloned(),
                 revision: snapshot.revision,
                 code_mode: snapshot.code_mode.map(Arc::new),
+                restored_code_mode: None,
                 active_code_mode: Mutex::default(),
             },
             reply,
@@ -227,10 +279,14 @@ impl Thread {
             .get_mut()
             .unwrap_or_else(|err| err.into_inner())
             .take()
-            .and_then(|state| state.changed());
+            .and_then(|state| state.changed())
+            // No newer snapshot is needed if the resumed turn already has
+            // every tool result and only finishes its assistant response.
+            .or(self.restored_code_mode.take());
         if let Some(store) = &self.store {
             let snapshot = next.clone();
             let store = store.clone();
+            let effort = self.effort;
             let revision = self.revision;
             let offset = self.core.history_len();
             // Preserve validated multimodal input in the public transcript.
@@ -264,6 +320,7 @@ impl Thread {
                                 items,
                                 &turn,
                                 snapshot.as_deref(),
+                                effort,
                             )
                         });
                     Box::pin(async move {
@@ -292,12 +349,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thread_effort_accepts_native_config_and_rejects_ambiguous_settings() -> Result<()> {
+        assert_eq!(requested_effort(&json!({}))?, None);
+        assert_eq!(
+            requested_effort(&json!({"config":{"model_reasoning_effort":"persistent"}}))?,
+            Some(Effort::Persistent)
+        );
+        assert_eq!(
+            requested_effort(&json!({"reasoningEffort":"high"}))?,
+            Some(Effort::High)
+        );
+        for invalid in [
+            json!({"reasoningEffort":"disabled"}),
+            json!({"config":{"model_reasoning_effort":3}}),
+            json!({"config":{"model_reasoning_effort":"high"},"reasoningEffort":"low"}),
+        ] {
+            assert!(requested_effort(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_changed_snapshots_from_the_active_turn_are_staged() {
         let mut thread = Thread {
             core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
+            effort: None,
             store: None,
             revision: 0,
             code_mode: None,
+            restored_code_mode: None,
             active_code_mode: Mutex::default(),
         };
         let aborted = thread.begin_code_mode();

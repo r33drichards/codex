@@ -51,11 +51,19 @@ class _Client:
         self.ws = ws
         self.sequence = 0
 
-    def rpc(self, method, params, *, expected_error=None):
+    def rpc(self, method, params, *, expected_error=None, racing=False):
         self.sequence += 1
         self.ws.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
         reply = json.loads(self.ws.recv(timeout=110))
         _require(reply.get("id") == self.sequence, "Mismatched WebSocket reply")
+        # Both sockets opened the same empty thread. A fast winner can publish
+        # before its peer even starts inference. Only accept the stale-write
+        # rejection here, and still verify the sole winner by reading it back.
+        if racing and method == "turn/start" and "result" not in reply and reply.get("error") == {
+            "code": -32000,
+            "message": "Thread changed, full or busy. Reconnect and resume.",
+        }:
+            return None
         if expected_error is not None:
             _require(
                 "result" not in reply and reply.get("error", {}).get("code") == expected_error,
@@ -90,7 +98,10 @@ class _Client:
 
     def turn(self, text, answer, *, racing=False):
         params = {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]}
-        turn_id = self.rpc("turn/start", params)["turn"]["id"]
+        accepted = self.rpc("turn/start", params, racing=racing)
+        if accepted is None and racing:
+            return None
+        turn_id = accepted["turn"]["id"]
         started = False
         while True:
             event = json.loads(self.ws.recv(timeout=110))
@@ -173,10 +184,11 @@ def _race(session):
         b.resume(thread, [])
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(write, [a, b]))
-    statuses = sorted(turn["status"] for turn, _ in outcomes)
-    _require(statuses == ["completed", "failed"], "Expected exactly one committed writer")
-    _require(len({turn["id"] for turn, _ in outcomes}) == 2, "Writers shared a turn ID")
-    winner, nonce = next(pair for pair in outcomes if pair[0]["status"] == "completed")
+    accepted = [(turn, nonce) for turn, nonce in outcomes if turn is not None]
+    winners = [(turn, nonce) for turn, nonce in accepted if turn["status"] == "completed"]
+    _require(len(winners) == 1, "Expected exactly one committed writer")
+    _require(len({turn["id"] for turn, _ in accepted}) == len(accepted), "Writers shared a turn ID")
+    winner, nonce = winners[0]
     with session() as client:
         client.resume(thread, [winner])
     _recall(session, thread, winner, nonce, exclude=True)

@@ -1,32 +1,68 @@
 //! One bounded tool set per parent turn. Child turns get the MCP catalog only.
 use crate::{
     agents::Agents, code_mode::CodeMode, extensions, mcp::Mcp, model::Provider, quickjs,
-    thread::Thread,
+    recovery::Execution, thread::Thread,
 };
 use anyhow::{Result, ensure};
-use codex_core::{NestedTools, RemoteTools};
+use codex_core::{NestedTools, RemoteTools, TurnProgress};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
 pub struct Tools<'a> {
     parent: ThreadId,
-    remote: &'a mut Mcp,
+    remote: Mcp,
     agents: Agents,
+    run: &'a mut Execution,
     code_mode: CodeMode,
 }
 
 impl<'a> Tools<'a> {
-    pub fn new(remote: &'a mut Mcp, provider: &Provider, thread: &Thread) -> Self {
-        Self {
+    pub fn new(
+        remote: &Mcp,
+        provider: &Provider,
+        thread: &Thread,
+        run: &'a mut Execution,
+    ) -> Result<Self> {
+        let guard = run.guard(thread);
+        let mut remote = remote.clone();
+        remote.set_guard(guard.clone());
+        let mut agents = Agents::new(provider, &thread.core.hooks, guard);
+        agents.restore_submissions(run.submissions())?;
+        Ok(Self {
             parent: thread.core.id,
             remote,
             code_mode: CodeMode::new(thread.begin_code_mode()),
-            agents: Agents::new(provider, &thread.core.hooks),
-        }
+            agents,
+            run,
+        })
     }
 }
 
 impl RemoteTools for Tools<'_> {
+    fn resume_progress(&self) -> Option<TurnProgress> {
+        self.run.progress()
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        self.run.durable()
+    }
+
+    fn prepare_sample(&mut self, prompt: &mut Value, progress: &TurnProgress) -> Result<()> {
+        let snapshot = if !self.run.durable() {
+            Ok(None)
+        } else if self.agents.can_checkpoint() {
+            self.code_mode.checkpoint()
+        } else {
+            Err(anyhow::anyhow!("active subagents"))
+        };
+        self.run
+            .prepare(prompt, progress, snapshot, self.agents.submission_count())
+    }
+
+    fn before_tools(&mut self) -> Result<()> {
+        self.run.before_effects()
+    }
+
     fn definitions(&self) -> Vec<Value> {
         let mut definitions = self.remote.definitions();
         definitions.extend(self.agents.definitions());
@@ -84,11 +120,11 @@ impl RemoteTools for Tools<'_> {
         if CodeMode::handles(name) && quickjs::cells_enabled() {
             return self
                 .code_mode
-                .call(call_id, name, args, self.remote, nested)
+                .call(call_id, name, args, &self.remote, nested)
                 .await;
         }
         if name == quickjs::TOOL && quickjs::enabled() {
-            return quickjs::execute(args, self.remote, nested).await;
+            return quickjs::execute(args, &mut self.remote, nested).await;
         }
         self.call(name, args).await
     }
@@ -104,7 +140,7 @@ impl RemoteTools for Tools<'_> {
             );
             Ok(result["content"][0]["text"].clone())
         } else {
-            RemoteTools::call(self.remote, name, args).await
+            RemoteTools::call(&mut self.remote, name, args).await
         }
     }
 }

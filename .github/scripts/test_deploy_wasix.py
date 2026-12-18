@@ -421,3 +421,19 @@ class LiveCheckTests(unittest.TestCase):
     def test_same_version_cannot_pass_recall_test(self):
         with self.assertRaisesRegex(RuntimeError, "new version"):
             wasix_persistence.check(deploy.LIVE_URL, VERSION, TOKEN, {"version": VERSION})
+
+    def test_only_the_race_accepts_an_early_stale_writer_rejection(self):
+        socket = MagicMock()
+        client = wasix_persistence._Client(socket)
+        client.thread_id = "fixture"
+        stale = {"code": -32000, "message": "Thread changed, full or busy. Reconnect and resume."}
+        socket.recv.side_effect = [
+            json.dumps({"id": 1, "error": stale}),
+            json.dumps({"id": 2, "error": stale}),
+            json.dumps({"id": 3, "error": {**stale, "message": "Model not configured"}}),
+        ]
+        self.assertIsNone(client.turn("test", "ok", racing=True))
+        with self.assertRaisesRegex(RuntimeError, "turn/start failed"):
+            client.turn("test", "ok")
+        with self.assertRaisesRegex(RuntimeError, "turn/start failed"):
+            client.turn("test", "ok", racing=True)

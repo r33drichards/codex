@@ -1,6 +1,6 @@
 //! Model-driven collaboration. A parent turn owns all child IDs and mailboxes.
 //! Children run the same turn engine with a fresh allowlisted MCP client only.
-use crate::{mcp::Mcp, model::Provider};
+use crate::{mcp::Mcp, model::Provider, recovery::Guard};
 use anyhow::{Context, Result, bail, ensure};
 use codex_core::{CodexThread, ModelClient};
 use codex_hooks::Hooks;
@@ -22,6 +22,7 @@ pub struct Agents {
     enabled: bool,
     provider: Provider,
     hooks: Hooks,
+    guard: Option<Guard>,
     children: BTreeMap<String, Child>,
     spawned: Option<String>,
     messages: usize,
@@ -29,11 +30,12 @@ pub struct Agents {
 }
 
 impl Agents {
-    pub fn new(provider: &Provider, hooks: &Hooks) -> Self {
+    pub fn new(provider: &Provider, hooks: &Hooks, guard: Option<Guard>) -> Self {
         Self {
             enabled: env::var("CODEX_SUBAGENTS").as_deref() == Ok("1"),
             provider: provider.clone(),
             hooks: hooks.clone(),
+            guard,
             children: BTreeMap::new(),
             spawned: None,
             messages: 0,
@@ -47,6 +49,24 @@ impl Agents {
                 name,
                 "spawn_agent" | "wait_agent" | "send_input" | "close_agent"
             )
+    }
+
+    /// A completed child still owns a mailbox and history until explicitly closed.
+    pub fn can_checkpoint(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    pub fn submission_count(&self) -> usize {
+        self.messages
+    }
+
+    pub fn restore_submissions(&mut self, count: usize) -> Result<()> {
+        ensure!(
+            self.can_checkpoint() && self.messages == 0 && count <= MAX_MESSAGES,
+            "invalid child submission checkpoint"
+        );
+        self.messages = count;
+        Ok(())
     }
 
     pub fn definitions(&self) -> Vec<Value> {
@@ -98,9 +118,14 @@ impl Agents {
                 self.check_message(&message)?;
                 ensure!(self.children.len() < MAX_CHILDREN, "too many children");
                 let id = ThreadId::new();
-                let mut child =
-                    Child::start(id, &self.provider, self.hooks.clone(), self.changed.clone())
-                        .await?;
+                let mut child = Child::start(
+                    id,
+                    &self.provider,
+                    self.hooks.clone(),
+                    self.changed.clone(),
+                    self.guard.clone(),
+                )
+                .await?;
                 child.submit(message, false)?;
                 let key = id.to_string();
                 self.children.insert(key.clone(), child);
@@ -295,6 +320,7 @@ impl Child {
         provider: &Provider,
         hooks: Hooks,
         changed: Arc<Notify>,
+        guard: Option<Guard>,
     ) -> Result<Self> {
         let slot = SLOTS.try_acquire()?;
         let model = provider.client().await?;
@@ -316,7 +342,9 @@ impl Child {
                     let turn = job.id.to_string();
                     let running = async {
                         if remote.is_none() {
-                            remote = Some(Mcp::open(client.clone()).await?);
+                            let mut child_remote = Mcp::open(client.clone()).await?;
+                            child_remote.set_guard(guard.clone());
+                            remote = Some(child_remote);
                         }
                         run(
                             &mut thread,
@@ -416,4 +444,26 @@ async fn run(
     let answer = answer.to_owned();
     thread.commit(staged).await?;
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_does_not_reset_the_child_submission_limit() -> Result<()> {
+        let provider = Provider {
+            http: reqwest::Client::new(),
+            account: None,
+            model: "fixture".into(),
+        };
+        let mut agents = Agents::new(&provider, &Hooks::default(), None);
+        assert!(agents.can_checkpoint());
+        assert!(agents.restore_submissions(MAX_MESSAGES + 1).is_err());
+        agents.restore_submissions(MAX_MESSAGES)?;
+        assert_eq!(agents.submission_count(), MAX_MESSAGES);
+        assert!(agents.check_message("more work").is_err());
+        assert!(agents.restore_submissions(0).is_err());
+        Ok(())
+    }
 }

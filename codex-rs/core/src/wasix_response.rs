@@ -24,6 +24,43 @@ fn is_event_stream(header: &HeaderValue) -> bool {
         .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
 }
 
+/// Apply the same admission checks to fresh model calls and restored checkpoints.
+pub(crate) fn register_call(item: &ResponseItem, call_ids: &mut HashSet<String>) -> Result<()> {
+    let (ResponseItem::FunctionCall {
+        call_id,
+        name,
+        namespace,
+        ..
+    }
+    | ResponseItem::CustomToolCall {
+        call_id,
+        name,
+        namespace,
+        ..
+    }) = item
+    else {
+        bail!("expected model tool call");
+    };
+    if let ResponseItem::CustomToolCall { status, .. } = item {
+        // Only exec consumes raw source. Never treat a custom call
+        // as arguments for wait, an MCP tool, or a different host tool.
+        ensure!(
+            name == "exec" && matches!(status.as_deref(), None | Some("completed")),
+            "unsupported or incomplete custom tool call"
+        );
+    } else {
+        ensure!(name != "exec", "exec requires freeform input");
+    }
+    // Responses Lite may spell out the default namespace. Keep the
+    // original item for replay and resolve its name via the host allowlist.
+    ensure!(
+        ToolName::new(namespace.clone(), name).is_default_namespace() && !call_id.is_empty(),
+        "invalid tool call"
+    );
+    ensure!(call_ids.insert(call_id.clone()), "duplicate call ID");
+    Ok(())
+}
+
 pub(crate) struct Sample<'a> {
     events: Option<&'a mpsc::Sender<TurnEvent>>,
     step: usize,
@@ -110,36 +147,8 @@ impl<'a> Sample<'a> {
                     false,
                 );
             }
-            ResponseItem::FunctionCall {
-                call_id,
-                name,
-                namespace,
-                ..
-            }
-            | ResponseItem::CustomToolCall {
-                call_id,
-                name,
-                namespace,
-                ..
-            } => {
-                if let ResponseItem::CustomToolCall { status, .. } = &item {
-                    // Only exec consumes raw source. Never treat a custom call
-                    // as arguments for wait, an MCP tool, or a different host tool.
-                    ensure!(
-                        name == "exec" && matches!(status.as_deref(), None | Some("completed")),
-                        "unsupported or incomplete custom tool call"
-                    );
-                } else {
-                    ensure!(name != "exec", "exec requires freeform input");
-                }
-                // Responses Lite may spell out the default namespace. Keep the
-                // original item for replay and resolve its name via the host allowlist.
-                ensure!(
-                    ToolName::new(namespace.clone(), name).is_default_namespace()
-                        && !call_id.is_empty(),
-                    "invalid tool call"
-                );
-                ensure!(self.call_ids.insert(call_id.clone()), "duplicate call ID");
+            ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. } => {
+                register_call(&item, self.call_ids)?;
                 self.calls_in_step += 1;
                 ensure!(
                     self.calls_in_step <= crate::MAX_TOOL_CALLS_PER_STEP,

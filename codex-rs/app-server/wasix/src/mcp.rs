@@ -1,3 +1,4 @@
+use crate::{reasoning::Reasoning, recovery::Guard};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value as V, json};
@@ -185,6 +186,9 @@ impl Connection {
 pub struct Mcp {
     servers: Arc<BTreeMap<String, Connection>>,
     model_to_raw: Arc<BTreeMap<String, Binding>>,
+    // Per-turn state travels with nested dispatchers, never the shared connections.
+    guard: Option<Guard>,
+    reasoning: Option<Reasoning>,
 }
 
 // App-only tools must never be reachable through either model interface.
@@ -209,7 +213,17 @@ impl Mcp {
         Self {
             servers: Arc::default(),
             model_to_raw: Arc::default(),
+            guard: None,
+            reasoning: None,
         }
+    }
+
+    pub(crate) fn set_guard(&mut self, guard: Option<Guard>) {
+        self.guard = guard;
+    }
+
+    pub(crate) fn set_reasoning(&mut self, reasoning: Reasoning) {
+        self.reasoning = Some(reasoning);
     }
 
     pub async fn open(client: Client) -> Result<Self> {
@@ -238,6 +252,8 @@ impl Mcp {
         Ok(Self {
             servers: Arc::new(servers),
             model_to_raw: Arc::new(model_to_raw),
+            guard: None,
+            reasoning: None,
         })
     }
 
@@ -287,13 +303,27 @@ impl Mcp {
             "tool unavailable or invalid arguments"
         );
         let connection = self.servers.get(server).context("unknown MCP server")?;
-        connection
-            .rpc("tools/call", json!({"name":raw,"arguments":args}))
-            .await
+        let params = json!({"name":raw,"arguments":args});
+        // A cell or child may outlive the parent's last tool-batch check.
+        if let Some(guard) = &self.guard {
+            guard.check()?;
+        }
+        connection.rpc("tools/call", params).await
     }
 }
 
 impl codex_core::RemoteTools for Mcp {
+    fn prepare_sample(
+        &mut self,
+        prompt: &mut V,
+        _progress: &codex_core::TurnProgress,
+    ) -> Result<()> {
+        if let Some(reasoning) = &mut self.reasoning {
+            reasoning.apply(prompt, chrono::Utc::now().timestamp())?;
+        }
+        Ok(())
+    }
+
     fn definitions(&self) -> Vec<V> {
         self.model_to_raw
             .iter()
@@ -333,6 +363,69 @@ impl codex_core::RemoteTools for Mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloned_dispatcher_rechecks_revision_before_allocating_an_rpc_id() -> Result<()> {
+        use crate::storage::tests::{completed, messages, with_store};
+
+        let mut remote = Mcp::empty();
+        let server = EventServer::new(
+            Client::new(),
+            config::Config {
+                name: "test".into(),
+                url: Url::parse("http://127.0.0.1:0")?,
+                token: None,
+                version: LEGACY_VERSION.into(),
+                tools: vec!["write".into()],
+                events: false,
+                wake_on_event: false,
+                subscriptions: Vec::new(),
+            },
+        );
+        let mut tools = Map::new();
+        tools.insert("write".into(), json!({}));
+        remote.servers = Arc::new(BTreeMap::from([(
+            "test".into(),
+            Connection {
+                server,
+                events: false,
+                seq: AtomicU64::new(2),
+                tools,
+            },
+        )]));
+        with_store(|store, id| {
+            store.create(id)?;
+            remote.set_guard(Some(Guard::Ordinary(store.clone(), id, 0)));
+            let mut nested = remote.clone();
+            remote.set_guard(None);
+            store.append(id, 0, &messages()?, &completed(1))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let error = runtime
+                .block_on(nested.call("test", "write", json!({})))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "stale thread");
+            assert_eq!(remote.servers["test"].seq.load(Ordering::Relaxed), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn webhook_reasoning_is_local_to_the_turn() -> Result<()> {
+        use codex_core::{RemoteTools, TurnProgress};
+
+        let mut shared = Mcp::empty();
+        let mut webhook = shared.clone();
+        webhook.set_reasoning(Reasoning::new(Some(crate::reasoning::Effort::High), 0)?);
+        let progress = TurnProgress::default();
+        let mut prompt = json!({});
+        shared.prepare_sample(&mut prompt, &progress)?;
+        assert_eq!(prompt, json!({}));
+        webhook.prepare_sample(&mut prompt, &progress)?;
+        assert_eq!(prompt["reasoning"]["effort"], "high");
+        Ok(())
+    }
 
     fn legacy(tools: &Map<String, V>) -> Result<BTreeMap<String, String>> {
         let bindings = model_bindings(tools.keys().map(|name| ("remote".into(), name.clone())))?;

@@ -1,5 +1,7 @@
 //! Both transports stage the same core turn and persist only completed items.
-//! Dropping the WebSocket future on disconnect discards staged history.
+//! Only durable Persistent turns also checkpoint their unfinished work.
+use crate::reasoning::Effort;
+use crate::recovery::{Execution, Fence};
 use crate::thread::Thread;
 use crate::{compact, error, mcp::Mcp, millis, model::Provider, send, tools::Tools};
 use anyhow::Result;
@@ -10,7 +12,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub enum Trigger {
-    Client { input: TurnInput, id: Value },
+    Client {
+        input: TurnInput,
+        id: Value,
+        effort: Option<Effort>,
+    },
     Event(ResponseItem),
 }
 
@@ -23,6 +29,10 @@ struct ActiveTurn<'a> {
 impl ActiveTurn<'_> {
     async fn notify(&mut self, ws: &mut WebSocket, event: TurnEvent) -> Result<()> {
         let (method, mut params) = match event {
+            TurnEvent::Checkpoint(ack) => {
+                let _ = ack.send(self.items.clone());
+                return Ok(());
+            }
             TurnEvent::Started(item) => {
                 ("item/started", json!({"item":item,"startedAtMs":millis()}))
             }
@@ -46,6 +56,7 @@ pub(crate) async fn interrupt_request(
     text: &str,
     thread_id: &Value,
     turn_id: &str,
+    fence: Option<&Fence>,
 ) -> Result<bool> {
     let Ok(request) = serde_json::from_str::<Value>(text) else {
         send(ws, error(&Value::Null, -32700, "Invalid JSON")).await?;
@@ -63,6 +74,11 @@ pub(crate) async fn interrupt_request(
         send(ws, error(id, -32602, "Unknown active turn")).await?;
         return Ok(false);
     }
+    // Publish cancellation before acknowledging it. Losing the socket after
+    // this point must not schedule the interrupted task for another attempt.
+    if let Some(fence) = fence {
+        fence.clear()?;
+    }
     send(ws, json!({"id":id,"result":{}})).await?;
     Ok(true)
 }
@@ -78,7 +94,36 @@ pub async fn run(
     // Attempts on different sockets must remain distinguishable even when
     // only one succeeds in publishing the next storage revision.
     let turn_id = uuid::Uuid::new_v4().to_string();
-    let mut turn = json!({"id":turn_id,"items":[],"status":"inProgress","startedAt":millis()/1000});
+    let started = chrono::Utc::now().timestamp();
+    let effort = match &trigger {
+        Trigger::Client { effort, .. } => *effort,
+        Trigger::Event(_) => thread.effort,
+    };
+    let mut run = Execution::new(effort, started)?;
+    if let Trigger::Client { input, id, .. } = &trigger
+        && effort == Some(Effort::Persistent)
+        && thread.is_durable()
+    {
+        // Capture the post-compaction revision before acknowledging the turn.
+        let prepared = async {
+            compact::before_turn(thread, model).await?;
+            run.start(thread, provider, &turn_id, started, input).await
+        }
+        .await;
+        if prepared.is_err() {
+            return send(
+                ws,
+                error(
+                    id,
+                    -32000,
+                    "Could not claim persistent turn. Reconnect and verify thread state.",
+                ),
+            )
+            .await;
+        }
+    }
+    let fence = run.fence();
+    let mut turn = json!({"id":turn_id,"items":[],"status":"inProgress","startedAt":started});
     let thread_id = &json!(thread.core.id);
     if let Trigger::Client { id, .. } = &trigger {
         send(ws, json!({"id":id,"result":{"turn":turn}})).await?;
@@ -96,8 +141,10 @@ pub async fn run(
     let (tx, mut events) = mpsc::channel(16);
     let result = {
         let running = async {
-            compact::before_turn(thread, model).await?;
-            let mut tools = Tools::new(remote, provider, thread);
+            if !run.durable() {
+                compact::before_turn(thread, model).await?;
+            }
+            let mut tools = Tools::new(remote, provider, thread, &mut run)?;
             match trigger {
                 Trigger::Client { input, .. } => {
                     thread
@@ -119,7 +166,7 @@ pub async fn run(
                 frame=ws.recv()=>match frame.transpose()?{
                     None|Some(Message::Close(_))=>return Ok(()),
                     Some(Message::Text(text))=>{
-                        if interrupt_request(ws, &text, thread_id, &turn_id).await?{break None}
+                        if interrupt_request(ws, &text, thread_id, &turn_id,fence.as_ref()).await?{break None}
                     }
                     _=>{}
                 },
@@ -146,14 +193,21 @@ pub async fn run(
         }
         Some(Ok(staged)) => {
             turn["status"] = json!("completed");
-            if thread.commit(staged, &turn).await.is_ok() {
+            let previous = thread.effort;
+            thread.effort = effort;
+            let committed =
+                run.before_commit(thread).is_ok() && thread.commit(staged, &turn).await.is_ok();
+            run.finish()?;
+            if committed {
                 json!("completed")
             } else {
+                thread.effort = previous;
                 turn["error"] = json!({"message":"Turn could not be committed. Reconnect and verify thread state before retrying."});
                 json!("failed")
             }
         }
         Some(Err(_)) => {
+            run.finish()?;
             // Transport errors may carry upstream URLs or sensitive response text.
             turn["error"] = json!({"message":"Unable to complete the model turn"});
             json!("failed")
@@ -166,9 +220,12 @@ pub async fn run(
     .await
 }
 
-/// A scheduled turn has no connected client to drain the event channel.
-/// Pump events alongside inference so a long stream cannot block the model.
-pub async fn heartbeat(
+pub(crate) enum Background {
+    Scheduled(String),
+    Recovered(TurnInput),
+}
+
+pub(crate) async fn heartbeat(
     thread: &mut Thread,
     model: &ModelClient,
     remote: &mut Mcp,
@@ -176,26 +233,75 @@ pub async fn heartbeat(
     envelope: String,
     provider: &Provider,
 ) -> Result<()> {
-    let started = millis() / 1000;
+    crate::recovery::available(thread)?;
+    let started = chrono::Utc::now().timestamp();
+    let mut run = Execution::new(thread.effort, started)?;
     compact::before_turn(thread, model).await?;
-    let mut tools = Tools::new(remote, provider, thread);
+    background(
+        thread,
+        model,
+        remote,
+        turn_id,
+        started,
+        Background::Scheduled(envelope),
+        provider,
+        &mut run,
+    )
+    .await
+}
+
+/// A background turn has no WebSocket to drain its item channel. On recovery,
+/// start with the public prefix saved alongside the model/tool checkpoint.
+pub(crate) async fn background(
+    thread: &mut Thread,
+    model: &ModelClient,
+    remote: &mut Mcp,
+    turn_id: &str,
+    started: i64,
+    source: Background,
+    provider: &Provider,
+    run: &mut Execution,
+) -> Result<()> {
+    let mut items = run.progress().map(|p| p.public).unwrap_or_default();
     let (tx, mut events) = mpsc::channel(16);
-    let running = thread
-        .core
-        .stage_heartbeat(turn_id, model, &mut tools, envelope, tx);
-    let collect = async {
-        let mut items = Vec::new();
-        while let Some(event) = events.recv().await {
-            if let TurnEvent::Completed(item) = event {
-                items.push(item);
+    let (staged, items) = {
+        let mut tools = Tools::new(remote, provider, thread, run)?;
+        let running = async {
+            match source {
+                Background::Scheduled(envelope) => {
+                    thread
+                        .core
+                        .stage_heartbeat(turn_id, model, &mut tools, envelope, tx)
+                        .await
+                }
+                Background::Recovered(input) => {
+                    thread
+                        .core
+                        .stage_input(turn_id, model, &mut tools, input, tx)
+                        .await
+                }
             }
-        }
-        items
+        };
+        let collect = async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    TurnEvent::Completed(item) => items.push(item),
+                    TurnEvent::Checkpoint(ack) => {
+                        let _ = ack.send(items.clone());
+                    }
+                    _ => {}
+                }
+            }
+            items
+        };
+        tokio::join!(running, collect)
     };
-    let (staged, items) = tokio::join!(running, collect);
+    let staged = staged?;
     let completed = json!({
         "id":turn_id,"items":items,"status":"completed",
         "startedAt":started,"completedAt":millis()/1000,
     });
-    thread.commit(staged?, &completed).await
+    run.before_commit(thread)?;
+    thread.commit(staged, &completed).await?;
+    run.finish()
 }

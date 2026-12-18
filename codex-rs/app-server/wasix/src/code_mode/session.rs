@@ -13,17 +13,43 @@ use codex_code_mode_protocol::{
 use mcp_js_runtime::{Config, Event, ExecutionRequest, ExecutionStatus, Observation, Runtime};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct Provider(pub Arc<CodeModeState>);
+pub(super) struct Provider {
+    state: Arc<CodeModeState>,
+    // The native session trait intentionally has no engine-specific snapshot API.
+    // Keep a non-owning handle to this turn's adapter for checkpointing.
+    adapter: Mutex<Weak<Adapter>>,
+}
+
+impl Provider {
+    pub(super) fn new(state: Arc<CodeModeState>) -> Self {
+        Self {
+            state,
+            adapter: Mutex::default(),
+        }
+    }
+
+    pub(super) fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
+        let adapter = self
+            .adapter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("Code Mode session unavailable"))?;
+        let active = adapter.active.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(active.is_empty(), "Code Mode observations pending");
+        adapter.draft.snapshot().map_err(anyhow::Error::msg)
+    }
+}
 
 impl CodeModeSessionProvider for Provider {
     fn create_session(&self) -> CodeModeSessionProviderFuture<'_> {
         Box::pin(async {
-            let draft = Arc::new(Draft::new(self.0.snapshot())?);
+            let draft = Arc::new(Draft::new(self.state.snapshot())?);
             let config = Config {
                 policy: Some(format!(
                     r#"{}
@@ -38,20 +64,26 @@ allow if {{ input.capability == "cancel_execution" }}"#,
                 .await
                 .map_err(|_| "Code Mode runtime initialization failed")?
                 .map_err(|_| "Unable to open the Code Mode session")?;
-            Ok(Arc::new(Adapter {
+            let adapter = Arc::new(Adapter {
                 runtime,
                 draft,
-                active: Mutex::default(),
-                state: self.0.clone(),
-            }) as Arc<dyn CodeModeSession>)
+                active: Arc::default(),
+                state: self.state.clone(),
+            });
+            *self.adapter.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&adapter);
+            Ok(adapter as Arc<dyn CodeModeSession>)
         })
     }
 }
 
+// A worker can close before a wait collects its final observation. Keep its
+// entry through that wait so a crash cannot discard buffered output.
+type ActiveCells = Arc<Mutex<HashMap<CellId, Worker>>>;
+
 struct Adapter {
     runtime: Runtime,
     draft: Arc<Draft>,
-    active: Mutex<HashMap<CellId, Worker>>,
+    active: ActiveCells,
     state: Arc<CodeModeState>,
 }
 
@@ -119,15 +151,15 @@ impl CodeModeSession for Adapter {
             );
             host.started(id.clone());
             let worker = host.worker.clone();
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.retain(|_, worker| !worker.closed.is_cancelled());
-            active.insert(id.clone(), worker.clone());
+            let active = self.active.clone();
+            active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), worker);
             let ms = request.yield_time_ms.unwrap_or(DEFAULT_EXEC_YIELD_TIME_MS);
             let runtime = self.runtime.clone();
             Ok(StartedCell::from_future(id.clone(), async move {
-                Ok(observe(runtime, id, ms, preempt, Some(worker))
-                    .await?
-                    .into())
+                Ok(observe(runtime, id, ms, preempt, active).await?.into())
             }))
         })
     }
@@ -142,7 +174,7 @@ impl CodeModeSession for Adapter {
             request.cell_id.clone(),
             request.yield_time_ms,
             preempt,
-            self.worker(&request.cell_id),
+            self.active.clone(),
         ))
     }
 
@@ -182,7 +214,7 @@ impl CodeModeSession for Adapter {
             })
             .await
             .map_err(|_| "Code Mode observer stopped")??;
-            Ok(convert(id, observation))
+            Ok(collect(&self.active, id, observation))
         })
     }
 
@@ -222,7 +254,7 @@ async fn observe(
     id: CellId,
     ms: u64,
     preempt: Option<CancellationToken>,
-    worker: Option<Worker>,
+    active: ActiveCells,
 ) -> Result<WaitOutcome, String> {
     let observer = runtime.clone();
     let key = id.clone();
@@ -245,12 +277,27 @@ async fn observe(
         .map_err(|_| "Code Mode observation failed")?;
     // The runtime wakes terminal waiters just before releasing its host.
     // Return the worker slot before the model can start another execution.
-    if observed.status != ExecutionStatus::Yielded
-        && let Some(worker) = worker
-    {
-        drain(worker).await?;
+    if observed.status != ExecutionStatus::Yielded {
+        let worker = active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        if let Some(worker) = worker {
+            drain(worker).await?;
+        }
     }
-    Ok(convert(id, observed))
+    Ok(collect(&active, id, observed))
+}
+
+fn collect(active: &ActiveCells, id: CellId, observation: Observation) -> WaitOutcome {
+    if !matches!(
+        observation.status,
+        ExecutionStatus::Yielded | ExecutionStatus::Unknown
+    ) {
+        active.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+    convert(id, observation)
 }
 
 fn convert(cell_id: CellId, observation: Observation) -> WaitOutcome {
@@ -307,9 +354,54 @@ mod tests {
     use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
 
     #[tokio::test]
+    async fn checkpoint_requires_collecting_even_a_finished_cell() -> Result<(), String> {
+        let mut mode = crate::code_mode::CodeMode::new(Arc::new(CodeModeState::default()));
+        assert_eq!(mode.checkpoint().unwrap(), None);
+        let session = mode.provider.create_session().await?;
+        mode.session = Some(session.clone());
+        let cell = session
+            .execute(
+                ExecuteRequest {
+                    tool_call_id: "checkpoint".into(),
+                    enabled_tools: vec![],
+                    source: "store('score', 7); text('done')".into(),
+                    yield_time_ms: Some(5_000),
+                    max_output_tokens: None,
+                },
+                Arc::new(NoopCodeModeSessionDelegate),
+                None,
+            )
+            .await?;
+        let worker = mode
+            .provider
+            .adapter
+            .lock()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+            .worker(&cell.cell_id)
+            .unwrap();
+        drain(worker).await?;
+        assert!(mode.checkpoint().is_err());
+        assert!(matches!(
+            cell.initial_response().await?,
+            RuntimeResponse::Result {
+                error_text: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            mode.checkpoint().unwrap(),
+            Some(serde_json::json!({"score":7}))
+        );
+        session.shutdown().await
+    }
+
+    #[tokio::test]
     async fn preempt_keeps_the_cell_alive_and_termination_closes_it_once() -> Result<(), String> {
         let state = Arc::new(CodeModeState::default());
-        let session = Provider(state.clone()).create_session().await?;
+        let provider = Provider::new(state.clone());
+        let session = provider.create_session().await?;
         let preempt = CancellationToken::new();
         let request = ExecuteRequest {
             tool_call_id: "call".into(),
@@ -334,10 +426,12 @@ mod tests {
             .expect("preempt must wake the observer")
             .expect("observer task")?;
         assert!(matches!(yielded, RuntimeResponse::Yielded {cell_id, ..} if cell_id==id));
+        assert!(provider.checkpoint().is_err());
         assert!(matches!(
             session.terminate(id.clone().into()).await?,
             WaitOutcome::LiveCell(RuntimeResponse::Terminated { .. })
         ));
+        assert!(provider.checkpoint().is_ok());
         assert!(matches!(
             session
                 .wait(

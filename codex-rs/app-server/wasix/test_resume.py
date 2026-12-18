@@ -10,6 +10,13 @@ import test
 from websockets.sync.client import connect
 
 
+class ResumeModel(test.Mock):
+    def respond(self, step):
+        # No inference for a stale writer. Skip the shared fixture's denied
+        # tool and follow-up, going directly to the simulated stream failure.
+        super().respond(step if step < 6 else step + 2)
+
+
 @contextmanager
 def session(url):
     headers = {"Authorization": "Bearer " + test.TEST_TOKEN}
@@ -74,26 +81,27 @@ def write_turns(server, volume, ephemeral_id):
         assert client.rpc("turn/start", params) == -32602
         first = client.turn(tid, "JSON", "success", calls=("call_json",))
         turns = [("JSON", first)]
-        # Both processes start at the same revision. The second writer gets a
-        # valid model answer but must fail to commit over the newer revision.
+        # Both processes start at the same revision. Reject the stale writer
+        # before sampling or dispatching any tools on outdated context.
         with test.host(server, volume) as peer, session(peer) as stale:
             resume(stale, tid, turns)
             second = client.turn(tid, "SSE", "streamed", calls=("call_a", "call_b"))
             turns.append(("SSE", second))
-            rejected = stale.turn(tid, "stale writer")
-            assert len(server.samples) == 7
+            params = {"threadId": tid, "input": [{"type": "text", "text": "stale writer"}]}
+            assert stale.rpc("turn/start", params) == -32000
+            assert len(server.samples) == 5
         failed = client.turn(tid, "failed turn")
         interrupted = client.turn(tid, "interrupted turn", stall=server.stalled)
         server.release.set()
-    attempts = {turn["id"] for turn in (first, second, rejected, failed, interrupted)}
-    assert len(attempts) == 5
+    attempts = {turn["id"] for turn in (first, second, failed, interrupted)}
+    assert len(attempts) == 4
     return tid, turns, attempts
 
 
 def check_history(server):
     # Compare the complete model input, including non-display data, with the
     # last good in-memory history immediately before failure and interruption.
-    failed, interrupted, resumed = [s["input"] for s in server.samples[7:10]]
+    failed, interrupted, resumed = [s["input"] for s in server.samples[5:8]]
     history = resumed[:-1]
     assert history == failed[:-1] == interrupted[:-1]
     assert [item["content"][0]["text"] for item in history if item.get("role") == "user"] == [
@@ -130,6 +138,7 @@ def check_records(volume, url, tid):
 
 def main():
     with TemporaryDirectory() as volume, test.fixture() as server:
+        server.RequestHandlerClass = ResumeModel
         ephemeral_id = check_ephemeral(server)
         tid, turns, attempts = write_turns(server, volume, ephemeral_id)
         with test.host(server, volume) as url:
