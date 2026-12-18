@@ -8,8 +8,8 @@ volume and credentials for each tenant.
 
 With a state directory configured, `thread/start` persists a thread by
 default. Send `{"ephemeral":true}` in its params to keep that thread out of
-the store. Treat stored conversations and tool output as sensitive. Anyone
-with the app's bearer token can act as the same client. Thread IDs do not
+the store. Treat stored conversations and tool output as sensitive. All
+authorized WebSocket clients share the same storage. Thread IDs do not
 provide tenant isolation.
 
 [Code Mode](QUICKJS.md) stores changed JSON snapshots alongside the turn
@@ -37,10 +37,19 @@ It waits for two automatic turns and deletes its test schedule.
 
 The [deployment script](../../../.github/scripts/deploy_wasix.py) uses
 `WASMER_TOKEN` with the Wasmer CLI to read the active version's
-`user_yaml_config` privately. It passes the existing app-specific `APP_TOKEN`
-through a temporary `--env-file`. Authorized Wasmer app administrators can
-read this test token in version configuration. Keep it exclusive to this app
-and keep raw CLI output out of logs.
+`user_yaml_config` privately. Only the deployment job can request a
+short-lived JWT from GitHub Actions. The synthetic app checks the GitHub
+issuer, the app's HTTPS origin as audience and the exact subject
+`repo:r33drichards/codex:environment:wasmer-edge`. Restrict that GitHub
+environment to `main`. If the repository uses a custom or immutable subject
+format, update both the manifest and the deployment script before rollout.
+The JWT stays in the client. The scheduled job keeps its own credential.
+
+When migrating an existing shared-token release, the workflow first
+activates a JWT-only baseline. It then runs the checks below across two
+distinct JWT-only releases. It never uses the old shared credential.
+If migration fails after activation, rollback restores the original release
+and its authentication policy.
 
 1. Before staging, the workflow writes a random value into a durable thread
    and reconnects to verify the saved turn on the active version. It checks
@@ -71,7 +80,8 @@ WASM=target/codex-mcp.webc python3 test_resume.py
 ```
 
 For a manual check, set `WASIX_ENV_FILE` to a private file outside the
-checkout containing a fresh `APP_TOKEN` and `MCP_SERVERS={}`. Leave out
+checkout containing the [OIDC settings](README.md#websocket-authentication)
+and `MCP_SERVERS={}`. Obtain a matching JWT for the client. Leave out
 model credentials for this check. Wasmer's `--offline` flag applies only
 to package resolution.
 
@@ -112,8 +122,9 @@ wasmer deploy --owner "${WASMER_OWNER:?set WASMER_OWNER}" --path "$manifest" --n
 ```
 
 The first deployment creates the app and volume. The server cannot start
-until you configure its secrets. In the new app's **Environment Variables**
-tab, set a unique, high-entropy `APP_TOKEN` and `MCP_SERVERS={}`.
+until you configure its issuer and audience. In the new app's **Environment
+Variables** tab, set `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_SUBJECT` for the
+owner and `MCP_SERVERS={}`.
 Mark credentials sensitive and choose **Save and redeploy**. Configure
 [remote tools](MULTI_MCP.md) and [model access](README.md#configuration)
 only as needed. [ChatGPT login](CHATGPT.md) requires a private app. Keep keys in

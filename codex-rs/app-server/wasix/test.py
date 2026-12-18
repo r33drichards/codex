@@ -14,12 +14,13 @@ from tempfile import TemporaryFile
 from urllib.request import urlopen
 
 import jsonschema
+import test_oidc
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 SCHEMA = Path(__file__).resolve().parents[2] / "app-server-protocol/schema/json"
 MODEL_TOOL = "mcp__remote__echo"
-TEST_TOKEN = os.urandom(24).hex()
+TEST_TOKEN = None  # Populated when the first host starts its loopback issuer.
 NOTIFICATIONS = {
     "turn/started": "TurnStartedNotification",
     "item/started": "ItemStartedNotification",
@@ -438,12 +439,15 @@ def host(
     server, volume=None, *, hook_trace=None, heartbeat_token=None, chatgpt_key=None,
     extensions=None, extra_env=None, remove_env=(),
 ):
+    global TEST_TOKEN
+    oidc = test_oidc.issuer()
+    TEST_TOKEN = oidc.token
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{server.server_port}"
     env = {
-        "APP_TOKEN": TEST_TOKEN,
+        **oidc.env,
         "MCP_URL": base + "/mcp",
         "MCP_TOOLS": "echo",
         "MCP_TOKEN": "mcp-test",
@@ -493,17 +497,25 @@ def host(
 
 
 def main():
-    with fixture() as server, TemporaryFile() as trace, host(server, hook_trace=trace) as url:
+    legacy = os.urandom(32).hex()
+    with (
+        fixture() as server,
+        TemporaryFile() as trace,
+        host(server, hook_trace=trace, extra_env={"APP_TOKEN": legacy}) as url,
+    ):
         expect_hooks = hook_checker(trace)
-        try:
-            with connect(url):
-                raise AssertionError("Missing token accepted")
-        except InvalidStatus as exc:
-            assert exc.response.status_code == 401
+        rejected = {"missing": None, "legacy APP_TOKEN": legacy, **test_oidc.issuer().rejected}
+        for reason, token in rejected.items():
+            headers = {} if token is None else {"Authorization": "Bearer " + token}
+            try:
+                with connect(url, additional_headers=headers):
+                    raise AssertionError(f"Accepted token with {reason}")
+            except InvalidStatus as exc:
+                assert exc.response.status_code == 401, reason
         with connect(url, additional_headers={"Authorization": "Bearer " + TEST_TOKEN}) as ws:
             check(ws, server, expect_hooks)
         check_trace_privacy(expect_hooks("SessionEnd"), server)
-        print("Wasmer MCP, model turns, stream failure, interrupt and hook checks passed")
+        print("Wasmer JWT, MCP, model turns, stream failure, interrupt and hook checks passed")
 
 
 if __name__ == "__main__":

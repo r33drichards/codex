@@ -59,11 +59,6 @@ pub(crate) fn http_client() -> Result<reqwest::ClientBuilder> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let auth = env::var("APP_TOKEN")?;
-    ensure!(
-        auth.len() >= 24 && !auth.chars().any(char::is_whitespace),
-        "APP_TOKEN must be at least 24 characters"
-    );
     Mcp::validate_config()?;
     extensions::init()?;
     quickjs::init()?;
@@ -74,11 +69,11 @@ async fn main() -> Result<()> {
     let storage = env::var_os("CODEX_STATE_DIR")
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;
-    let oidc = env::var("OIDC_ISSUER")
-        .ok()
-        .filter(|issuer| !issuer.is_empty())
-        .map(|issuer| std::sync::Arc::new(oidc::Oidc::new(issuer, client.clone())));
     let provider = Provider::new(client)?;
+    let oidc = std::sync::Arc::new(oidc::Oidc::configured(
+        provider.http.clone(),
+        provider.account.is_some(),
+    )?);
     let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
     let mut app = Router::new().route("/health", get(|| async { "ok" }));
     // The Edge job can only request a scan. Neither the clock nor the
@@ -87,7 +82,9 @@ async fn main() -> Result<()> {
     if heartbeat_enabled {
         let token = env::var("CODEX_HEARTBEAT_TOKEN")?;
         ensure!(
-            token.len() >= 32 && token != auth && !token.chars().any(char::is_whitespace),
+            token.len() >= 32
+                && !token.chars().any(char::is_whitespace)
+                && !env::var("APP_TOKEN").is_ok_and(|old| old == token),
             "configure a distinct private CODEX_HEARTBEAT_TOKEN"
         );
         let scheduler = scheduler::Scheduler::new(
@@ -103,7 +100,7 @@ async fn main() -> Result<()> {
                 // Edge fetch jobs can lose their Authorization header in transit.
                 // Accept the dedicated credential as the entire POST body instead.
                 let valid = if headers.contains_key("authorization") {
-                    authorized(&headers, &token)
+                    bearer(&headers) == Some(token.as_str())
                 } else {
                     body.as_ref() == token.as_bytes()
                 };
@@ -121,21 +118,10 @@ async fn main() -> Result<()> {
     let app = app.route(
         "/",
         get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
-            // Shared APP_TOKEN, or a JWT from the OIDC_ISSUER realm
-            // when configured. Anything else is rejected.
-            let bearer = headers
-                .get("authorization")
-                .and_then(|x| x.to_str().ok())
-                .and_then(|x| x.strip_prefix("Bearer "));
-            let authorized = match bearer {
-                Some(token) if token == auth => true,
-                Some(token) => match &oidc {
-                    Some(oidc) => oidc.validate(token).await,
-                    None => false,
-                },
-                None => false,
+            let Some(jwt) = bearer(&headers) else {
+                return StatusCode::UNAUTHORIZED.into_response();
             };
-            if !authorized {
+            if !oidc.validate(jwt).await {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             ws.max_message_size(4 * 1024 * 1024)
@@ -150,10 +136,13 @@ async fn main() -> Result<()> {
     axum::serve(listener, app).await?;
     Ok(())
 }
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
-    headers
-        .get("authorization")
-        .is_some_and(|value| value.as_bytes() == format!("Bearer {token}").as_bytes())
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all("authorization").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.strip_prefix("Bearer ")
 }
 
 async fn send(ws: &mut WebSocket, v: V) -> Result<()> {

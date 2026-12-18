@@ -53,9 +53,12 @@ its `threads` mount can delete stored history. Keep credentials out of Git.
 
 ## Verify live scheduled recall
 
-From the repository root, privately export the durable test app's `APP_TOKEN`
-and its active `VERSION_ID` (`dav_…`). Use Python with `websockets==16.0`.
-Keep the receipt path until cleanup is confirmed.
+Use the `wasmer-edge` deployment environment with `id-token: write`.
+From the repository root, set `VERSION_ID` to the active release (`dav_…`).
+The test needs a fresh GitHub Actions JWT with the [synthetic app's audience
+and subject](../DURABILITY.md#automated-persistence-test). Pass it privately
+via `CODEX_JWT` and refresh it before retrying cleanup if needed. Use Python
+with `websockets==16.0`. Keep the receipt path until cleanup is confirmed.
 
 ```sh
 receipt="$(mktemp -d /tmp/wasix-scheduled.XXXXXXXX)/receipt.json"

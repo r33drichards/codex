@@ -13,6 +13,10 @@ volumes:
 env:
   PORT: "8080"
   CODEX_STATE_DIR: /data
+  # Only the GitHub Actions deployment environment can sign in to this fixture.
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
+  OIDC_AUDIENCE: https://codex-store-f8330fbf7c.wasmer.app
+  OIDC_SUBJECT: repo:r33drichards/codex:environment:wasmer-edge
   MCP_URL: https://codex-store-fx-f8330fbf7c.wasmer.app/mcp
   RESPONSES_URL: https://codex-store-fx-f8330fbf7c.wasmer.app/responses
   OPENAI_MODEL: fixture

@@ -1,6 +1,6 @@
 """Observe two real Edge job invocations over the authenticated app WebSocket.
 
-Set APP_TOKEN and VERSION_ID in the environment. Supply a private receipt path
+Set CODEX_JWT and VERSION_ID in the environment. Supply a private receipt path
 outside the checkout. --cleanup retries only this test's schedule.
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
-from wasix_persistence import _Failure, _session
+from wasix_persistence import JWT_PATTERN, _Failure, _session
 
 ORIGIN = "https://codex-store-f8330fbf7c.wasmer.app"
 PROMPT = "Recall the value"
@@ -190,11 +190,11 @@ def main():
     parser.add_argument("--cleanup", action="store_true")
     args = parser.parse_args()
     receipt = args.receipt
-    version, token = os.environ["VERSION_ID"], os.environ["APP_TOKEN"]
+    version, token = os.environ["VERSION_ID"], os.environ["CODEX_JWT"]
     check(
         re.fullmatch(r"dav_[A-Za-z0-9]+", version)
-        and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token),
-        "Invalid version or app bearer",
+        and JWT_PATTERN.fullmatch(token),
+        "Invalid version or client JWT",
     )
     session = partial(_session, ORIGIN, version, token)
     previous = json.loads(receipt.read_text()) if receipt.exists() else None

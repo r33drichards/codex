@@ -11,8 +11,9 @@ independent tasks.
    Responses provider, model and MCP server. Grant only the tools you want
    it to use unattended. All schedules in the app share this configuration.
 2. Set a private `CODEX_HEARTBEAT_TOKEN` in the app. Generate at least 32
-   random bytes, for example with `openssl rand -hex 32`. Use a separate
-   value from `APP_TOKEN`. Omitting the token disables both the HTTP route
+   random bytes, for example with `openssl rand -hex 32`. This credential
+   authorizes only the scheduler POST. WebSocket clients still need a JWT.
+   Omitting the token disables both the HTTP route
    and schedule management.
 3. Configure one [Wasmer job](https://docs.wasmer.io/edge/configuration/jobs/)
    for the app. Use the following block in a **private** deployment manifest.

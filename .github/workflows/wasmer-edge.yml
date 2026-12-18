@@ -94,6 +94,9 @@ jobs:
     name: Deploy and verify durable threads on Wasmer Edge
     needs: build
     if: github.repository == 'r33drichards/codex' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment:

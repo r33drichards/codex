@@ -70,6 +70,8 @@ fn token(key: &str) -> Result<String> {
         "invalid MCP bearer"
     );
     for private in [
+        // Never send a client credential (including a stale legacy one) upstream.
+        "CODEX_JWT",
         "APP_TOKEN",
         "CODEX_HEARTBEAT_TOKEN",
         "CODEX_CHATGPT_AUTH_KEY",
