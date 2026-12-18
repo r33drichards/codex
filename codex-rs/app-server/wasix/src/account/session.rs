@@ -6,6 +6,7 @@ use super::{Account, State};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use codex_core::{ResponseFuture, ResponsesTransport};
+use codex_protocol::ThreadId;
 use codex_protocol::account::PlanType;
 use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -251,8 +252,55 @@ pub(super) fn updated(login: Option<&Login>) -> Value {
     }})
 }
 
+// Gateways read the routing fields before large input items. Keep them
+// first on the wire, matching the native ResponsesApiRequest field order.
+#[derive(Serialize)]
+struct ChatGptPrompt {
+    model: String,
+    stream: bool,
+    #[serde(flatten)]
+    body: serde_json::Map<String, Value>,
+    #[serde(skip)]
+    thread_id: String,
+    #[serde(skip)]
+    lite: bool,
+}
+
+impl ChatGptPrompt {
+    fn new(thread_id: ThreadId, mut prompt: Value) -> Result<Self> {
+        let thread_id = thread_id.to_string();
+        let model = prompt["model"]
+            .as_str()
+            .context("missing model")?
+            .to_owned();
+        ensure!(prompt["stream"] == true, "streaming required");
+        let lite = model.starts_with("gpt-") && model.ends_with("-astra");
+        if lite {
+            prompt["prompt_cache_key"] = json!(thread_id);
+            super::lite::prepare(&mut prompt)?;
+        }
+        let Value::Object(mut body) = prompt else {
+            bail!("invalid prompt")
+        };
+        body.remove("model");
+        body.remove("stream");
+        let request = Self {
+            model,
+            stream: true,
+            body,
+            thread_id,
+            lite,
+        };
+        ensure!(
+            serde_json::to_vec(&request)?.len() <= 4 * 1024 * 1024,
+            "context full"
+        );
+        Ok(request)
+    }
+}
+
 impl Session {
-    async fn post(&self, prompt: &Value, login: &Login, route: Route) -> Result<Response> {
+    async fn post(&self, prompt: &ChatGptPrompt, login: &Login, route: Route) -> Result<Response> {
         // Discovery can take seconds. A logout or rotation on another socket
         // during that request must take effect before we submit a new prompt.
         ensure!(
@@ -274,16 +322,32 @@ impl Session {
             .header("ChatGPT-Account-ID", &login.account_id)
             .header("originator", "codex_cli_rs")
             .header("Accept", "text/event-stream");
+        if prompt.lite {
+            request = request
+                .header("x-openai-internal-codex-responses-lite", "true")
+                .header("session-id", &prompt.thread_id)
+                .header("thread-id", &prompt.thread_id)
+                .header("x-client-request-id", &prompt.thread_id);
+        }
         if let Some(header) = route.header {
             request = request.header("X-OpenAI-Account-Routing-Override", header);
         }
-        Ok(request.json(prompt).send().await?)
+        Ok(request
+            .header("Accept-Encoding", "identity")
+            .json(prompt)
+            .send()
+            .await?)
     }
 }
 
 impl ResponsesTransport for Session {
-    fn send(&self, prompt: Value) -> ResponseFuture<'_> {
+    fn expects_event_stream(&self) -> bool {
+        true
+    }
+
+    fn send(&self, thread_id: ThreadId, prompt: Value) -> ResponseFuture<'_> {
         Box::pin(async move {
+            let prompt = ChatGptPrompt::new(thread_id, prompt)?;
             let generation = Some(self.generation);
             let (login, route) = self
                 .account

@@ -114,13 +114,38 @@ class ChatGPT(test.Mock):
             assert self.headers["Authorization"] == "Bearer " + server.tokens["access_token"]
             assert self.headers["ChatGPT-Account-ID"] == ACCOUNT
             assert self.headers["X-OpenAI-Account-Routing-Override"] == "us_cr"
-            assert body["model"] == "fixture" and body["stream"] and not body["store"]
+            assert list(body)[:2] == ["model", "stream"]
+            assert body["stream"] and not body["store"]
+            if body["model"] == "gpt-6.3-astra":
+                assert self.headers["x-openai-internal-codex-responses-lite"] == "true"
+                assert self.headers["thread-id"] == body["prompt_cache_key"]
+                assert "tools" not in body and "instructions" not in body
+                assert not body["parallel_tool_calls"] and body["reasoning"]["context"] == "all_turns"
+                tools, instructions = body["input"][:2]
+                assert tools["type"] == "additional_tools"
+                assert tools["tools"][0]["name"] == "functions"
+                assert tools["tools"][0]["tools"][0]["name"] == test.MODEL_TOOL
+                assert instructions["role"] == "developer"
+            else:
+                assert body["model"] == "fixture"
+                assert "x-openai-internal-codex-responses-lite" not in self.headers
             server.samples.append(body)
             # Reject the first request, then replay the shared JSON tool and SSE fixtures.
             # Reject all later attempts to exercise retry limits and interruption.
             step = len(server.samples) - 1
             if step == 0 or step > 5:
                 return self.reply(401, error={"message": VERIFIER})
+            if step in (1, 2):
+                # A streaming ChatGPT response can arrive without an SSE media type.
+                # The generic API-key fixture still exercises single-document JSON.
+                self.send_response(200)
+                self.end_headers()
+                item = dict(test.SAMPLES[step - 1][0], id=f"item_{step}_0")
+                if step == 1 and body["model"] == "gpt-6.3-astra":
+                    item["namespace"] = "functions"
+                self.event("response.output_item.done", output_index=0, item=item)
+                self.event("response.completed", response={"id": f"resp_{step}", "status": "completed"})
+                return
             return self.respond(step)
 
         assert "Authorization" not in self.headers and "ChatGPT-Account-ID" not in self.headers
@@ -309,6 +334,24 @@ def check(server, volume, trace):
         assert len(server.samples) == 9
     trace.seek(0)
     check_private(trace.read())
+
+    # The same managed login can use Responses Lite and replay tool outputs.
+    server.grants.clear()
+    server.samples.clear()
+    server.approved.clear()
+    server.delay_refresh = False
+    with (
+        test.host(server, chatgpt_key="", extra_env={"OPENAI_MODEL": "gpt-6.3-astra"}) as url,
+        session(url) as client,
+    ):
+        login(server, client, url)
+        tid = start(client, expect_ephemeral=True)
+        client.turn(tid, "Use echo", "success", calls=("call_json",))
+        rejected, retry, follow_up = server.samples
+        assert rejected == retry
+        assert retry["prompt_cache_key"] == tid
+        assert follow_up["input"][:2] == retry["input"][:2]
+        assert follow_up["input"][-1]["type"] == "function_call_output"
 
     # With no volume or key, all sockets share only the current process's login.
     server.grants.clear()

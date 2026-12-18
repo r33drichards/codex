@@ -8,11 +8,21 @@ use crate::turn_loop::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use codex_api::ResponseEvent;
+use codex_protocol::ToolName;
 use codex_protocol::models::ResponseItem;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+fn is_event_stream(header: &HeaderValue) -> bool {
+    header
+        .as_bytes()
+        .split(|byte| *byte == b';')
+        .next()
+        .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+}
 
 pub(crate) struct Sample<'a> {
     events: Option<&'a mpsc::Sender<TurnEvent>>,
@@ -101,10 +111,16 @@ impl<'a> Sample<'a> {
                 );
             }
             ResponseItem::FunctionCall {
-                call_id, namespace, ..
+                call_id,
+                name,
+                namespace,
+                ..
             } => {
+                // Responses Lite may spell out the default namespace. Keep the
+                // original item for replay and resolve its name via the host allowlist.
                 ensure!(
-                    namespace.is_none() && !call_id.is_empty(),
+                    ToolName::new(namespace.clone(), name).is_default_namespace()
+                        && !call_id.is_empty(),
                     "invalid function call"
                 );
                 ensure!(self.call_ids.insert(call_id.clone()), "duplicate call ID");
@@ -180,11 +196,13 @@ impl<'a> Sample<'a> {
     pub(crate) async fn parse(
         mut self,
         response: reqwest::Response,
+        expects_stream: bool,
     ) -> Result<(Vec<ResponseItem>, SamplingState)> {
-        if response
-            .headers()
-            .get("content-type")
-            .is_some_and(|h| h.as_bytes().starts_with(b"text/event-stream"))
+        if expects_stream
+            || response
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(is_event_stream)
         {
             let mut stream = codex_api::spawn_response_stream(response, Duration::from_secs(90));
             while let Some(event) = stream.rx_event.recv().await {
@@ -200,5 +218,45 @@ impl<'a> Sample<'a> {
             "response ended before completion"
         );
         Ok((self.output, self.state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_only_the_sse_media_type_ignoring_case_and_parameters() {
+        for (value, expected) in [
+            ("text/event-stream", true),
+            ("Text/Event-Stream ; charset=UTF-8", true),
+            ("text/event-stream-extra", false),
+            ("application/json; type=text/event-stream", false),
+        ] {
+            assert_eq!(is_event_stream(&HeaderValue::from_static(value)), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_function_namespaces_preserve_replay_and_call_id_checks() -> Result<()> {
+        let call = |namespace: Option<&str>| {
+            let mut item = json!({"type":"function_call", "name":"mcp__docs__lookup",
+                "call_id":"call_1", "arguments":"{}"});
+            if let Some(namespace) = namespace {
+                item["namespace"] = json!(namespace);
+            }
+            serde_json::from_value::<ResponseItem>(item)
+        };
+        for namespace in [None, Some(""), Some("functions")] {
+            let mut ids = HashSet::new();
+            let mut sample = Sample::new(None, 1, &mut ids);
+            assert!(sample.item_done(call(Some("other"))?).await.is_err());
+            let item = call(namespace)?;
+            sample.item_done(item.clone()).await?;
+            assert!(sample.item_done(call(None)?).await.is_err());
+            assert_eq!(sample.output, vec![item]);
+            assert!(sample.state.needs_follow_up);
+        }
+        Ok(())
     }
 }

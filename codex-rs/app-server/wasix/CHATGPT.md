@@ -29,6 +29,24 @@ Build the [normal release](README.md#build-and-verify). For Edge, start from
    to `auth.openai.com` and `chatgpt.com`. ChatGPT requests reject
    redirects and ignore MCP proxy and extra CA settings.
 
+## Astra models
+
+Choose an Astra model listed for your ChatGPT workspace, for example
+`OPENAI_MODEL=gpt-6.3-astra`. The server uses the exact configured name.
+It never falls back to another model. Changing the model keeps the
+existing login when the volume and encryption key stay the same.
+
+For ChatGPT models named `gpt-…-astra`, the server prepares a Responses
+Lite request for each sample, including compaction and scheduled turns.
+It sends the base instructions as a developer message and groups enabled
+functions in the default `functions` namespace. Those request items are
+excluded from saved thread history. ChatGPT responses use the streaming
+reader even without an SSE content type. API-key backends still support
+both JSON and SSE.
+
+The WASIX app exposes the configured tools directly. The native Code Mode
+JavaScript session and its `exec` and `wait` tools are unavailable here.
+
 ## Managed networks
 
 Direct connections are the default. For a managed network that requires an

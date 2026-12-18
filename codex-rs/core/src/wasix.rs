@@ -143,7 +143,13 @@ pub type ResponseFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Respo
 /// A transport may refresh authorization on a rejected HTTP request. It has no
 /// access to tools or turn state, and cannot replay an accepted sample.
 pub trait ResponsesTransport: Send + Sync {
-    fn send(&self, prompt: Value) -> ResponseFuture<'_>;
+    /// ChatGPT streams Responses even when the proxy omits the SSE media type.
+    /// API-key backends may instead return a complete JSON response.
+    fn expects_event_stream(&self) -> bool {
+        false
+    }
+
+    fn send(&self, thread_id: ThreadId, prompt: Value) -> ResponseFuture<'_>;
 }
 
 pub struct CodexThread {
@@ -283,6 +289,7 @@ impl CodexThread {
         history.push(item);
         let definitions = serde_json::value::to_raw_value(&tools.definitions())?;
         let mut turn = RemoteTurn {
+            thread_id: self.id,
             session,
             turn_id,
             model,
@@ -324,6 +331,7 @@ impl CodexThread {
 }
 
 struct RemoteTurn<'a, T> {
+    thread_id: ThreadId,
     session: Session<'a>,
     turn_id: &'a str,
     model: &'a ModelClient,
@@ -470,14 +478,14 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         self.requests += 1;
         ensure!(self.requests <= 32, "turn exceeded model request limit");
         let prompt = self.build_prompt()?;
-        let response = self.model.transport.send(prompt).await?;
+        let response = self.model.transport.send(self.thread_id, prompt).await?;
         ensure!(
             response.status().is_success(),
             "Model HTTP error {}",
             response.status()
         );
         let (output, state) = Sample::new(&self.events, self.requests, &mut self.call_ids)
-            .parse(response)
+            .parse(response, self.model.transport.expects_event_stream())
             .await?;
         // Like native AfterCompleteResponse, admit calls only after the provider
         // has completed. Record all responses first, then drain tools in call order.
