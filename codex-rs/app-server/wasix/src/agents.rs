@@ -307,6 +307,7 @@ impl Child {
             let session = hooks.lifecycle.session(id, &model.model);
             if session.start(false).await.is_ok() {
                 let mut thread = CodexThread::new(id, Vec::new(), hooks.clone());
+                thread.set_operator_instructions(crate::thread::operator_instructions());
                 let mut remote = None;
                 while let Some(job) = jobs.recv().await {
                     if job.epoch != *cancel.borrow_and_update() {

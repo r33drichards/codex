@@ -271,6 +271,42 @@ impl Store {
         Ok(())
     }
 
+    /// Durably claim a webhook turn before sampling, so concurrent Edge
+    /// replicas and producer retries cannot run it twice. A claim older
+    /// than `stale_after` seconds may be taken over (the prior attempt is
+    /// presumed dead); the committed turn remains the final receipt.
+    pub(crate) fn claim_webhook(&self, turn_id: &str, now: u64, stale_after: u64) -> Result<bool> {
+        ensure!(
+            !turn_id.is_empty()
+                && turn_id.len() <= 128
+                && turn_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid webhook claim id"
+        );
+        let root = self.root.join("webhook-claims-v1");
+        fs::create_dir_all(&root)?;
+        let destination = root.join(turn_id);
+        if self.publish(&destination, &now.to_be_bytes()).is_ok() {
+            return Ok(true);
+        }
+        let claimed_at = read_record(&destination, 16)
+            .ok()
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_be_bytes);
+        match claimed_at {
+            Some(at) if now.saturating_sub(at) > stale_after => {
+                let _ = fs::remove_dir_all(&destination);
+                Ok(self.publish(&destination, &now.to_be_bytes()).is_ok())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn release_webhook_claim(&self, turn_id: &str) {
+        let _ = fs::remove_dir_all(self.root.join("webhook-claims-v1").join(turn_id));
+    }
+
     pub(crate) fn heartbeat_root(&self) -> PathBuf {
         self.root.join("heartbeats-v1")
     }
@@ -537,6 +573,20 @@ pub(crate) mod tests {
             Ok(())
         }
         clean(&dir).context("test volume cleanup")
+    }
+
+    #[test]
+    fn webhook_claim_blocks_duplicates_until_release_or_staleness() -> Result<()> {
+        with_store(|store, _id| {
+            assert!(store.claim_webhook("turn-1", 1000, 120)?);
+            assert!(!store.claim_webhook("turn-1", 1010, 120)?);
+            assert!(store.claim_webhook("turn-2", 1010, 120)?);
+            store.release_webhook_claim("turn-1");
+            assert!(store.claim_webhook("turn-1", 1020, 120)?);
+            assert!(store.claim_webhook("turn-1", 1200, 120)?);
+            assert!(store.claim_webhook("../escape", 1200, 120).is_err());
+            Ok(())
+        })
     }
 
     #[test]
