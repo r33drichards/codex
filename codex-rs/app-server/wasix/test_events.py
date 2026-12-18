@@ -320,6 +320,15 @@ def automatic():
 
 def webhook_restart():
     secret = b"0123456789abcdef" * 2
+
+    class BusyThread(Events):
+        def respond(self, step):
+            if step == 1:
+                self.server.stalled.set()
+                self.server.release.wait(30)
+                return
+            super().respond(step)
+
     def post(url, message, *, signed=True, sent_at=None):
         raw = json.dumps(message).encode()
         webhook_id = message.get("eventId", "challenge-0")
@@ -341,9 +350,9 @@ def webhook_restart():
             return error.code, error.read()
 
     with test.fixture() as server, TemporaryDirectory() as volume:
-        server.RequestHandlerClass = Events
+        server.RequestHandlerClass = BusyThread
         with test.host(server, volume) as url, session(url) as client:
-            tid = start(client)
+            tid = start(client, reasoningEffort="persistent")
             assert post(url, {"type": "verification", "challenge": "hello"})[0] == 404
         env = {
             "CODEX_EVENTS_WEBHOOK_SECRET": "whsec_" + base64.b64encode(secret).decode(),
@@ -366,11 +375,29 @@ def webhook_restart():
             wrong = {**event, "data": {**event["data"], "sender_id": "intruder"}}
             assert post(url, wrong)[0] == 403
             assert not server.samples
+            # A pending Persistent turn owns this thread. The delivery must
+            # remain retryable when that turn is explicitly interrupted.
+            with session(url) as client:
+                client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+                params = {"threadId": tid, "input": [{"type": "text", "text": "busy"}]}
+                turn = client.rpc("turn/start", params, "TurnStartResponse")["turn"]
+                assert client.receive()["method"] == "turn/started"
+                try:
+                    assert server.stalled.wait(10)
+                    assert post(url, event)[0] == 503
+                    assert len(server.samples) == 1
+                    ids = {"threadId": tid, "turnId": turn["id"]}
+                    client.rpc("turn/interrupt", ids, "TurnInterruptResponse")
+                    assert client.receive()["params"]["turn"]["status"] == "interrupted"
+                finally:
+                    server.release.set()
             assert post(url, event)[0] == 204
-            assert len(server.samples) == 1 and not server.samples[0].get("tools")
+            assert len(server.samples) == 2 and not server.samples[-1].get("tools")
+            assert server.samples[-1]["reasoning"]["effort"] == "disabled"
+            assert "<persistent_mode>" in server.samples[-1]["instructions"]
         with test.host(server, volume, extra_env=env) as url:
             assert post(url, {**event, "eventId": "delivery-2"})[0] == 204
-            assert len(server.samples) == 1
+            assert len(server.samples) == 2
             with session(url) as client:
                 thread = client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"]
                 assert len(thread["turns"]) == 1
@@ -378,8 +405,8 @@ def webhook_restart():
         with test.host(server, volume, extra_env=opted_in) as url:
             second = {**event, "eventId": "delivery-3", "data": {**event["data"], "message_id": "msg2"}}
             assert post(url, second)[0] == 204
-            assert len(server.samples) == 2
-            assert [tool["name"] for tool in server.samples[1]["tools"]] == ["mcp__remote__echo"]
+            assert len(server.samples) == 3
+            assert [tool["name"] for tool in server.samples[-1]["tools"]] == ["mcp__remote__echo"]
             assert not any(r["method"] == "tools/call" for r in server.mcp_requests)
 
 

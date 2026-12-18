@@ -325,4 +325,15 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
 - `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no tools. The route does not add reply transport, Code Mode, shell, extensions, or collaboration tools. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
 
-The payload enters the model as an MCP event, not a user message — untrusted unless `CODEX_EVENTS_WEBHOOK_TRUST=operator`. The endpoint responds successfully only after a durable turn commit or when that receipt already exists. A durable claim recorded before sampling makes producer retries and concurrent Edge replicas ack as duplicates instead of running a second turn; failed attempts release the claim, and claims stale over 120 seconds may be taken over. For busy, interrupted, or failed requests retry with the same stable IDs and a fresh signature. Use a dedicated thread without concurrent interactive clients or schedules. No work continues in the background after the HTTP response.
+The payload enters the model as an MCP event with the configured trust
+level. Webhook turns inherit the thread's reasoning effort. A pending
+[Persistent turn](PERSISTENT.md) keeps its claim on the thread, so a new
+webhook delivery receives HTTP 503 and can be retried later.
+
+The endpoint acknowledges a delivery after a durable turn commit or when
+that receipt already exists. A durable claim prevents concurrent replicas
+from starting the same delivery twice. Failed attempts release the claim.
+Another worker may take over a claim older than 120 seconds. For busy,
+interrupted or failed requests, retry with the same stable IDs and a fresh
+signature. Use a dedicated thread without concurrent interactive clients or
+schedules. The webhook producer is responsible for retries.
