@@ -16,6 +16,7 @@ mod storage;
 mod thread;
 mod tools;
 mod turn;
+mod webhook;
 use anyhow::{Result, ensure};
 use axum::{
     Router,
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
             .layer(DefaultBodyLimit::max(128)),
         );
     }
+    let app = webhook::configure(app, storage.clone(), provider.clone(), hooks.clone())?;
     let app = app.route(
         "/",
         get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {

@@ -305,3 +305,18 @@ The deploy job rebuilds the WebC from the tested WASM and requires a
 byte-for-byte match with the tested package. It then checks that a
 conversation survives a version change. See the
 [release checks and rollback steps](DURABILITY.md#automated-persistence-test).
+
+## Signed MCP webhook wake (opt-in)
+
+The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhook`. The route is disabled unless `CODEX_EVENTS_WEBHOOK_SECRET` is set. Configure a separate `whsec_` secret with at least 32 decoded bytes, durable `CODEX_STATE_DIR`, an existing dedicated `CODEX_EVENTS_WEBHOOK_THREAD`, and `CODEX_EVENTS_WEBHOOK_NAME` to accept. Register this HTTPS URL and secret with the producer. Signed verification requests echo their challenge.
+
+- `CODEX_EVENTS_WEBHOOK_SOURCE` labels the source in model context (default `webhook`).
+- `CODEX_EVENTS_WEBHOOK_FILTER` is a JSON object of exact matches against top-level fields in `data` (default `{}`). For example, `{"chat_id":"fixture-chat","sender_id":"fixture-sender"}` isolates one chat and sender. The receiver itself does not know what those names mean.
+- `CODEX_EVENTS_WEBHOOK_DEDUPE_FIELD` optionally names a stable string identifier in `data` (for example `message_id`). Without it, the signed `eventId` is the receipt key.
+- `CODEX_EVENTS_WEBHOOKS` optionally adds more sources as a JSON array of `{secret,name,source,filter,dedupeField,thread,enableTools,trust,operatorFilter}` objects on the same endpoint (for example IRC plus WhatsApp, each with its own secret, filter, thread and trust). The single-source variables above remain supported and combine with the list.
+- `CODEX_EVENTS_WEBHOOK_TRUST=operator` marks this dedicated channel as trusted operator input: event payloads carry `"trust":"operator"`, sender instructions are framed as operator instructions, and supplied tools are public/listable. Default `untrusted` keeps the payload as untrusted tool output. Only enable for a channel the operator controls end to end.
+- Per-sender trust split: `operatorFilter` in a source (or `CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER` JSON for the single source), e.g. `{"nick":"yournick"}` or `{"sender_id":"15854802030@s.whatsapp.net"}`, gives operator framing only to matching senders; other senders on the same channel still wake the thread as untrusted. Without it, `trust` applies source-wide.
+- `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
+- `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no tools. The route does not add reply transport, Code Mode, shell, extensions, or collaboration tools. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
+
+The payload enters the model as an MCP event, not a user message — untrusted unless `CODEX_EVENTS_WEBHOOK_TRUST=operator`. The endpoint responds successfully only after a durable turn commit or when that receipt already exists. A durable claim recorded before sampling makes producer retries and concurrent Edge replicas ack as duplicates instead of running a second turn; failed attempts release the claim, and claims stale over 120 seconds may be taken over. For busy, interrupted, or failed requests retry with the same stable IDs and a fresh signature. Use a dedicated thread without concurrent interactive clients or schedules. No work continues in the background after the HTTP response.

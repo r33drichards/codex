@@ -9,6 +9,14 @@ use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+/// Operator instructions from deployment configuration, injected into every
+/// turn. Bounded so a misconfiguration cannot crowd out the context.
+pub(crate) fn operator_instructions() -> Option<String> {
+    std::env::var("CODEX_OPERATOR_INSTRUCTIONS")
+        .ok()
+        .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
+}
+
 pub struct Thread {
     pub core: CodexThread,
     store: Option<Store>,
@@ -180,9 +188,11 @@ impl Thread {
             "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":"never",
             "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
         });
+        let mut core = CodexThread::new(id, snapshot.history, hooks);
+        core.set_operator_instructions(operator_instructions());
         Ok((
             Self {
-                core: CodexThread::new(id, snapshot.history, hooks),
+                core,
                 store: store.cloned(),
                 revision: snapshot.revision,
                 code_mode: snapshot.code_mode.map(Arc::new),

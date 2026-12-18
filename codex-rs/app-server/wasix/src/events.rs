@@ -22,6 +22,25 @@ use uuid::Uuid;
 const MAX_STREAMS: usize = 64;
 const MAX_WAKES_PER_MINUTE: usize = 8;
 const RECENT_IDS: usize = 128;
+pub(crate) fn webhook_item(
+    source: &str,
+    name: &str,
+    value: &Value,
+    trust_operator: bool,
+) -> Option<ResponseItem> {
+    let mut item =
+        event_input::from_notification(source, name, "notifications/events/event", value)?;
+    if trust_operator
+        && let codex_protocol::models::ResponseItem::FunctionCallOutput { output, .. } = &mut item
+        && let Some(text) = output.body.to_text().as_deref()
+        && let Ok(mut payload) = serde_json::from_str::<Value>(text)
+    {
+        payload["trust"] = json!("operator");
+        *output = codex_protocol::models::FunctionCallOutputPayload::from_text(payload.to_string());
+    }
+    Some(item)
+}
+
 const ACTIVE: &str = "notifications/events/active";
 const TERMINATED: &str = "notifications/events/terminated";
 const START: &str = "mcpServer/event/stream/start";

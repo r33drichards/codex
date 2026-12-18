@@ -205,6 +205,13 @@ impl Mcp {
         config::load().map(|_| ())
     }
 
+    pub(crate) fn empty() -> Self {
+        Self {
+            servers: Arc::default(),
+            model_to_raw: Arc::default(),
+        }
+    }
+
     pub async fn open(client: Client) -> Result<Self> {
         let mut pending = JoinSet::new();
         for config in config::load()? {
