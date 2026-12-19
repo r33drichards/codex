@@ -1,8 +1,7 @@
 //! Explicit compaction runs as an interruptible turn. Automatic compaction
 //! runs before sampling and publishes its own durable checkpoint.
-use crate::{error, millis, send, thread::Thread, turn::interrupt_request};
+use crate::{error, millis, pipe::Conn, send, thread::Thread, turn::interrupt_request};
 use anyhow::{Context, Result, ensure};
-use axum::extract::ws::{Message, WebSocket};
 use codex_core::ModelClient;
 use serde_json::{Value, json};
 use std::env;
@@ -37,7 +36,7 @@ pub async fn before_turn(thread: &mut Thread, model: &ModelClient) -> Result<()>
 }
 
 pub async fn start(
-    ws: &mut WebSocket,
+    ws: &mut Conn,
     thread: &mut Thread,
     model: &ModelClient,
     request_id: &Value,
@@ -87,14 +86,13 @@ pub async fn start(
         tokio::pin!(pending);
         loop {
             tokio::select! {
-                frame = ws.recv() => match frame.transpose()? {
-                    None | Some(Message::Close(_)) => return Ok(()),
-                    Some(Message::Text(text)) => {
+                frame = ws.recv_text() => match frame? {
+                    None => return Ok(()),
+                    Some(text) => {
                         if interrupt_request(ws, &text, &thread_id, &turn_id,None).await? {
                             break None;
                         }
                     }
-                    _ => {}
                 },
                 outcome = &mut pending => break Some(outcome),
             }

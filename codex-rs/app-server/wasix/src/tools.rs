@@ -1,7 +1,7 @@
 //! One bounded tool set per parent turn. Child turns get the MCP catalog only.
 use crate::{
-    agents::Agents, code_mode::CodeMode, extensions, mcp::Mcp, model::Provider, quickjs,
-    recovery::Execution, thread::Thread,
+    agents::Agents, code_mode::CodeMode, extensions, mcp::Mcp, model::Provider, pipe::SelfPipe,
+    quickjs, recovery::Execution, thread::Thread,
 };
 use anyhow::{Result, ensure};
 use codex_core::{NestedTools, RemoteTools, TurnProgress};
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 pub struct Tools<'a> {
     parent: ThreadId,
+    pipes: Option<SelfPipe>,
     remote: Mcp,
     agents: Agents,
     run: &'a mut Execution,
@@ -30,10 +31,21 @@ impl<'a> Tools<'a> {
         if run.submissions() > 0 {
             agents.restore_submissions(run.submissions())?;
         }
+        // The pipe connects back to this server with the parent
+        // connection's provider, storage and hooks. No credential crosses
+        // into the guest; opening is authorized by the operator opt-in.
+        let pipes = quickjs::pipe_enabled().then(|| {
+            SelfPipe::server(
+                provider.clone(),
+                thread.store.clone(),
+                thread.core.hooks.clone(),
+            )
+        });
         Ok(Self {
             parent: thread.core.id,
+            pipes: pipes.clone(),
             remote,
-            code_mode: CodeMode::new(thread.begin_code_mode()),
+            code_mode: CodeMode::new(thread.begin_code_mode(), pipes),
             agents,
             run,
         })
@@ -128,7 +140,7 @@ impl RemoteTools for Tools<'_> {
                 .await;
         }
         if name == quickjs::TOOL && quickjs::enabled() {
-            return quickjs::execute(args, &mut self.remote, nested).await;
+            return quickjs::execute(args, &mut self.remote, nested, self.pipes.clone()).await;
         }
         self.call(name, args).await
     }

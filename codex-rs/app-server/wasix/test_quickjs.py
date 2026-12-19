@@ -9,7 +9,25 @@ from test_resume import session, start
 
 # All guest programs are executed inside the app server. The only HTTP fixture
 # supplies synthetic model responses and the existing allowlisted echo tool.
+PIPE_SCRIPT = """
+    const ws = await codex.open();
+    const rpc = async (id, method, params) => {
+        await ws.send(JSON.stringify({id, method, params}));
+        return JSON.parse(await ws.recv(4000));
+    };
+    const init = await rpc(1, "initialize", {});
+    const started = await rpc(2, "thread/start", {});
+    const status = await rpc(3, "mcpServerStatus/list", {});
+    await ws.close();
+    console.log(JSON.stringify({
+        agent: init.result.userAgent,
+        ephemeral: started.result.thread.ephemeral,
+        servers: status.result.data.map(server => server.name),
+    }));
+"""
 SCRIPTS = {
+    "pipe": PIPE_SCRIPT,
+    "pipe-off": PIPE_SCRIPT,
     "standalone": "const n: number = await Promise.resolve(6); console.log(n * 7)",
     "oversize": " " * (32 * 1024 + 1),
     "interrupt": """
@@ -112,7 +130,7 @@ def run(client, tid, server, label):
     else:
         assert [item["status"] for item in host] == [
             "inProgress",
-            "failed" if label in ("blocked", "timeout", "oversize") else "completed",
+            "failed" if label in ("blocked", "timeout", "oversize", "pipe-off") else "completed",
         ]
         (tool,) = tools
         assert "code" in tool["parameters"]["required"]
@@ -147,7 +165,7 @@ def run(client, tid, server, label):
         payload = json.loads(raw)
     except json.JSONDecodeError:
         payload = raw
-    if label in ("disabled", "blocked", "timeout", "oversize"):
+    if label in ("disabled", "blocked", "timeout", "oversize", "pipe-off"):
         error = payload.get("error") if isinstance(payload, dict) else payload
         assert isinstance(error, str) and error
         return error
@@ -163,6 +181,8 @@ def check(server, trace):
     ):
         tid = start(client, expect_ephemeral=True)
         assert run(client, tid, server, "standalone") == "42"
+        # The self-pipe is opt-in: no codex global without the flag.
+        assert "codex" in run(client, tid, server, "pipe-off")
         assert "32 KiB" in run(client, tid, server, "oversize")
         assert not server.mcp_requests
 
@@ -214,6 +234,19 @@ def check(server, trace):
             for word in ("timed out", "timeout", "deadline", "interrupt")
         ), error
         assert run(client, tid, server, "recovery") == "undefined 42"
+
+    with (
+        test.host(server, extra_env={"CODEX_QUICKJS_PIPE": "1"}) as url,
+        session(url) as client,
+    ):
+        tid = start(client, expect_ephemeral=True)
+        # Guest code drives a second app-server connection over the pipe:
+        # initialize, start its own thread, and list MCP servers.
+        assert json.loads(run(client, tid, server, "pipe")) == {
+            "agent": "codex-mcp-wasix/0.1",
+            "ephemeral": True,
+            "servers": ["remote"],
+        }
 
     calls = [
         request["params"]

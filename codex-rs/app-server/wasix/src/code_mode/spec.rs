@@ -36,6 +36,12 @@ const EXEC_DESCRIPTION: &str = r#"Run raw JavaScript or TypeScript in a fresh Qu
 - Each cell has a 32 KiB source limit and a 30-second execution limit, including time between waits."#;
 
 pub(super) fn definitions() -> [Value; 2] {
+    let pipe = if crate::quickjs::pipe_enabled() {
+        "\n- A dumb text-frame pipe to this Codex app server is available: const ws = await codex.open(); await ws.send(text); const frame = await ws.recv(timeoutMs); await ws.close(). Frames pass unchanged and in order; handle initialize and JSON-RPC IDs yourself. recv returns null once closed and throws on timeout. Close pipes before the cell ends."
+    } else {
+        ""
+    };
+    let exec_description = format!("{EXEC_DESCRIPTION}{pipe}");
     let wait_description = format!(
         "Waits on a yielded `{PUBLIC_TOOL_NAME}` cell and returns new output or completion.\n{}",
         build_wait_tool_description().trim()
@@ -44,7 +50,7 @@ pub(super) fn definitions() -> [Value; 2] {
         json!({
             "type": "custom",
             "name": PUBLIC_TOOL_NAME,
-            "description": EXEC_DESCRIPTION,
+            "description": exec_description,
             "format": {"type": "grammar", "syntax": "lark", "definition": EXEC_GRAMMAR}
         }),
         json!({

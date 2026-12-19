@@ -3,7 +3,11 @@ use super::{
     draft::Draft,
     host::{Host, Worker},
 };
-use crate::{quickjs, thread::CodeModeState};
+use crate::{
+    pipe::{PipeRegistry, SelfPipe},
+    quickjs,
+    thread::CodeModeState,
+};
 use codex_code_mode_protocol::{
     CellId, CodeModeSession, CodeModeSessionDelegate, CodeModeSessionProvider,
     CodeModeSessionProviderFuture, CodeModeSessionResultFuture, DEFAULT_EXEC_YIELD_TIME_MS,
@@ -16,19 +20,22 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Provider {
     state: Arc<CodeModeState>,
+    pipes: Option<SelfPipe>,
     // The native session trait intentionally has no engine-specific snapshot API.
     // Keep a non-owning handle to this turn's adapter for checkpointing.
     adapter: Mutex<Weak<Adapter>>,
 }
 
 impl Provider {
-    pub(super) fn new(state: Arc<CodeModeState>) -> Self {
+    pub(super) fn new(state: Arc<CodeModeState>, pipes: Option<SelfPipe>) -> Self {
         Self {
             state,
+            pipes,
             adapter: Mutex::default(),
         }
     }
@@ -50,13 +57,17 @@ impl CodeModeSessionProvider for Provider {
     fn create_session(&self) -> CodeModeSessionProviderFuture<'_> {
         Box::pin(async {
             let draft = Arc::new(Draft::new(self.state.snapshot())?);
+            let mut init_script = include_str!("tools.js").to_owned();
+            if self.pipes.is_some() {
+                init_script.push_str(crate::pipe::SCRIPT);
+            }
             let config = Config {
                 policy: Some(format!(
                     r#"{}
 allow if {{ input.capability == "cancel_execution" }}"#,
                     quickjs::POLICY
                 )),
-                init_script: Some(include_str!("tools.js").into()),
+                init_script: Some(init_script),
                 ..Config::default()
             };
             // QuickJS starts and initializes a dedicated thread synchronously.
@@ -69,6 +80,7 @@ allow if {{ input.capability == "cancel_execution" }}"#,
                 draft,
                 active: Arc::default(),
                 state: self.state.clone(),
+                pipes: self.pipes.clone(),
             });
             *self.adapter.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&adapter);
             Ok(adapter as Arc<dyn CodeModeSession>)
@@ -85,6 +97,7 @@ struct Adapter {
     draft: Arc<Draft>,
     active: ActiveCells,
     state: Arc<CodeModeState>,
+    pipes: Option<SelfPipe>,
 }
 
 impl Adapter {
@@ -129,11 +142,17 @@ impl CodeModeSession for Adapter {
     ) -> CodeModeSessionResultFuture<'a, StartedCell> {
         Box::pin(async move {
             let (code, large_seed) = seed(&self.draft, request.source)?;
+            // Each cell owns its pipes; they close when the cell ends.
+            let pipes = self
+                .pipes
+                .clone()
+                .map(|factory| Arc::new(AsyncMutex::new(PipeRegistry::new(factory))));
             let host = Arc::new(Host::new(
                 request.enabled_tools,
                 delegate,
                 self.draft.clone(),
                 large_seed,
+                pipes,
             )?);
             let input = ExecutionRequest {
                 code,
@@ -355,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_requires_collecting_even_a_finished_cell() -> Result<(), String> {
-        let mut mode = crate::code_mode::CodeMode::new(Arc::new(CodeModeState::default()));
+        let mut mode = crate::code_mode::CodeMode::new(Arc::new(CodeModeState::default()), None);
         assert_eq!(mode.checkpoint().unwrap(), None);
         let session = mode.provider.create_session().await?;
         mode.session = Some(session.clone());
@@ -400,7 +419,7 @@ mod tests {
     #[tokio::test]
     async fn preempt_keeps_the_cell_alive_and_termination_closes_it_once() -> Result<(), String> {
         let state = Arc::new(CodeModeState::default());
-        let provider = Provider::new(state.clone());
+        let provider = Provider::new(state.clone(), None);
         let session = provider.create_session().await?;
         let preempt = CancellationToken::new();
         let request = ExecuteRequest {
@@ -447,5 +466,64 @@ mod tests {
         ));
         session.shutdown().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipe_global_round_trips_frames_in_a_cell() -> Result<(), String> {
+        let state = Arc::new(CodeModeState::default());
+        let provider = Provider::new(state, Some(crate::pipe::echo_pipe()));
+        let session = provider.create_session().await?;
+        let cell = session
+            .execute(
+                ExecuteRequest {
+                    tool_call_id: "pipe".into(),
+                    enabled_tools: vec![],
+                    source: r#"
+                        const ws = await codex.open();
+                        await ws.send(JSON.stringify({id: 1, method: "initialize"}));
+                        text(await ws.recv(5000));
+                        await ws.send("close-me");
+                        text(await ws.recv(5000));
+                        text(String(await ws.recv(5000)));
+                        text(JSON.stringify(ws.closed));
+                        await ws.close();
+                        text("done");
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    max_output_tokens: None,
+                },
+                Arc::new(NoopCodeModeSessionDelegate),
+                None,
+            )
+            .await?;
+        let response = cell.initial_response().await?;
+        let RuntimeResponse::Result {
+            content_items,
+            error_text,
+            ..
+        } = response
+        else {
+            panic!("expected a completed cell, got {response:?}");
+        };
+        assert_eq!(error_text, None);
+        let output: Vec<_> = content_items
+            .iter()
+            .map(|item| match item {
+                FunctionCallOutputContentItem::InputText { text } => text.as_str(),
+                _ => panic!("expected text output"),
+            })
+            .collect();
+        assert_eq!(
+            output,
+            [
+                r#"echo:{"id":1,"method":"initialize"}"#,
+                "last",
+                "null",
+                r#"{"code":1013,"reason":"bye"}"#,
+                "done",
+            ]
+        );
+        session.shutdown().await
     }
 }

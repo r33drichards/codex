@@ -3,9 +3,8 @@
 use crate::reasoning::Effort;
 use crate::recovery::{Execution, Fence};
 use crate::thread::Thread;
-use crate::{compact, error, mcp::Mcp, millis, model::Provider, send, tools::Tools};
+use crate::{compact, error, mcp::Mcp, millis, model::Provider, pipe::Conn, send, tools::Tools};
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket};
 use codex_core::{ModelClient, TurnEvent, TurnInput};
 use codex_protocol::models::ResponseItem;
 use serde_json::{Value, json};
@@ -27,7 +26,7 @@ struct ActiveTurn<'a> {
 }
 
 impl ActiveTurn<'_> {
-    async fn notify(&mut self, ws: &mut WebSocket, event: TurnEvent) -> Result<()> {
+    async fn notify(&mut self, ws: &mut Conn, event: TurnEvent) -> Result<()> {
         let (method, mut params) = match event {
             TurnEvent::Checkpoint(ack) => {
                 let _ = ack.send(self.items.clone());
@@ -52,7 +51,7 @@ impl ActiveTurn<'_> {
 }
 
 pub(crate) async fn interrupt_request(
-    ws: &mut WebSocket,
+    ws: &mut Conn,
     text: &str,
     thread_id: &Value,
     turn_id: &str,
@@ -84,7 +83,7 @@ pub(crate) async fn interrupt_request(
 }
 
 pub async fn run(
-    ws: &mut WebSocket,
+    ws: &mut Conn,
     thread: &mut Thread,
     model: &ModelClient,
     remote: &mut Mcp,
@@ -169,9 +168,9 @@ pub async fn run(
         tokio::pin!(running);
         loop {
             tokio::select! {
-                frame=ws.recv()=>match frame.transpose()?{
-                    None|Some(Message::Close(_))=>return Ok(()),
-                    Some(Message::Text(text))=>{
+                frame=ws.recv_text()=>match frame?{
+                    None=>return Ok(()),
+                    Some(text)=>{
                         if interactive && let Ok(req) = serde_json::from_str::<Value>(&text)
                             && req["method"] == "turn/steer" {
                             let p = &req["params"];
@@ -191,7 +190,6 @@ pub async fn run(
                         }
                         if interrupt_request(ws, &text, thread_id, &turn_id,fence.as_ref()).await?{break None}
                     }
-                    _=>{}
                 },
                 Some(event)=events.recv()=>active.notify(ws,event).await?,
                 result=&mut running=>break Some(result),

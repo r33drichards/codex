@@ -11,6 +11,7 @@ mod management;
 mod mcp;
 mod model;
 mod oidc;
+mod pipe;
 mod quickjs;
 mod reasoning;
 mod recovery;
@@ -25,16 +26,14 @@ use anyhow::{Result, ensure};
 use axum::{
     Router,
     body::Bytes,
-    extract::{
-        DefaultBodyLimit,
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-    },
+    extract::{DefaultBodyLimit, ws::WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
 use mcp::Mcp;
 use model::Provider;
+use pipe::Conn;
 use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
@@ -139,7 +138,7 @@ async fn main() -> Result<()> {
             ws.max_message_size(4 * 1024 * 1024)
                 .max_frame_size(4 * 1024 * 1024)
                 .on_upgrade(move |socket| async move {
-                    let _ = serve(socket, provider, storage, hooks).await;
+                    let _ = serve(Conn::Ws(socket), provider, storage, hooks).await;
                 })
         }),
     );
@@ -157,15 +156,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-async fn send(ws: &mut WebSocket, v: V) -> Result<()> {
-    ws.send(Message::Text(v.to_string().into())).await?;
-    Ok(())
+async fn send(ws: &mut Conn, v: V) -> Result<()> {
+    ws.send_text(v.to_string()).await
 }
 fn error(id: &V, code: i32, message: &str) -> V {
     json!({"id":id,"error":{"code":code,"message":message}})
 }
 async fn serve(
-    ws: WebSocket,
+    ws: Conn,
     provider: Provider,
     storage: Option<storage::Store>,
     hooks: codex_hooks::Hooks,
@@ -183,7 +181,7 @@ async fn serve(
 }
 
 async fn serve_requests(
-    mut ws: WebSocket,
+    mut ws: Conn,
     provider: &Provider,
     storage: Option<&storage::Store>,
     hooks: &codex_hooks::Hooks,
@@ -238,10 +236,8 @@ async fn serve_requests(
                     {
                         // A sibling writer (including the scheduler) owns the newer
                         // state. Reopening restores all configured listeners together.
-                        ws.send(Message::Close(Some(CloseFrame {
-                            code: 1013,
-                            reason: "Thread changed or busy. Reconnect and resume.".into(),
-                        }))).await?;
+                        ws.close(1013, "Thread changed or busy. Reconnect and resume.")
+                            .await?;
                         return Ok(());
                     }
                     if let Ok(model) = provider.client().await {
@@ -250,12 +246,9 @@ async fn serve_requests(
                 }
                 continue;
             }
-            frame = ws.recv() => frame,
+            frame = ws.recv_text() => frame,
         };
-        let Some(frame) = frame else { break };
-        let Message::Text(text) = frame? else {
-            continue;
-        };
+        let Some(text) = frame? else { break };
         let Ok(req) = serde_json::from_str::<V>(&text) else {
             send(&mut ws, error(&V::Null, -32700, "Invalid JSON")).await?;
             continue;

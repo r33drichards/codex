@@ -5,7 +5,7 @@ mod host;
 mod session;
 mod spec;
 
-use crate::{mcp::Mcp, thread::CodeModeState};
+use crate::{mcp::Mcp, pipe::SelfPipe, thread::CodeModeState};
 use codex_code_mode_protocol::{
     CodeModeSession, CodeModeSessionProvider, CodeModeToolKind, PUBLIC_TOOL_NAME, RuntimeResponse,
     ToolDefinition, WAIT_TOOL_NAME, normalize_code_mode_identifier,
@@ -21,9 +21,9 @@ pub struct CodeMode {
 }
 
 impl CodeMode {
-    pub fn new(state: Arc<CodeModeState>) -> Self {
+    pub fn new(state: Arc<CodeModeState>, pipes: Option<SelfPipe>) -> Self {
         Self {
-            provider: session::Provider::new(state),
+            provider: session::Provider::new(state, pipes),
             session: None,
         }
     }
