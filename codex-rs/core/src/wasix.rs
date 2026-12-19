@@ -595,7 +595,15 @@ impl CodexThread {
     ) -> Result<StagedTurn> {
         ensure!(is_mcp_event(&item), "invalid MCP event");
         self.stage(
-            turn_id, model, tools, item, vec![], Some(vec![]), events, None, event_steering,
+            turn_id,
+            model,
+            tools,
+            item,
+            vec![],
+            Some(vec![]),
+            events,
+            None,
+            event_steering,
         )
         .await
     }
@@ -987,19 +995,24 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             // No await between the empty check and closing admission.
             steering.close();
         }
-        if let Some(steering) = &mut self.event_steering {
-            if !steering.is_empty() {
-                return Ok(ControlFlow::Continue(()));
-            }
-            steering.close();
-            // A direct try_send may have won the race with close().
-            if !steering.is_empty() {
-                return Ok(ControlFlow::Continue(()));
-            }
+        if let Some(steering) = &mut self.event_steering
+            && !close_steering_if_empty(steering)
+        {
+            return Ok(ControlFlow::Continue(()));
         }
         queue.closed = true;
         Ok(ControlFlow::Break(self.answer.take()))
     }
+}
+
+// Use direct try_send for admission; any send winning the race with close
+// must still be consumed by the next model step.
+fn close_steering_if_empty<T>(queue: &mut mpsc::Receiver<T>) -> bool {
+    if !queue.is_empty() {
+        return false;
+    }
+    queue.close();
+    queue.is_empty()
 }
 
 #[cfg(test)]
@@ -1009,6 +1022,26 @@ mod tests {
     use std::time::Duration;
 
     const WHEN: &str = "2026-09-23T00:00:00Z";
+
+    #[test]
+    fn event_steering_drains_before_closing_admission() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.try_send(1).is_ok());
+        assert!(!close_steering_if_empty(&mut rx));
+        assert!(tx.try_send(2).is_ok());
+        assert_eq!(rx.try_recv()?, 1);
+        assert_eq!(rx.try_recv()?, 2);
+        assert!(close_steering_if_empty(&mut rx));
+        assert!(matches!(tx.try_send(3), Err(mpsc::error::TrySendError::Closed(3))));
+        Ok(())
+    }
+
+    #[test]
+    fn event_steering_rejects_user_input() -> Result<()> {
+        let input = user_item(&["text".into()], UserInputOrigin::User)?;
+        assert!(!is_mcp_event(&input));
+        Ok(())
+    }
 
     #[derive(Default)]
     struct TestMcp {
