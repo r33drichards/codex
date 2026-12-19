@@ -28,3 +28,13 @@ that a preflight check makes an external call atomic or idempotent. The
 implementation needs cross-worker WASIX tests for volume publication, stop
 during a pausable tool, follow-up consumption, stale writers, and recovery
 after a worker dies before versus after entering the tools phase.
+
+## Expanded finite run
+
+`node scale-check.js` cross-checks the small configuration (2,480 states)
+then exhausts the larger one in `FencedLarge.cfg`: 3 workers, 3 deliveries,
+5 lease generations, **1,553,868 distinct reachable states** and 6,086,376
+transition evaluations. The condensed explorer enumerates only the fenced
+mode. It does not add failures beyond those defined in the spec, and does
+not establish a liveness or implementation guarantee. The equivalent TLC
+command is `java -cp /path/to/tla2tools.jar tlc2.TLC -config FencedLarge.cfg CodexTurns.tla`.
