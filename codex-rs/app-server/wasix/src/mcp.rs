@@ -446,6 +446,18 @@ impl Mcp {
             .is_some_and(|s| s.enabled() && s.tools.contains_key(raw))
     }
 
+    pub(crate) fn unique_server_for_tool(&self, raw: &str) -> Option<String> {
+        let mut matches = self
+            .servers
+            .iter()
+            .filter(|(_, server)| server.tools.contains_key(raw));
+        let (name, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(name.clone())
+    }
+
     pub async fn call(&mut self, server: &str, raw: &str, args: V) -> Result<V> {
         ensure!(
             self.has_tool(server, raw) && args.is_object(),

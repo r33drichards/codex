@@ -30,6 +30,8 @@ struct CompletedStep {
     notifications: Vec<ResponseItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steering: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    event_receipts: Vec<String>,
 }
 
 impl TurnProgress {
@@ -61,6 +63,18 @@ impl TurnProgress {
         Ok(())
     }
 
+    pub(super) fn steer_event(&mut self, receipt: String, item: ResponseItem) -> Result<()> {
+        let step = self.steps.last_mut().context("follow-up before tool completion")?;
+        ensure!(!step.answers.is_empty(), "follow-up before tool completion");
+        step.steering.push(item);
+        step.event_receipts.push(receipt);
+        Ok(())
+    }
+
+    pub(super) fn event_receipts(&self) -> Vec<String> {
+        self.steps.iter().flat_map(|step| step.event_receipts.iter().cloned()).collect()
+    }
+
     pub(super) fn record(&mut self, model: Vec<ResponseItem>, answers: Vec<ResponseItem>) {
         let success = answers
             .iter()
@@ -76,6 +90,7 @@ impl TurnProgress {
             success,
             notifications: vec![],
             steering: vec![],
+            event_receipts: vec![],
         });
     }
 
@@ -233,6 +248,26 @@ mod tests {
         }
         progress.record(model, answers);
         Ok(progress)
+    }
+
+    #[test]
+    fn follow_up_requires_a_completed_tool_and_survives_checkpoint() -> Result<()> {
+        let event: ResponseItem = serde_json::from_value(json!({
+            "type":"function_call_output","namespace":"mcp","name":"event","output":"follow-up"
+        }))?;
+        let mut idle = TurnProgress::default();
+        idle.record(vec![], vec![]);
+        assert!(idle.steer_event("b".into(), event.clone()).is_err());
+
+        let mut active = checkpoint()?;
+        let count = active.items().count();
+        active.steer_event("b".into(), event.clone())?;
+        assert_eq!(active.items().last(), Some(&event));
+        assert_eq!(active.items().count(), count + 1);
+        let resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&active)?)?;
+        assert_eq!(resumed.event_receipts(), vec![String::from("b")]);
+        assert_eq!(resumed.items().last(), Some(&event));
+        Ok(())
     }
 
     #[tokio::test]

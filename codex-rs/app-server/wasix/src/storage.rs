@@ -214,6 +214,9 @@ impl Store {
             } else {
                 ensure!(!snapshot.archived, "archived thread");
                 snapshot.receipts.push(delta.turn["id"].clone());
+                if let Some(receipts) = delta.turn["webhookFollowUpReceipts"].as_array() {
+                    snapshot.receipts.extend(receipts.iter().filter(|id| id.is_string()).cloned());
+                }
                 snapshot.retained.push((revision, progress.1));
                 live.push(delta);
             }
@@ -708,6 +711,12 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
     );
     // Unsolicited MCP events are intentionally unpaired tool outputs. Never
     // permit an orphaned output from an ordinary tool invocation here.
+    let event_turn = matches!(
+        items.first(),
+        Some(ResponseItem::FunctionCallOutput {
+            call_id: None, namespace: Some(ns), name: Some(name), ..
+        }) if ns == "mcp" && name == "event"
+    );
     match items.first() {
         Some(ResponseItem::Message { role, .. }) if role == "user" => {}
         Some(ResponseItem::FunctionCallOutput {
@@ -731,6 +740,12 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
         match item {
             ResponseItem::Message { role, .. } if role == "assistant" => assistant = true,
             ResponseItem::Message { role, .. } if role == "user" => assistant = false,
+            ResponseItem::FunctionCallOutput {
+                call_id: None,
+                namespace: Some(ns),
+                name: Some(name),
+                ..
+            } if event_turn && ns == "mcp" && name == "event" => assistant = false,
             ResponseItem::Reasoning { .. } => {}
             ResponseItem::FunctionCall { call_id, .. } => {
                 ensure!(
@@ -828,6 +843,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn follow_up_receipt_is_committed_with_the_parent_turn() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut turn = completed(1);
+            turn["webhookFollowUpReceipts"] = json!(["follow-up"]);
+            assert!(store.load(id)?.receipts.is_empty());
+            store.append(id, 0, &messages()?, &turn)?;
+            let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            assert_eq!(reopened.load(id)?.receipts, vec![turn["id"].clone(), json!("follow-up")]);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn control_revisions_preserve_receipts_and_restore_private_state() -> Result<()> {
         with_store(|store, id| {
             store.create(id)?;
@@ -860,6 +889,23 @@ pub(crate) mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn only_event_turns_can_commit_mid_turn_events() -> Result<()> {
+        let item = ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: None,
+            namespace: Some("mcp".into()),
+            name: Some("event".into()),
+            output: codex_protocol::models::FunctionCallOutputPayload::from_text("event".into()),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let mut items = messages()?;
+        items.insert(1, item.clone());
+        assert!(validate((0, 0), &items, &completed(1)).is_err());
+        items[0] = item;
+        validate((0, 0), &items, &completed(1))
     }
 
     #[test]
