@@ -842,17 +842,39 @@ impl Store {
     /// payload is retained under webhook-dead-letter-v1 for operator
     /// inspection; spawn slots stay, so a redelivery of the same
     /// receipt dead-letters again instead of restarting the loop.
-    pub(crate) fn dead_letter_webhook_job(&self, turn_id: &str) {
+    pub(crate) fn dead_letter_webhook_job(&self, turn_id: &str, reason: &'static str) {
         if Self::valid_turn_id(turn_id).is_err() {
             return;
         }
         let job = self.root.join("webhook-jobs-v1").join(turn_id);
-        if let Ok(bytes) = read_record(&job, 64 * 1024) {
+        // Publish before deleting the only durable copy. A concurrent
+        // publisher may already have won the immutable destination.
+        let result = (|| -> Result<()> {
+            let bytes = read_record(&job, 64 * 1024)?;
+            let mut record: Value = serde_json::from_slice(&bytes)?;
+            ensure!(record.is_object(), "invalid webhook job");
+            record["failureReason"] = Value::from(reason);
+            record["failedAt"] = Value::from(crate::millis());
             let root = self.root.join("webhook-dead-letter-v1");
-            let _ = fs::create_dir_all(&root);
-            let _ = self.publish(&root.join(turn_id), &bytes);
+            fs::create_dir_all(&root)?;
+            let destination = root.join(turn_id);
+            if let Err(error) = self.publish(&destination, &serde_json::to_vec(&record)?) {
+                // Recover a crash after publish but before job deletion.
+                let mut existing: Value = serde_json::from_slice(&read_record(&destination, 65 * 1024)?)?;
+                ensure!(existing.is_object(), "invalid dead letter");
+                for field in ["failureReason", "failedAt"] {
+                    existing[field] = record[field].clone();
+                }
+                if existing != record {
+                    return Err(error);
+                }
+            }
+            self.delete_webhook_job(turn_id);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("webhook dead-letter publication failed: {error}");
         }
-        self.delete_webhook_job(turn_id);
         self.release_webhook_claim(turn_id);
     }
 
@@ -1396,17 +1418,29 @@ pub(crate) mod tests {
             store.save_webhook_job("turn-1", b"{\"scope\":\"s\"}")?;
             assert_eq!(store.record_webhook_spawn("turn-1")?, 1);
             assert_eq!(store.record_webhook_spawn("turn-1")?, 2);
+            let root = store.root().join("webhook-dead-letter-v1");
+            fs::write(&root, b"not a directory")?;
+            store.dead_letter_webhook_job("turn-1", "spawn_limit");
+            assert_eq!(store.webhook_jobs().len(), 1);
+            fs::remove_file(&root)?;
             let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
             assert_eq!(reopened.webhook_spawn_count("turn-1"), 2);
             assert_eq!(reopened.record_webhook_spawn("turn-1")?, 3);
-            reopened.dead_letter_webhook_job("turn-1");
+            reopened.dead_letter_webhook_job("turn-1", "spawn_limit");
             assert!(reopened.webhook_jobs().is_empty());
             assert_eq!(reopened.webhook_spawn_count("turn-1"), 3);
             let dead = reopened
                 .root()
                 .join("webhook-dead-letter-v1")
                 .join("turn-1");
-            assert_eq!(read_record(&dead, 1024)?, b"{\"scope\":\"s\"}");
+            let record: Value = serde_json::from_slice(&read_record(&dead, 1024)?)?;
+            assert_eq!(record["scope"], "s");
+            assert_eq!(record["failureReason"], "spawn_limit");
+            assert!(record["failedAt"].as_u64().unwrap() > 0);
+            reopened.save_webhook_job("turn-1", br#"{"scope":"s"}"#)?;
+            reopened.dead_letter_webhook_job("turn-1", "turn_failed");
+            assert!(reopened.webhook_jobs().is_empty());
+            assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
             assert!(reopened.record_webhook_spawn("../escape").is_err());
             Ok(())
         })

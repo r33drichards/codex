@@ -510,12 +510,22 @@ replays persisted jobs whose claim heartbeat is older than 150 seconds
 instance while a background turn runs; set `CODEX_KEEPALIVE_URL` to
 this app's public HTTPS health URL and the worker self-requests it
 every 30 seconds during the turn so the instance stays alive. The
-persisted job and sweep remain the fallback if it dies anyway. Each spawn
-(initial plus sweep replays) is counted durably; after 4 spawns a job is
-dead-lettered to `webhook-dead-letter-v1/` instead of replaying forever.
-A turn that still fails after its retries is
-logged and dropped — the producer was already acked, so it will not
-redeliver. HTTP 503 means the delivery was not accepted (claim or job
+persisted job and sweep remain the fallback if it dies anyway.
+
+Jobs accepted during a live turn record its ID in `queuedBehind`. Waiting for
+a live owner does not spend the crash budget. If that owner blocks, its
+uncommitted follow-ups stay in the inbox until recovery cancellation.
+Check for external effects **before** `thread/recovery/cancel`: queued jobs
+resume on the next sweep, even if the model already replied without committing.
+Do not manually resend queued jobs. A committed receipt suppresses replay.
+Deliveries accepted after the block still fail with a best-effort IRC recovery
+notice on eligible routes. Resend only unfinished dead-lettered work.
+
+Each spawn past the queue check (initial plus sweep replays) is counted
+durably; after 4 spawns a job is dead-lettered to `webhook-dead-letter-v1/`.
+Final failures retain the original job fields with `failedAt` (Unix milliseconds)
+and `failureReason` (`blocked_admission`, `uncertain_tool_outcome`, `turn_failed`,
+or `spawn_limit`). Raw tool errors are not copied into the record. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable
 IDs and a fresh signature. Use a dedicated thread without concurrent
 interactive clients or schedules.

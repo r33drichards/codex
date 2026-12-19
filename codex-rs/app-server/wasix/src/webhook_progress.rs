@@ -26,8 +26,7 @@ impl Notice {
             Self::Failed => "failed",
             Self::Stopped => "stopped",
             Self::Blocked => {
-                "blocked: an earlier turn needs recovery cancel; \
-                 this message was dead-lettered, resend after fixing"
+                "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
             }
         }
     }
@@ -193,9 +192,7 @@ mod tests {
             progress.arguments(Notice::Blocked, Instant::now()),
             Some(json!({
                 "buffer": "irc.test.#dev",
-                "arguments": "[Codex abc] blocked: an earlier turn needs \
-                              recovery cancel; this message was \
-                              dead-lettered, resend after fixing",
+                "arguments": "[Codex abc] blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work",
             }))
         );
     }

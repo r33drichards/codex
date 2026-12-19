@@ -43,7 +43,7 @@ const TURN_ATTEMPTS: u32 = 3;
 /// silently lose an acked message (2026-12-19 incident; TLA+ model
 /// CodexWebhook.tla, NoSilentLoss / EventuallyResponds).
 const CATALOG_OPEN_ATTEMPTS: u32 = 6;
-/// Total spawns (initial + sweep replays) before a job is
+/// Total spawns past queue admission before a job is
 /// dead-lettered. A worker that keeps dying mid-turn must not
 /// replay the same job forever (poison-pill crash loop).
 const MAX_JOB_SPAWNS: u32 = 4;
@@ -354,6 +354,19 @@ fn disposition(outcome: &Option<Result<(), String>>) -> Disposition {
     }
 }
 
+fn queued_for_recovery(store: &Store, thread: ThreadId, turn: &str) -> Result<bool> {
+    let Some(job) = store.read_webhook_job(turn)? else {
+        return Ok(false);
+    };
+    let Some(parent) = job["queuedBehind"].as_str() else {
+        return Ok(false);
+    };
+    let journal = crate::journal::Journal::open(store, thread)?;
+    Ok(journal.active().is_some_and(|entry| {
+        entry.phase == crate::journal::Phase::Blocked && entry.turn_id == parent
+    }))
+}
+
 /// Wait between `TurnBusy` retries: exponential from 500ms, capped
 /// at 30s per wait. The total wait is deliberately uncapped — a
 /// legit long turn may run ~30min and queued messages must not be
@@ -519,7 +532,17 @@ impl Receiver {
         }
         // Persist the job before the ack: after 204 the producer will
         // not redeliver, so the payload must survive this instance.
+        // Only deliveries accepted during a live turn are its queue.
+        // Never infer consumption from IRC output: the receipt is authoritative.
+        let queued_behind = match crate::recovery::active_turn(&self.store, self.thread_id) {
+            Ok(owner) => owner.filter(|owner| owner != &turn),
+            Err(_) => {
+                self.store.release_webhook_claim(&turn);
+                return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+        };
         let job = json!({
+            "queuedBehind": queued_behind,
             "scope": scope,
             "threadId": self.thread_id.to_string(),
             "trust": trust,
@@ -607,13 +630,6 @@ impl Receiver {
     fn spawn_turn(&self, turn: String, event: Value, trust: bool, hash: String) {
         let receiver = self.clone();
         tokio::spawn(async move {
-            let spawns = receiver.store.record_webhook_spawn(&turn).unwrap_or(1);
-            println!("webhook stage=spawn source={} receipt={hash} spawns={spawns}", receiver.source);
-            if spawns > MAX_JOB_SPAWNS {
-                println!("webhook dead-letter source={} receipt={hash} spawns={spawns}", receiver.source);
-                receiver.store.dead_letter_webhook_job(&turn);
-                return;
-            }
             let heartbeat = {
                 let store = receiver.store.clone();
                 let http = receiver.provider.http.clone();
@@ -645,7 +661,29 @@ impl Receiver {
                 receiver.store.release_webhook_claim(&turn);
                 return;
             }
+            // Do not spend the crash-loop budget while serialized behind
+            // another worker. Reconcile expired owners before checking for
+            // a blocked parent. The sweep picks parked jobs up after cancel.
+            let admission = crate::recovery::precheck_admission(
+                &receiver.store, receiver.thread_id, &turn,
+            );
+            if admission.as_ref().is_err_and(|e| e.is::<crate::recovery::TurnBusy>())
+                || queued_for_recovery(&receiver.store, receiver.thread_id, &turn).unwrap_or(false)
+            {
+                heartbeat.abort();
+                receiver.store.release_webhook_claim(&turn);
+                return;
+            }
+            let spawns = receiver.store.record_webhook_spawn(&turn).unwrap_or(1);
+            println!("webhook stage=spawn source={} receipt={hash} spawns={spawns}", receiver.source);
+            if spawns > MAX_JOB_SPAWNS {
+                println!("webhook dead-letter source={} receipt={hash} spawns={spawns}", receiver.source);
+                heartbeat.abort();
+                receiver.store.dead_letter_webhook_job(&turn, "spawn_limit");
+                return;
+            }
             let controls = receiver.controls_allowed(trust);
+            let mut failure_reason = "turn_failed";
             let mut progress = None;
             let mut attempt = 0;
             let mut busy_waits = 0;
@@ -684,6 +722,7 @@ impl Receiver {
                     continue;
                 }
                 if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::BlockedTurn>()) {
+                    failure_reason = "blocked_admission";
                     // A Blocked journal entry never clears by waiting.
                     // Terminal: disposition dead-letters the job (never
                     // silently deletes it) instead of retrying forever.
@@ -694,6 +733,7 @@ impl Receiver {
                     ));
                 }
                 if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
+                    failure_reason = "uncertain_tool_outcome";
                     break Some(Err("prior tool outcome uncertain; check thread recovery".into()));
                 }
                 if result.is_err() && webhook_control::stopped(&receiver.store, &turn) {
@@ -720,15 +760,15 @@ impl Receiver {
                 }
             };
             heartbeat.abort();
-            let outcome = if outcome.is_none() && receiver.committed(&turn).unwrap_or(false) {
+            let outcome = if !matches!(outcome, Some(Ok(()))) && receiver.committed(&turn).unwrap_or(false) {
                 Some(Ok(()))
             } else {
                 outcome
             };
             match disposition(&outcome) {
                 Disposition::DeadLetter => {
-                    println!("webhook dead-letter source={} receipt={hash} reason=turn-failed", receiver.source);
-                    receiver.store.dead_letter_webhook_job(&turn);
+                    println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
+                    receiver.store.dead_letter_webhook_job(&turn, failure_reason);
                 }
                 Disposition::Delete => {
                     receiver.store.delete_webhook_job(&turn);
@@ -738,6 +778,7 @@ impl Receiver {
             if let Some(progress) = progress {
                 let notice = match &outcome {
                     Some(Ok(())) => Notice::Completed,
+                    Some(Err(_)) if failure_reason != "turn_failed" => Notice::Blocked,
                     Some(Err(_)) => Notice::Failed,
                     None => Notice::Stopped,
                 };
@@ -783,7 +824,7 @@ impl Receiver {
                 }
                 SweepDecision::DeadLetter => {
                     println!("webhook dead-letter source={} receipt={}", self.source, receipt_hash(&turn));
-                    self.store.dead_letter_webhook_job(&turn);
+                    self.store.dead_letter_webhook_job(&turn, "spawn_limit");
                     continue;
                 }
                 SweepDecision::Replay => {}
@@ -900,14 +941,14 @@ impl Receiver {
         // raw Mcp here left webhook turns with no QuickJS at all.
         let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
         if let Err(error) = execution.start_ordinary(&thread, id) {
-            if error.is::<crate::recovery::BlockedTurn>()
+            if (error.is::<crate::recovery::BlockedTurn>() || error.is::<crate::recovery::UncertainWebhook>())
                 && let Some(route) = progress_route.take()
             {
                 // One blocked notice on the already-open shared
                 // catalog, without Started and without setting
                 // *progress (which would also emit Failed). The
                 // error is terminal in spawn_turn: dead-letter.
-                tokio::spawn(route.run_once(shared.progress_clone(), Notice::Blocked));
+                route.run_once(shared.progress_clone(), Notice::Blocked).await;
             }
             return Err(error);
         }
@@ -979,6 +1020,34 @@ mod tests {
         assert_eq!(disposition(&Some(Err("401".into()))), Disposition::DeadLetter);
         assert_eq!(disposition(&Some(Ok(()))), Disposition::Delete);
         assert_eq!(disposition(&None), Disposition::Delete);
+    }
+
+    #[test]
+    fn only_follow_ups_of_the_blocked_owner_wait_for_cancel() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let parent = turn_id("irc", "a");
+            let child = turn_id("irc", "b");
+            let later = turn_id("irc", "c");
+            store.save_webhook_job(&child, &serde_json::to_vec(&json!({"queuedBehind":parent}))?)?;
+            store.save_webhook_job(&later, b"{}")?;
+            journal.write(Entry {
+                admission_only: true,
+                turn_id: parent,
+                revision: 0,
+                phase: Phase::Blocked,
+                lease_until: 0,
+                attempts: 0,
+            }, Some(b"{}"))?;
+            assert!(queued_for_recovery(store, id, &child)?);
+            assert!(!queued_for_recovery(store, id, &later)?);
+            journal.clear()?;
+            assert!(!queued_for_recovery(store, id, &child)?);
+            assert!(store.read_webhook_job(&child)?.is_some());
+            Ok(())
+        })
     }
 
     #[test]
