@@ -436,16 +436,17 @@ impl Receiver {
                 })
             };
             let _active = receiver.active.lock().await;
-            let progress = if trust {
-                Progress::configured(&receiver.source, &receiver.thread_id.to_string(), &hash)
-                    .map(|progress| {
-                        let (done, terminal) = tokio::sync::oneshot::channel();
-                        tokio::spawn(progress.run(receiver.provider.http.clone(), terminal));
-                        done
-                    })
-            } else {
-                None
-            };
+            let progress = Progress::for_route(
+                &receiver.source,
+                &receiver.name,
+                &receiver.filter,
+                &hash,
+            )
+            .map(|progress| {
+                let (done, terminal) = tokio::sync::oneshot::channel();
+                tokio::spawn(progress.run(receiver.provider.http.clone(), terminal));
+                done
+            });
             let mut attempt = 0;
             let outcome = loop {
                 attempt += 1;
