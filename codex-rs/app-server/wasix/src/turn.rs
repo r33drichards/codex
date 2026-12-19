@@ -89,6 +89,7 @@ pub async fn run(
     remote: &mut Mcp,
     provider: &Provider,
     trigger: Trigger,
+    broker: &crate::mcp::elicitation::Broker,
 ) -> Result<()> {
     // Attempts on different sockets must remain distinguishable even when
     // only one succeeds in publishing the next storage revision.
@@ -132,6 +133,8 @@ pub async fn run(
         json!({"method":"turn/started","params":{"threadId":thread_id,"turn":turn}}),
     )
     .await?;
+    let mut remote = remote.clone();
+    remote.gate = Some(broker.gate(thread_id, Some(&turn_id)));
     let mut active = ActiveTurn {
         id: turn_id.clone(),
         thread_id,
@@ -149,9 +152,13 @@ pub async fn run(
             if !run.durable() {
                 compact::before_turn(thread, model).await?;
             }
-            let mut tools = Tools::new(remote, provider, thread, &mut run)?;
+            thread
+                .core
+                .set_operator_instructions(crate::plugin_hooks::instructions());
+            let mut tools = Tools::new(&remote, provider, thread, &mut run)?;
             match trigger {
                 Trigger::Client { input, .. } => {
+                    tools.select_skills(&input);
                     thread
                         .core
                         .stage_input(&turn_id, model, &mut tools, input, Some(steering), tx)
@@ -286,6 +293,9 @@ pub(crate) async fn background(
     let mut items = run.progress().map(|p| p.public).unwrap_or_default();
     let (tx, mut events) = mpsc::channel(16);
     let (staged, items) = {
+        thread
+            .core
+            .set_operator_instructions(crate::plugin_hooks::instructions());
         let mut tools = Tools::new(remote, provider, thread, run)?;
         let running = async {
             match source {
@@ -296,6 +306,7 @@ pub(crate) async fn background(
                         .await
                 }
                 Background::Recovered(input) => {
+                    tools.select_skills(&input);
                     thread
                         .core
                         .stage_input(turn_id, model, &mut tools, input, None, tx)

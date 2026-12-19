@@ -37,7 +37,19 @@ def _session(origin, version, token):
                 "Missing or unexpected WebSocket version",
             )
             client = _Client(ws)
-            client.rpc("initialize", {"clientInfo": {"name": "edge-volume-smoke", "version": "1"}})
+            client.rpc(
+                "initialize",
+                {
+                    "clientInfo": {"name": "edge-volume-smoke", "version": "1"},
+                    "capabilities": {
+                        "optOutNotificationMethods": [
+                            "thread/started",
+                            "thread/status/changed",
+                            "thread/closed",
+                        ]
+                    },
+                },
+            )
             ws.send('{"method":"initialized"}')
             yield client
     except _Failure:

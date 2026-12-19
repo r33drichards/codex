@@ -11,7 +11,10 @@ use std::sync::{
 use tokio::task::JoinSet;
 
 mod config;
+pub mod elicitation;
+pub(crate) use config::{validate_manifest, validate_plugins};
 pub mod oauth;
+mod status;
 mod transport;
 pub use transport::EventServer;
 
@@ -47,7 +50,13 @@ fn checked_url(raw: &str) -> Result<Url> {
 }
 
 // A server may keep an SSE connection open after sending the requested result.
-pub async fn read(mut response: Response, id: Option<u64>) -> Result<V> {
+async fn read(
+    mut response: Response,
+    id: u64,
+    server: &EventServer,
+    gate: Option<&elicitation::Gate>,
+) -> Result<V> {
+    let mut forms = 0;
     let streaming = response
         .headers()
         .get("content-type")
@@ -73,7 +82,12 @@ pub async fn read(mut response: Response, id: Option<u64>) -> Result<V> {
                 event.push('\n');
             } else if line.is_empty() && !event.is_empty() {
                 let message: V = serde_json::from_str(&event)?;
-                if id.is_some_and(|id| message["id"] == id) {
+                // MCP request IDs are independent in each direction.
+                if message["method"] == "elicitation/create" {
+                    forms += 1;
+                    ensure!(forms <= 8, "too many MCP elicitations");
+                    server.respond_to_form(&message, gate).await?;
+                } else if message.get("method").is_none() && message["id"] == id {
                     return Ok(message);
                 }
                 event.clear();
@@ -134,6 +148,10 @@ fn collect_tools(tools: &mut Map<String, V>, page: &V, allowed: &HashSet<&str>) 
 }
 
 struct Connection {
+    plugin: Option<config::Plugin>,
+    server_info: V,
+    capabilities: V,
+    tool_list_meta: V,
     server: EventServer,
     resources: Vec<V>,
     events: bool,
@@ -142,13 +160,30 @@ struct Connection {
 }
 
 impl Connection {
+    fn enabled(&self) -> bool {
+        self.plugin
+            .as_ref()
+            .is_none_or(|p| crate::extensions::mcp_active(&p.id, &p.raw))
+    }
+
     async fn open(client: Client, mut config: config::Config) -> Result<Self> {
         let allow = std::mem::take(&mut config.tools);
         let events = config.events;
         let uris = std::mem::take(&mut config.resources);
+        let plugin = config.plugin.take();
         let mut server = EventServer::new(client, config);
-        server.handshake().await?;
+        let hello = server.handshake().await?;
+        let info = &hello["serverInfo"];
+        let server_info = if info["name"].is_string() && info["version"].is_string() {
+            info.clone()
+        } else {
+            V::Null
+        };
         let mut connection = Self {
+            plugin,
+            server_info,
+            capabilities: hello["capabilities"].clone(),
+            tool_list_meta: V::Null,
             server,
             resources: vec![],
             events,
@@ -188,6 +223,9 @@ impl Connection {
         let mut params = json!({});
         for _ in 0..16 {
             let page = connection.rpc("tools/list", params).await?;
+            if seen_cursors.is_empty() {
+                connection.tool_list_meta = page["_meta"].clone();
+            }
             collect_tools(&mut connection.tools, &page, &allowed)?;
             ensure!(
                 serde_json::to_vec(&connection.tools)?.len() <= MAX_BODY,
@@ -214,9 +252,10 @@ impl Connection {
 #[derive(Clone)]
 pub struct Mcp {
     servers: Arc<BTreeMap<String, Arc<Connection>>>,
-    logged_out: Vec<String>,
+    browser: Arc<BTreeMap<String, config::Config>>,
     model_to_raw: Arc<BTreeMap<String, Binding>>,
     // Per-turn state travels with nested dispatchers, never the shared connections.
+    pub(crate) gate: Option<elicitation::Gate>,
     guard: Option<Guard>,
     reasoning: Option<Reasoning>,
 }
@@ -242,8 +281,9 @@ impl Mcp {
     pub(crate) fn empty() -> Self {
         Self {
             servers: Arc::default(),
-            logged_out: vec![],
+            browser: Arc::default(),
             model_to_raw: Arc::default(),
+            gate: None,
             guard: None,
             reasoning: None,
         }
@@ -258,12 +298,32 @@ impl Mcp {
     }
 
     pub async fn open(client: Client) -> Result<Self> {
+        Self::discover(client, None).await
+    }
+
+    pub async fn reload(&mut self, client: Client) -> Result<()> {
+        // Retain the current sessions and catalog if any replacement fails.
+        let next = Self::discover(client, Some(self)).await?;
+        *self = next;
+        Ok(())
+    }
+
+    async fn discover(client: Client, previous: Option<&Self>) -> Result<Self> {
         let mut pending = JoinSet::new();
-        let mut logged_out = vec![];
-        for config in config::load()? {
-            if config.oauth.as_ref().is_some_and(|o| o.interactive()) {
-                logged_out.push(config.name);
-                continue;
+        let mut browser = BTreeMap::new();
+        for mut config in config::load()? {
+            if let Some(auth) = &config.oauth
+                && auth.interactive()
+            {
+                browser.insert(config.name.clone(), config.clone());
+                let Some(grant) = previous
+                    .and_then(|m| m.servers.get(&config.name))
+                    .and_then(|c| c.server.oauth.as_ref())
+                    .filter(|grant| grant.matches(auth))
+                else {
+                    continue;
+                };
+                config.oauth = Some(grant.clone());
             }
             pending.spawn(Connection::open(client.clone(), config));
         }
@@ -275,7 +335,7 @@ impl Mcp {
             let connection = result??;
             servers.insert(connection.server.name.clone(), Arc::new(connection));
         }
-        Self::catalog(servers, logged_out)
+        Self::catalog(servers, Arc::new(browser))
     }
 
     pub async fn login(
@@ -288,20 +348,24 @@ impl Mcp {
         let connection = Connection::open(client, config).await?;
         let mut servers = (*self.servers).clone();
         servers.insert(login.name.clone(), Arc::new(connection));
-        let mut pending = self.logged_out.clone();
-        pending.retain(|name| name != &login.name);
-        *self = Self::catalog(servers, pending)?;
+        *self = Self::catalog(servers, self.browser.clone())?;
         Ok(())
     }
 
     fn catalog(
         servers: BTreeMap<String, Arc<Connection>>,
-        logged_out: Vec<String>,
+        browser: Arc<BTreeMap<String, config::Config>>,
     ) -> Result<Self> {
         let mut size = 0;
         for server in servers.values() {
             size += serde_json::to_vec(&server.tools)?.len()
-                + serde_json::to_vec(&server.resources)?.len();
+                + serde_json::to_vec(&server.resources)?.len()
+                + serde_json::to_vec(&(
+                    &server.capabilities,
+                    &server.server_info,
+                    &server.tool_list_meta,
+                ))?
+                .len();
             ensure!(size <= MAX_BODY, "combined MCP catalog too large");
         }
         let mut model_to_raw = model_bindings(servers.iter().flat_map(|(name, connection)| {
@@ -314,8 +378,9 @@ impl Mcp {
         model_to_raw.retain(|_, (server, raw)| model_visible(&servers[server].tools[raw]));
         Ok(Self {
             servers: Arc::new(servers),
-            logged_out,
+            browser,
             model_to_raw: Arc::new(model_to_raw),
+            gate: None,
             guard: None,
             reasoning: None,
         })
@@ -326,6 +391,7 @@ impl Mcp {
     pub fn guest_tools(&self) -> Vec<V> {
         self.model_to_raw
             .iter()
+            .filter(|(_, (server, _))| self.servers[server].enabled())
             .map(|(name, (server, raw))| {
                 let tool = &self.servers[server].tools[raw];
                 let mut descriptor = json!({"name": name, "inputSchema": tool["inputSchema"]});
@@ -347,15 +413,6 @@ impl Mcp {
             .collect()
     }
 
-    pub fn status(&self) -> V {
-        let mut data = self.servers.iter().map(|(name, connection)| json!({
-            "name": name, "tools": connection.tools, "resources":connection.resources, "resourceTemplates":[],
-            "authStatus": if connection.server.oauth.is_some() {"oAuth"} else if connection.server.authenticated() { "bearerToken" } else { "unsupported" },
-        })).collect::<Vec<_>>();
-        data.extend(self.logged_out.iter().map(|name|json!({"name":name,"tools":{},"resources":[],"resourceTemplates":[],"authStatus":"notLoggedIn"})));
-        json!({"data": data, "nextCursor": null})
-    }
-
     pub async fn resource(&self, p: &V) -> Result<V> {
         ensure!(
             p["target"].is_null()
@@ -367,6 +424,7 @@ impl Mcp {
         let server = self
             .servers
             .get(p["server"].as_str().context("missing server")?)
+            .filter(|s| s.enabled())
             .context("unknown server")?;
         let uri = p["uri"].as_str().context("missing URI")?;
         ensure!(
@@ -385,7 +443,7 @@ impl Mcp {
     pub fn has_tool(&self, server: &str, raw: &str) -> bool {
         self.servers
             .get(server)
-            .is_some_and(|s| s.tools.contains_key(raw))
+            .is_some_and(|s| s.enabled() && s.tools.contains_key(raw))
     }
 
     pub async fn call(&mut self, server: &str, raw: &str, args: V) -> Result<V> {
@@ -394,12 +452,20 @@ impl Mcp {
             "tool unavailable or invalid arguments"
         );
         let connection = self.servers.get(server).context("unknown MCP server")?;
+        elicitation::approve(self.gate.as_ref(), server, raw, &args).await?;
+        // Plugin configuration can change while the user reviews this call.
+        ensure!(connection.enabled(), "MCP server disabled");
         let params = json!({"name":raw,"arguments":args});
         // A cell or child may outlive the parent's last tool-batch check.
         if let Some(guard) = &self.guard {
             guard.check()?;
         }
-        connection.rpc("tools/call", params).await
+        let id = connection.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        connection
+            .server
+            .clone()
+            .rpc_with_gate(id, "tools/call", params, self.gate.as_ref())
+            .await
     }
 }
 
@@ -418,6 +484,7 @@ impl codex_core::RemoteTools for Mcp {
     fn definitions(&self) -> Vec<V> {
         self.model_to_raw
             .iter()
+            .filter(|(_, (server, _))| self.servers[server].enabled())
             .map(|(name, (server, raw))| {
                 let tool = &self.servers[server].tools[raw];
                 json!({
@@ -463,6 +530,7 @@ mod tests {
         let server = EventServer::new(
             Client::new(),
             config::Config {
+                plugin: None,
                 oauth: None,
                 resources: Vec::new(),
                 name: "test".into(),
@@ -480,6 +548,10 @@ mod tests {
         remote.servers = Arc::new(BTreeMap::from([(
             "test".into(),
             Arc::new(Connection {
+                plugin: None,
+                capabilities: V::Null,
+                server_info: V::Null,
+                tool_list_meta: V::Null,
                 server,
                 resources: Vec::new(),
                 events: false,

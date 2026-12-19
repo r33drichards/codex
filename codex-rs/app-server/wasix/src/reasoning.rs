@@ -48,6 +48,10 @@ impl Effort {
     pub(crate) fn configured() -> Result<Option<Self>> {
         // Validate overrides before binding the listener, even for opt-in turns.
         Budget::configured(0)?;
+        Ok(crate::discovery::saved_effort()?.or(Self::deployed()?))
+    }
+
+    pub(crate) fn deployed() -> Result<Option<Self>> {
         match env::var("CODEX_REASONING_EFFORT") {
             Err(env::VarError::NotPresent) => Ok(None),
             value => Self::parse(&Value::String(value?)).context("invalid CODEX_REASONING_EFFORT"),

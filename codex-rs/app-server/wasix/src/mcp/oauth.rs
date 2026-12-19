@@ -87,6 +87,15 @@ impl OAuth {
         })
     }
 
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.client_id == other.client_id
+            && self.secret == other.secret
+            && self.browser == other.browser
+            && self.scope == other.scope
+            && self.resource == other.resource
+    }
+
     pub fn interactive(&self) -> bool {
         self.browser.is_some()
     }
@@ -197,7 +206,7 @@ pub struct Login {
     pub name: String,
     pub id: String,
     verifier: String,
-    oauth: OAuth,
+    config: config::Config,
     rx: oneshot::Receiver<Option<String>>,
     deadline: Instant,
 }
@@ -212,13 +221,13 @@ impl Drop for Login {
 }
 
 impl Login {
-    pub fn start(p: &Value) -> Result<(Self, Value)> {
+    pub fn start(p: &Value, remote: &super::Mcp) -> Result<(Self, Value)> {
         let name = p["name"].as_str().context("missing server")?;
-        let oauth = config::load()?
-            .into_iter()
-            .find(|c| c.name == name)
-            .and_then(|c| c.oauth)
-            .context("no OAuth")?;
+        // Bind the entire exchange to one socket configuration. A file change
+        // during a browser redirect must never redirect the resulting bearer.
+        let mut config = remote.browser.get(name).context("no OAuth")?.clone();
+        let oauth = config.oauth.as_mut().context("no OAuth")?;
+        oauth.cache = Default::default();
         let (mut url, redirect) = oauth.browser.clone().context("browser login disabled")?;
         ensure!(
             p["scopes"].is_null()
@@ -252,7 +261,7 @@ impl Login {
                 name: name.into(),
                 id,
                 verifier,
-                oauth,
+                config,
                 rx,
                 deadline,
             },
@@ -275,19 +284,15 @@ impl Login {
         client: &Client,
         code: Option<String>,
     ) -> Result<config::Config> {
-        let mut cfg = config::load()?
-            .into_iter()
-            .find(|c| c.name == self.name)
-            .context("unknown server")?;
-        let mut cache = self.oauth.cache.lock().await;
-        self.oauth
+        let oauth = self.config.oauth.as_ref().context("no OAuth")?;
+        let mut cache = oauth.cache.lock().await;
+        oauth
             .exchange(
                 client,
                 &mut cache,
                 Some((code.as_deref().context("login canceled")?, &self.verifier)),
             )
             .await?;
-        cfg.oauth = Some(self.oauth.clone());
-        Ok(cfg)
+        Ok(self.config.clone())
     }
 }

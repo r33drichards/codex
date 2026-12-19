@@ -9,7 +9,9 @@ Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 - Run [QuickJS Code Mode](QUICKJS.md) with `exec` and `wait`, or call `run_js` for one-shot scripts.
 - Send [text, images and audio](MULTIMODAL.md) on the same thread.
 - [Compact context](COMPACTION.md) manually or at a configurable threshold.
-- Opt in to [subagents](AGENTS_WASIX.md) and [mounted skills and plugins](EXTENSIONS.md).
+- Opt in to [subagents](AGENTS_WASIX.md) and a [mounted marketplace](EXTENSIONS.md) with [QuickJS skill scripts](SCRIPTS.md).
+- Connect the [Python SDK](#python-sdk) or use one WebSocket for up to 16 concurrent threads.
+- Discover [models and settings](DISCOVERY.md), browse [history](HISTORY.md) and enable [MCP approvals and forms](ELICITATION.md).
 - See the [feature table](FEATURES.md) for limits and differences from native Codex.
 
 ## What the port shares with native Codex
@@ -45,11 +47,11 @@ source ./wasix-env.sh
 cargo wasix test --release --locked
 cargo wasix build --release --locked
 wasmer package build -o target/codex-mcp.webc
-python3 -m pip install 'websockets>=14' jsonschema
+python3 -m pip install 'websockets>=14' jsonschema 'pydantic>=2.12' 'packaging>=26.2'
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in quickjs code_mode multi_mcp events compact agents workflows extensions multimodal persistent recovery; do
+for suite in quickjs code_mode multi_mcp events compact agents workflows multiplex history discovery elicitation scripts extensions multimodal persistent recovery; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -106,6 +108,13 @@ and choose one authentication method.
 | CODEX_AUTO_COMPACT_BYTES | [Context compaction](COMPACTION.md) threshold in bytes. Defaults to 1048576. Zero disables automatic compaction |
 | CODEX_SUBAGENTS | Set to `1` to enable [turn-scoped child agents](AGENTS_WASIX.md) |
 | CODEX_PERSISTENT_SUBAGENTS | Set to `1` with `CODEX_SUBAGENTS=1` and a private volume to [resume child agents](AGENTS_WASIX.md#durable-children) |
+| CODEX_CONFIG_WRITES | Enable [reasoning default writes](DISCOVERY.md) with `1` and private storage |
+| CODEX_EXTENSION_MANAGEMENT | Set `1` to allow authenticated clients to install, remove and update mounted bundles |
+| CODEX_SKILL_SCRIPTS | Set `1` to run installed JavaScript and TypeScript [skill scripts](SCRIPTS.md) with QuickJS |
+| CODEX_PLUGIN_MCP | Set `1` to allow trusted plugins to contribute [remote MCP servers](MULTI_MCP.md#plugin-managed-servers) |
+| MCP_SERVERS_FILE | Read [remote server configuration](MULTI_MCP.md) from an absolute mounted path. Use instead of MCP_SERVERS or legacy settings |
+| CODEX_MCP_APPROVALS | Set `1` for [interactive MCP approval](ELICITATION.md) before dispatch |
+| CODEX_MCP_ELICITATION | Set `1` to relay [MCP forms](ELICITATION.md) over the socket |
 | CODEX_EXTENSIONS_DIR | Trusted, operator-mounted directory for [skills and plugins](EXTENSIONS.md) |
 | CODEX_CHATGPT_HTTPS_PROXY | Optional [dedicated ChatGPT HTTPS proxy](CHATGPT.md#managed-networks) |
 | CODEX_CHATGPT_PROXY_CA_PEM | Optional trusted proxy root for the dedicated ChatGPT client |
@@ -151,7 +160,7 @@ after verifying a JWT connection. Preserve the existing volume and
 Without a subject restriction, everyone with a JWT for this issuer and
 audience shares one tenant. All authenticated clients can spend model
 credits and call allowed tools
-directly. Tools run automatically without interactive approval. Start with
+directly. Tools run automatically unless [MCP approvals](ELICITATION.md) are enabled. Start with
 read-only tools. The read-only sandbox field describes local execution
 only. Remote tools retain their own
 permissions. The model provider receives prompts, tool schemas and results.
@@ -170,7 +179,7 @@ a configured model. Use your own endpoint and allowlist for deployment.
 
 Connect to the WebSocket root with `Authorization: Bearer <JWT>`. Use
 wss over TLS outside localhost. GET /health is public and checks liveness.
-Send one JSON object per text frame, waiting for each response in sequence.
+Send one JSON object per text frame. Match replies by request ID and route notifications by method and thread ID. Wait for initialization to complete before starting work.
 
 ```jsonl
 {"id":1,"method":"initialize","params":{"clientInfo":{"name":"demo","version":"1"}}}
@@ -189,7 +198,22 @@ its expected arguments.
 {"id":5,"method":"turn/start","params":{"threadId":"THREAD_ID","input":[{"type":"text","text":"Use echo to repeat hello."}]}}
 ```
 
-Each socket owns one thread at a time. A text turn emits `turn/started`,
+Each socket supports up to 16 loaded threads. Each thread runs one turn at
+a time and has an inbox for eight requests. A busy turn accepts steering and
+interruption. Other threads can run concurrently. All threads on the socket
+share MCP connections. An explicit reload takes effect on idle threads and
+after in-flight turns finish. [Automatic event subscriptions](EVENTS.md) run
+once per loaded thread, so opening multiple threads can generate multiple turns.
+
+- `thread/start` and `thread/fork` emit `thread/started` after the reply.
+- `thread/loaded/list` pages through this socket's thread IDs with `limit` and `cursor`.
+- `thread/unsubscribe` releases an idle thread and emits `thread/closed`.
+  Durable threads can then resume on the same socket. Ephemeral state is discarded.
+- `thread/status/changed` reports active and idle transitions. The initialize
+  capability `optOutNotificationMethods` suppresses exact notification names
+  for this connection. It never suppresses replies or server requests.
+
+A text turn emits `turn/started`,
 `item/started`, optional `item/agentMessage/delta`, `item/completed` and
 `turn/completed`. The same MCP allowlist applies to direct and model calls.
 To steer a running interactive turn on the same WebSocket, supply the exact
@@ -220,6 +244,33 @@ The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 [compaction](COMPACTION.md) before the model limit. Long-lived
 [event streams](EVENTS.md) have separate timeouts.
 
+## Python SDK
+
+The [stdio bridge](wasix_stdio.py) forwards SDK records to the WebSocket.
+It runs on the client computer with Python 3.10+ and `websockets`. Set
+`CODEX_WASIX_URL` to the authenticated `wss://` endpoint and supply a
+current OIDC token in `CODEX_WASIX_JWT`. Plain `ws://` works only on loopback.
+The bridge closes on disconnect and never retries a request.
+
+Run this example from the WASIX directory with the repository's
+`sdk/python/src` on `PYTHONPATH`.
+
+```python
+import sys
+from pathlib import Path
+from openai_codex import Codex, CodexConfig
+
+config = CodexConfig(launch_args_override=(sys.executable, str(Path("wasix_stdio.py").resolve())))
+with Codex(config) as codex:
+    thread = codex.thread_start()
+    print(thread.run("Summarize the tools available to you.").final_response)
+```
+
+[The integration test](test_multiplex.py) exercises the SDK's account,
+thread, turn, rename, list, read and resume flows. The bridge preserves the
+server's version. SDK features that require a newer CLI version, a local
+process or an unsupported RPC remain unavailable. See [coverage](FEATURES.md).
+
 ## Resuming a thread
 
 By default threads live only on the WebSocket. To keep them across restarts,
@@ -236,9 +287,7 @@ of `thread/start`.
 
 Resume returns the public completed turns, including the user's text. Add
 `"excludeTurns":true` to omit their display data from the response. The
-model uses the latest compacted context and subsequent history in either case. The server
-accepts only these two parameters. The server owns the storage path and
-model choice. Clients can change [reasoning effort](PERSISTENT.md#select-effort)
+model uses the latest compacted context and subsequent history in either case. Use [history pagination](HISTORY.md) to load older turns. The deployment owns the storage path and model choice. Clients can change [reasoning effort](PERSISTENT.md#select-effort)
 on `turn/start`. Each deployment represents one trusted tenant.
 
 The volume holds one immutable record per accepted turn, including the raw
@@ -272,7 +321,7 @@ hooks.lifecycle.register(HookEventName::PreToolUse, Arc::new(|event| {
 ```
 
 - `SessionStart` receives `startup` or `resume`. `SessionEnd` runs on
-  connection teardown and is never required to save a turn.
+  unsubscribe, archive or connection teardown and is never required to save a turn.
 - `UserPromptSubmit` receives the text portion of each user turn. `PreToolUse` precedes each
   validated model tool call. `PostToolUse` receives the parsed tool response.
   Direct `mcpServer/tool/call` requests are outside the agent turn and do

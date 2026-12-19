@@ -57,13 +57,22 @@ def threads():
                 more = peer.rpc("thread/list", {"cursor": page["nextCursor"]}, "ThreadListResponse")
                 assert len(more["data"]) == 1 and more["data"] != page["data"]
             c.rpc("thread/revert", {"threadId": tid, "beforeTurnId": second["id"]}, "ThreadRevertResponse")
+            notice = c.receive()
+            assert notice["method"] == "thread/reverted" and notice["params"]["threadId"] == tid
+            test.validator("ThreadRevertedNotification").validate(notice["params"])
             c.turn(tid, "replacement", "answer replacement")
             assert "second" not in json.dumps(server.samples[-1]["input"])
             c.rpc("thread/archive", {"threadId": tid}, "ThreadArchiveResponse")
+            notice = c.receive()
+            assert notice["method"] == "thread/archived" and notice["params"]["threadId"] == tid
+            test.validator("ThreadArchivedNotification").validate(notice["params"])
         with test.host(server, volume) as url, session(url) as c:
             assert c.rpc("thread/resume", {"threadId": tid}) == -32602
             assert c.rpc("thread/list", {"archived": True}, "ThreadListResponse")["data"][0]["id"] == tid
             c.rpc("thread/unarchive", {"threadId": tid}, "ThreadUnarchiveResponse")
+            notice = c.receive()
+            assert notice["method"] == "thread/unarchived" and notice["params"]["threadId"] == tid
+            test.validator("ThreadUnarchivedNotification").validate(notice["params"])
             saved = c.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"]
             assert len(saved["turns"]) == 2
             assert "redirect" in json.dumps(saved["turns"][0])

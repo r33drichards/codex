@@ -37,4 +37,26 @@ fn main() {
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("astra-policy.json"), policy.to_string()).unwrap();
+
+    // Keep picker metadata separate from instructions and provider policies.
+    // The runtime exposes only the single model configured by the operator.
+    let picker: serde_json::Map<_, _> = catalog["models"]
+        .as_array().unwrap().iter().map(|model| {
+            let slug = model["slug"].as_str().unwrap();
+            let efforts = model["supported_reasoning_levels"].as_array().unwrap().iter()
+                .map(|preset| json!({"reasoningEffort": preset["effort"], "description": preset["description"]}))
+                .collect::<Vec<_>>();
+            (slug.to_owned(), json!({
+                "id": slug,
+                "model": slug,
+                "displayName": model["display_name"],
+                "description": model["description"],
+                "isDefault": true,
+                "hidden": model["visibility"] != "list",
+                "inputModalities": model["input_modalities"],
+                "supportedReasoningEfforts": efforts,
+                "defaultReasoningEffort": model["default_reasoning_level"]
+            }))
+        }).collect();
+    fs::write(out.join("picker.json"), Value::Object(picker).to_string()).unwrap();
 }

@@ -7,10 +7,16 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    #[serde(rename = "type")]
+    transport: Option<String>,
     url: String,
     oauth: Option<super::oauth::Settings>,
     #[serde(default)]
@@ -55,7 +61,15 @@ impl<'de> Deserialize<'de> for Entries {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Plugin {
+    pub id: String,
+    pub raw: Arc<str>,
+}
+
+#[derive(Clone)]
 pub(super) struct Config {
+    pub plugin: Option<Plugin>,
     pub name: String,
     pub url: Url,
     pub oauth: Option<super::oauth::OAuth>,
@@ -94,9 +108,20 @@ fn parse(raw: &str) -> Result<Vec<Config>> {
     ensure!(raw.len() <= 64 * 1024, "MCP_SERVERS exceeds 64 KiB");
     let Entries(entries) =
         serde_json::from_str(raw).map_err(|_| anyhow!("invalid MCP_SERVERS configuration"))?;
+    convert(entries)
+}
+
+fn convert(entries: BTreeMap<String, Entry>) -> Result<Vec<Config>> {
     let mut configs = Vec::new();
     let mut automatic = 0;
     for (name, entry) in entries {
+        ensure!(
+            matches!(
+                entry.transport.as_deref(),
+                None | Some("http" | "streamable_http")
+            ),
+            "expected streamable HTTP"
+        );
         ensure!(
             !name.is_empty()
                 && name.len() <= 128
@@ -159,6 +184,7 @@ fn parse(raw: &str) -> Result<Vec<Config>> {
             "invalid resource URI"
         );
         configs.push(Config {
+            plugin: None,
             oauth: entry
                 .oauth
                 .map(|s| super::oauth::OAuth::new(s, &entry.url))
@@ -177,14 +203,92 @@ fn parse(raw: &str) -> Result<Vec<Config>> {
     Ok(configs)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Manifest {
+    mcp_servers: Entries,
+}
+
+// Plugin files cannot reference secrets from the deployment environment or
+// register background listeners. Those require explicit operator configuration.
+fn manifest(raw: &str) -> Result<Vec<Config>> {
+    ensure!(raw.len() <= 65536, "manifest too large");
+    let Manifest {
+        mcp_servers: Entries(entries),
+    } = serde_json::from_str(raw).map_err(|_| anyhow!("invalid plugin MCP manifest"))?;
+    for entry in entries.values() {
+        ensure!(
+            entry.token_env.is_none()
+                && entry.oauth.is_none()
+                && !entry.events
+                && !entry.wake_on_event
+                && entry.subscriptions.is_empty(),
+            "plugin servers cannot select credentials or events"
+        );
+    }
+    convert(entries)
+}
+
+pub(crate) fn validate_manifest(raw: &str) -> Result<Vec<String>> {
+    Ok(manifest(raw)?.into_iter().map(|cfg| cfg.name).collect())
+}
+
+pub(crate) fn validate_plugins(plugins: Vec<(String, String)>) -> Result<()> {
+    combine(deployment()?, plugins).map(|_| ())
+}
+
 pub(super) fn load() -> Result<Vec<Config>> {
-    if env::var_os("MCP_SERVERS").is_some() {
+    combine(deployment()?, crate::extensions::mcp_manifests())
+}
+
+fn combine(mut configs: Vec<Config>, plugins: Vec<(String, String)>) -> Result<Vec<Config>> {
+    let mut names: HashSet<_> = configs.iter().map(|c| c.name.clone()).collect();
+    for (id, raw) in plugins {
+        let plugin = Plugin {
+            id,
+            raw: raw.into(),
+        };
+        for mut cfg in manifest(&plugin.raw)? {
+            ensure!(
+                names.insert(cfg.name.clone()) && names.len() <= 16,
+                "duplicate or too many MCP servers"
+            );
+            cfg.plugin = Some(plugin.clone());
+            configs.push(cfg);
+        }
+    }
+    Ok(configs)
+}
+
+fn read_file(path: &Path) -> Result<String> {
+    ensure!(
+        path.is_absolute() && fs::symlink_metadata(path)?.is_file(),
+        "expected absolute MCP file path"
+    );
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut text)?;
+    ensure!(text.len() <= 65536, "MCP configuration too large");
+    Ok(text)
+}
+
+fn deployment() -> Result<Vec<Config>> {
+    let file = env::var_os("MCP_SERVERS_FILE");
+    if env::var_os("MCP_SERVERS").is_some() || file.is_some() {
         ensure!(
             ["MCP_URL", "MCP_TOKEN", "MCP_TOOLS"]
                 .iter()
                 .all(|k| env::var_os(k).is_none()),
-            "unset MCP_URL, MCP_TOKEN and MCP_TOOLS when using MCP_SERVERS"
+            "unset MCP_URL, MCP_TOKEN and MCP_TOOLS when using MCP_SERVERS or MCP_SERVERS_FILE"
         );
+        if let Some(file) = file {
+            ensure!(
+                env::var_os("MCP_SERVERS").is_none(),
+                "choose a single MCP configuration"
+            );
+            return parse(&read_file(Path::new(&file))?);
+        }
         return parse(
             &env::var("MCP_SERVERS")
                 .ok()
@@ -199,6 +303,7 @@ pub(super) fn load() -> Result<Vec<Config>> {
         return Ok(Vec::new());
     }
     Ok(vec![Config {
+        plugin: None,
         name: "remote".into(),
         oauth: None,
         resources: vec![],
@@ -238,6 +343,35 @@ mod tests {
         ] {
             assert!(parse(raw).is_err());
         }
+    }
+
+    #[test]
+    fn plugin_servers_cannot_bypass_deployment_boundaries() -> Result<()> {
+        for raw in [
+            r#"{"mcpServers":{"a":{"type":"stdio","command":"echo"}}}"#,
+            r#"{"mcpServers":{"a":{"type":"sse","url":"https://example.invalid"}}}"#,
+            r#"{"mcpServers":{"a":{"url":"https://a","tokenEnv":"MCP_TOKEN_TEST"}}}"#,
+            r#"{"mcpServers":{"a":{"url":"https://a","events":true}}}"#,
+            r#"{"mcpServers":{"a":{"url":"https://a","oauth":{"tokenUrl":"https://oauth","clientId":"app"}}}}"#,
+            r#"{"mcpServers":{"a":{"url":"https://a"},"a":{"url":"https://b"}}}"#,
+        ] {
+            assert!(validate_manifest(raw).is_err());
+        }
+        let raw = r#"{"mcpServers":{"docs":{"type":"http","url":"https://a","tools":["read"]}}}"#;
+        let plugin = ("sample@wasix".to_owned(), raw.to_owned());
+        assert_eq!(validate_manifest(raw)?, ["docs"]);
+        let merged = combine(vec![], vec![plugin.clone()])?;
+        assert_eq!(merged[0].plugin.as_ref().unwrap().id, "sample@wasix");
+        assert_eq!(merged[0].tools, ["read"]);
+        assert!(
+            combine(
+                parse(r#"{"docs":{"url":"https://b"}}"#)?,
+                vec![plugin.clone()]
+            )
+            .is_err()
+        );
+        assert!(combine(vec![], vec![plugin.clone(), plugin]).is_err());
+        Ok(())
     }
 
     #[test]

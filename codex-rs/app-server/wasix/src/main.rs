@@ -4,15 +4,19 @@ mod agents;
 mod code_mode;
 mod compact;
 mod db;
+mod discovery;
 mod events;
 mod extensions;
+mod history;
 mod input;
 mod journal;
 mod management;
 mod mcp;
 mod model;
+mod multiplex;
 mod oidc;
 mod pipe;
+mod plugin_hooks;
 mod quickjs;
 mod reasoning;
 mod recovery;
@@ -65,9 +69,10 @@ pub(crate) fn http_client() -> Result<reqwest::ClientBuilder> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     reasoning::Effort::configured()?;
-    Mcp::validate_config()?;
-    extensions::init()?;
     quickjs::init()?;
+    extensions::init()?;
+    Mcp::validate_config()?;
+    mcp::elicitation::validate_config()?;
     let port = env::var("PORT")
         .unwrap_or_else(|_| "9000".into())
         .parse::<u16>()?;
@@ -80,7 +85,8 @@ async fn main() -> Result<()> {
         provider.http.clone(),
         provider.account.is_some(),
     )?);
-    let hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
+    let mut hooks = thread::configured_hooks(env::var("CODEX_HOOK_TRACE").as_deref() == Ok("1"));
+    plugin_hooks::register(&mut hooks);
     let mut app = Router::new()
         .route("/mcp/oauth/callback", get(mcp::oauth::callback))
         .route("/health", get(|| async { "ok" }));
@@ -158,6 +164,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn send(ws: &mut Conn, v: V) -> Result<()> {
+    if let Conn::Thread { outgoing, .. } = ws {
+        return outgoing
+            .send(multiplex::Output::Message(v))
+            .await
+            .map_err(|_| anyhow::anyhow!("connection closed"));
+    }
     ws.send_text(v.to_string()).await
 }
 fn error(id: &V, code: i32, message: &str) -> V {
@@ -169,16 +181,16 @@ async fn serve(
     storage: Option<storage::Store>,
     hooks: codex_hooks::Hooks,
 ) -> Result<()> {
-    let mut thread = None;
-    let result = serve_requests(ws, &provider, storage.as_ref(), &hooks, &mut thread).await;
-    if let Some(thread) = thread {
-        hooks
-            .lifecycle
-            .session(thread.core.id, &provider.model)
-            .end()
-            .await?;
-    }
-    result
+    serve_requests(
+        ws,
+        &provider,
+        storage.as_ref(),
+        &hooks,
+        &mut None,
+        mcp::elicitation::Broker::new(),
+        None,
+    )
+    .await
 }
 
 async fn serve_requests(
@@ -187,36 +199,60 @@ async fn serve_requests(
     storage: Option<&storage::Store>,
     hooks: &codex_hooks::Hooks,
     thread: &mut Option<thread::Thread>,
+    broker: mcp::elicitation::Broker,
+    mut worker: Option<&mut multiplex::Worker>,
 ) -> Result<()> {
+    let mut hub = multiplex::Hub::new();
     let mut login = account::LoginFlow::default();
     let mut oauth = None;
-    let mut remote: Option<Mcp> = None;
-    let mut experimental = false;
+    let mut remote = worker.as_ref().map(|w| w.updates.borrow().clone());
+    let mut experimental = worker.as_ref().is_some_and(|w| w.experimental);
     let mut streams = events::Streams::default();
     let mut subscription_login = None;
+    if let Some(m) = &remote {
+        if let Some(account) = &provider.account {
+            subscription_login = account.current_login().await?;
+        }
+        if provider.account.is_none() || subscription_login.is_some() {
+            streams.automatic(m);
+        }
+    }
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     loop {
         let frame = tokio::select! {
+            biased;
+            changed=async { worker.as_mut().unwrap().updates.changed().await }, if worker.is_some() => {
+                if changed.is_err(){break;}
+                let m = worker.as_mut().unwrap().updates.borrow_and_update().clone();
+                for msg in streams.clear(){send(&mut ws,msg).await?;}
+                if let Some(account) = &provider.account {
+                    subscription_login = account.current_login().await?;
+                }
+                if provider.account.is_none() || subscription_login.is_some() { streams.automatic(&m); }
+                remote=Some(m);
+                continue;
+            }
+            output=hub.next(), if worker.is_none() => {
+                if !hub.forward(&mut ws,output).await? {break;}
+                continue;
+            }
+            prompt=broker.next(), if worker.is_none() => {
+                hub.notice(&mut ws,prompt).await?;
+                continue;
+            }
             code=mcp::oauth::Login::wait(&mut oauth)=>{
                 if let (Some(flow),Some(m))=(oauth.take(),remote.as_mut()){
                     let success=m.login(provider.http.clone(),&flow,code).await.is_ok();
-                    if success {
-                        for msg in streams.clear(){send(&mut ws,msg).await?;}
-                        if thread.is_some() && (provider.account.is_none() || subscription_login.is_some()){streams.automatic(m);}
-                    }
-                    send(&mut ws,json!({"method":"mcpServer/oauthLogin/completed","params":{"name":flow.name,"loginId":flow.id,"success":success,"threadId":null}})).await?;
+                    if success { hub.publish(m); }
+                    hub.notice(&mut ws,json!({"method":"mcpServer/oauthLogin/completed","params":{"name":flow.name,"loginId":flow.id,"success":success,"threadId":null}})).await?;
                 }
                 continue;
             }
             notices = login.completion(), if login.pending() => {
-                if notices.iter().any(|v| v["method"]=="account/updated") {
-                    for msg in streams.clear() { send(&mut ws, msg).await?; }
-                    if let (Some(account), Some(m), Some(_)) = (&provider.account, &remote, &thread) {
-                        subscription_login = account.current_login().await?;
-                        if subscription_login.is_some() { streams.automatic(m); }
-                    }
+                if notices.iter().any(|v| v["method"]=="account/updated") && let Some(m)=&remote {
+                    hub.publish(m);
                 }
-                for notice in notices { send(&mut ws,notice).await?; }
+                for notice in notices { hub.notice(&mut ws,notice).await?; }
                 continue;
             }
             delivery = streams.next() => {
@@ -242,7 +278,7 @@ async fn serve_requests(
                         return Ok(());
                     }
                     if let Ok(model) = provider.client().await {
-                        turn::run(&mut ws, active, &model, m, provider, turn::Trigger::Event(item)).await?;
+                        turn::run(&mut ws, active, &model, m, provider, turn::Trigger::Event(item), &broker).await?;
                     }
                 }
                 continue;
@@ -254,6 +290,9 @@ async fn serve_requests(
             send(&mut ws, error(&V::Null, -32700, "Invalid JSON")).await?;
             continue;
         };
+        if broker.resolve(&req) {
+            continue;
+        }
         let Some(id) = req.get("id") else { continue };
         let params = &req["params"];
         let method = req["method"].as_str().unwrap_or("");
@@ -271,6 +310,10 @@ async fn serve_requests(
         if method == "initialize" {
             if remote.is_some() {
                 send(&mut ws, error(id, -32600, "Already initialized")).await?;
+                continue;
+            }
+            if hub.initialize(params).is_err() {
+                send(&mut ws, error(id, -32602, "Invalid notification opt-outs")).await?;
                 continue;
             }
             match Mcp::open(provider.http.clone()).await {
@@ -293,26 +336,71 @@ async fn serve_requests(
             send(&mut ws, error(id, -32600, "Initialize first")).await?;
             continue;
         };
+        if worker.is_none() {
+            if hub.route(&mut ws, id, method, params, &text).await? {
+                continue;
+            }
+            if matches!(method, "thread/start" | "thread/resume" | "thread/fork")
+                && !hub.room(method, params)
+            {
+                send(
+                    &mut ws,
+                    error(
+                        id,
+                        -32600,
+                        "Thread already loaded or connection limit reached",
+                    ),
+                )
+                .await?;
+                continue;
+            }
+        }
         if let Some(account) = &provider.account
             && method.starts_with("account/")
         {
+            let messages = login.request(account, id, method, params).await;
             if method == "account/logout" {
-                for msg in streams.clear() {
-                    send(&mut ws, msg).await?;
-                }
-                subscription_login = None;
+                hub.publish(m);
             }
-            for message in login.request(account, id, method, params).await {
-                send(&mut ws, message).await?;
+            for message in messages {
+                hub.notice(&mut ws, message).await?;
             }
             continue;
         }
-        if let Some(result) = extensions::request(method, params) {
+        if let Some(reply) = discovery::handle(method, id, params, provider) {
+            send(&mut ws, reply).await?;
+            continue;
+        }
+        if (experimental || method != "plugin/search")
+            && let Some(result) = extensions::request(method, params)
+        {
+            let changed = result.is_ok() && extensions::changes_catalog(method, params);
             let message = match result {
                 Ok(value) => json!({"id":id,"result":value}),
                 Err(_) => error(id, -32602, "Invalid skill or plugin request"),
             };
             send(&mut ws, message).await?;
+            if changed {
+                hub.notice(&mut ws, json!({"method":"skills/changed","params":{}}))
+                    .await?;
+            }
+            continue;
+        }
+        if history::handles(method) {
+            match history::request(storage, thread.as_mut(), method, params, experimental).await {
+                Ok(mut reply) => {
+                    if method == "thread/read" && worker.is_none() {
+                        hub.set_status(&mut reply["thread"]);
+                    }
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if let Some(msg) = history::notification(method, params) {
+                        hub.notice(&mut ws, msg).await?;
+                    }
+                }
+                Err(_) => {
+                    send(&mut ws, error(id, -32602, "Invalid thread history request")).await?
+                }
+            }
             continue;
         }
         if matches!(method, "turn/start" | "thread/start")
@@ -328,6 +416,7 @@ async fn serve_requests(
             .await?;
             continue;
         }
+        let started = matches!(method, "thread/start" | "thread/fork");
         let fork_params;
         let (method, params) = if matches!(
             method,
@@ -359,9 +448,23 @@ async fn serve_requests(
                         t.restore(snapshot);
                     }
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if let Some(msg) = history::notification(method, params) {
+                        hub.notice(&mut ws, msg).await?;
+                    }
                     continue;
                 }
-                Ok(management::Change::Reply(reply)) => {
+                Ok(management::Change::Reply(mut reply)) => {
+                    if matches!(method, "thread/list" | "thread/search")
+                        && let Some(rows) = reply["data"].as_array_mut()
+                    {
+                        for row in rows {
+                            hub.set_status(if method == "thread/search" {
+                                &mut row["thread"]
+                            } else {
+                                row
+                            });
+                        }
+                    }
                     if method == "thread/archive"
                         && thread
                             .as_ref()
@@ -379,6 +482,12 @@ async fn serve_requests(
                         }
                     }
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if let Some(msg) = history::notification(method, params) {
+                        hub.notice(&mut ws, msg).await?;
+                    }
+                    if worker.is_some() && thread.is_none() {
+                        break;
+                    }
                     continue;
                 }
                 Err(_) => {
@@ -412,8 +521,36 @@ async fn serve_requests(
                     }
                 }
             }
-            "mcpServerStatus/list" => m.status(),
-            "mcpServer/oauth/login" if oauth.is_none() => match mcp::oauth::Login::start(params) {
+            "thread/unsubscribe" if worker.is_some() => {
+                for msg in streams.clear() {
+                    send(&mut ws, msg).await?;
+                }
+                worker.as_mut().unwrap().unsubscribe = Some(id.clone());
+                break;
+            }
+            "mcpServerStatus/list" => match m.status(params) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    send(&mut ws, error(id, -32602, "Invalid MCP status request")).await?;
+                    continue;
+                }
+            },
+            "config/mcpServer/reload" if oauth.is_none() => {
+                if !(params.is_null() || params.as_object().is_some_and(|p| p.is_empty())) {
+                    send(&mut ws, error(id, -32602, "Invalid MCP reload parameters")).await?;
+                } else if m.reload(provider.http.clone()).await.is_err() {
+                    send(&mut ws, error(id, -32000, "MCP reload failed")).await?;
+                } else {
+                    hub.publish(m);
+                    send(&mut ws, json!({"id":id,"result":{}})).await?;
+                    for msg in m.startup_notices() {
+                        hub.notice(&mut ws, msg).await?;
+                    }
+                }
+                continue;
+            }
+            "mcpServer/oauth/login" if oauth.is_none() => match mcp::oauth::Login::start(params, m)
+            {
                 Ok((flow, reply)) => {
                     oauth = Some(flow);
                     reply
@@ -458,10 +595,6 @@ async fn serve_requests(
                 continue;
             }
             "thread/start" | "thread/resume" => {
-                if thread.is_some() {
-                    send(&mut ws, error(id, -32600, "One thread per connection")).await?;
-                    continue;
-                }
                 let resume = method == "thread/resume";
                 if !resume && thread::requested_effort(params).is_err() {
                     send(&mut ws, error(id, -32602, "Invalid reasoning effort")).await?;
@@ -471,13 +604,14 @@ async fn serve_requests(
                     .await
                 {
                     Ok((opened, response)) => {
-                        *thread = Some(opened);
-                        if let Some(account) = &provider.account {
-                            subscription_login = account.current_login().await?;
-                        }
-                        if provider.account.is_none() || subscription_login.is_some() {
-                            streams.automatic(m);
-                        }
+                        hub.attach(
+                            opened,
+                            m,
+                            provider.clone(),
+                            storage.cloned(),
+                            broker.clone(),
+                            experimental,
+                        );
                         response
                     }
                     Err(_) => {
@@ -539,7 +673,10 @@ async fn serve_requests(
                     }
                 }
             }
-            "turn/start" | "thread/compact/start" | "mcpServer/tool/call"
+            "turn/start"
+            | "thread/compact/start"
+            | "mcpServer/tool/call"
+            | "skills/scripts/run"
                 if thread
                     .as_ref()
                     .is_none_or(|t| params["threadId"] != t.core.id.to_string()) =>
@@ -547,14 +684,32 @@ async fn serve_requests(
                 send(&mut ws, error(id, -32602, "Unknown thread")).await?;
                 continue;
             }
+            "skills/scripts/list" => extensions::scripts::list(),
+            "skills/scripts/run" => {
+                let mut direct = m.clone();
+                direct.gate = Some(broker.gate(&params["threadId"], None));
+                match extensions::scripts::run(params, &mut direct, None).await {
+                    Ok(value) => value,
+                    Err(_) => {
+                        send(
+                            &mut ws,
+                            error(id, -32602, "Invalid or unavailable skill script"),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            }
             "mcpServer/tool/call" => {
+                let mut direct = m.clone();
+                direct.gate = Some(broker.gate(&params["threadId"], None));
                 let tool = params["tool"].as_str().unwrap_or("");
                 let server = params["server"].as_str().unwrap_or("");
                 if !m.has_tool(server, tool) {
                     send(&mut ws, error(id, -32602, "Unknown or disabled MCP tool")).await?;
                     continue;
                 }
-                match m
+                match direct
                     .call(
                         server,
                         tool,
@@ -639,6 +794,7 @@ async fn serve_requests(
                         input,
                         id: id.clone(),
                     },
+                    &broker,
                 )
                 .await?;
                 continue;
@@ -653,6 +809,15 @@ async fn serve_requests(
             }
         };
         send(&mut ws, json!({"id":id,"result":reply})).await?;
+        if started {
+            let mut thread = reply["thread"].clone();
+            thread["turns"] = json!([]);
+            hub.notice(
+                &mut ws,
+                json!({"method":"thread/started","params":{"thread":thread}}),
+            )
+            .await?;
+        }
     }
     Ok(())
 }

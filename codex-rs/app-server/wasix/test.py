@@ -259,6 +259,14 @@ class Session:
         self.request_id = 0
 
     def send(self, method, params):
+        if method == "initialize":
+            # The fixture exercises turn and item streams in isolation.
+            caps = dict(params.get("capabilities") or {})
+            opted_out = set(caps.get("optOutNotificationMethods") or [])
+            opted_out.update(("thread/started", "thread/status/changed", "thread/closed"))
+            caps["optOutNotificationMethods"] = sorted(opted_out)
+            params = dict(params, capabilities=caps)
+            validator("InitializeParams").validate(params)
         self.request_id += 1
         self.ws.send(json.dumps({"id": self.request_id, "method": method, "params": params}))
         return self.request_id

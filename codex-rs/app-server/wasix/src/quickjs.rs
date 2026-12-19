@@ -3,7 +3,7 @@
 use crate::mcp::Mcp;
 use crate::pipe::{PipeRegistry, SelfPipe};
 use anyhow::{Context, Result, bail, ensure};
-use codex_core::NestedTools;
+use codex_core::{NestedTools, RemoteTools};
 use mcp_js_runtime::{Config, Runtime, ToolHost};
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +29,7 @@ allow if {
 "#;
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static CELLS: OnceLock<bool> = OnceLock::new();
+static SKILL_SCRIPTS: OnceLock<bool> = OnceLock::new();
 static PIPE: OnceLock<bool> = OnceLock::new();
 pub(crate) static WORKERS: Semaphore = Semaphore::const_new(2);
 
@@ -45,6 +46,9 @@ pub fn init() -> Result<()> {
     CELLS
         .set(enabled && flag("CODEX_CODE_MODE", true)?)
         .map_err(|_| anyhow::anyhow!("Code Mode already configured"))?;
+    SKILL_SCRIPTS
+        .set(enabled && flag("CODEX_SKILL_SCRIPTS", false)?)
+        .map_err(|_| anyhow::anyhow!("Skill scripts already configured"))?;
     // The self-pipe gives guest code the full app-server API, as trusted as
     // an authenticated client. It stays off unless the operator opts in.
     PIPE.set(enabled && flag("CODEX_QUICKJS_PIPE", false)?)
@@ -60,6 +64,10 @@ pub fn enabled() -> bool {
 
 pub fn cells_enabled() -> bool {
     CELLS.get().copied().unwrap_or(false)
+}
+
+pub fn skill_scripts_enabled() -> bool {
+    SKILL_SCRIPTS.get().copied().unwrap_or(false)
 }
 
 pub fn pipe_enabled() -> bool {
@@ -162,6 +170,15 @@ pub async fn execute(
     let Value::String(code) = args["code"].take() else {
         bail!("expected JavaScript source")
     };
+    execute_source(code, remote, Some(nested), pipes).await
+}
+
+pub async fn execute_source(
+    code: String,
+    remote: &mut Mcp,
+    mut nested: Option<&mut NestedTools>,
+    pipes: Option<SelfPipe>,
+) -> Result<Value> {
     if code.len() > MAX_CODE_BYTES {
         return Ok(json!({"error":"Code exceeds 32 KiB"}));
     }
@@ -204,7 +221,15 @@ pub async fn execute(
                         Some(registry) if crate::pipe::handles(&name) => {
                             Some(registry.call(&name, args, deadline).await)
                         }
-                        _ => nested.call(remote, &name, args, deadline).await.ok(),
+                        _ => match nested.as_deref_mut() {
+                            Some(turn) => turn.call(remote, &name, args, deadline).await.ok(),
+                            // Direct client skill calls have no parent turn. Use
+                            // the same MCP authorization as mcpServer/tool/call.
+                            None => tokio::time::timeout_at(
+                                deadline.into(),
+                                RemoteTools::call(remote, &name, args),
+                            ).await.ok().and_then(Result::ok),
+                        },
                     };
                     let _ = reply.send(result);
                 }

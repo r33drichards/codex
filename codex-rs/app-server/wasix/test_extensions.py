@@ -81,6 +81,18 @@ def catalog(client):
     assert detail["summary"] == plugin and detail["skills"][0]["name"] == "docs:guide"
     assert detail["mcpServers"] == [] and detail["hooks"] == []
     assert "Plugin body" not in json.dumps(detail)
+    params = {
+        "remoteMarketplaceName": "wasix",
+        "remotePluginId": plugin["id"],
+        "skillName": "docs:guide",
+    }
+    result = client.rpc("plugin/skill/read", params, "PluginSkillReadResponse")
+    assert result["contents"].startswith("---") and result["contents"].endswith("Plugin body")
+    assert client.rpc("plugin/skill/read", {**params, "skillName": "../private"}) == -32602
+    assert client.rpc("plugin/skill/read", {**params, "remoteMarketplaceName": "other"}) == -32602
+    missing = {**params, "skillName": "unknown"}
+    result = client.rpc("plugin/skill/read", missing, "PluginSkillReadResponse")
+    assert result == {"contents": None}
     assert client.rpc("plugin/read", {**query, "marketplacePath": "/data"}) == -32602
     return skills
 
@@ -117,7 +129,7 @@ def check(server, root, volume, trace):
         assert "Explicit-only body" not in json.dumps(denied)
         assert "Plugin body" not in json.dumps(denied)
         assert "Plugin body" in json.dumps(loaded["input"][-1])
-        # Catalog is immutable for the lifetime of this process.
+        # A read-only catalog keeps its startup snapshot.
         write(root, "skills/private/SKILL.md", "replacement")
         client.rpc("turn/start", {"threadId": tid, "input": [explicit]}, "TurnStartResponse")
         while True:
@@ -139,6 +151,121 @@ def check(server, root, volume, trace):
     assert b"Explicit-only body" not in trace.read()
 
 
+def plugin_hook(server, root):
+    manifest = {
+        "name": "policy",
+        "wasixHooks": {"instructions": "Use metric units", "denyTools": [test.MODEL_TOOL]},
+    }
+    write(root, "plugins/policy/.codex-plugin/plugin.json", json.dumps(manifest))
+    with test.host(server, extensions=root) as url, session(url) as client:
+        detail = client.rpc("plugin/read", {"pluginName": "policy"}, "PluginReadResponse")
+        assert {hook["key"] for hook in detail["plugin"]["hooks"]} == {"instructions", "denyTools"}
+        (row,) = client.rpc("hooks/list", {}, "HooksListResponse")["data"]
+        (hook,) = row["hooks"]
+        assert hook["pluginId"] == "policy@wasix" and hook["handlerType"] == "prompt"
+        assert hook["eventName"] == "preModelRequest" and hook["enabled"]
+        assert hook["sourcePath"] == "/extensions/plugins/policy/.codex-plugin/plugin.json"
+        assert any("denyTools" in warning for warning in row["warnings"])
+        assert "Use metric units" not in json.dumps(row)
+        assert client.rpc("hooks/list", {"cwds": ["/data"]}) == -32602
+        tid = start(client, expect_ephemeral=True)
+        params = {"threadId": tid, "input": [{"type": "text", "text": "Use echo"}]}
+        client.rpc("turn/start", params, "TurnStartResponse")
+        while True:
+            event = client.receive()
+            if event["method"] == "turn/completed":
+                break
+        assert "Use metric units" in json.dumps(server.samples[0])
+        assert all(m["method"] != "tools/call" for m in server.mcp_requests)
+
+
+def raw_rpc(client, method, params):
+    request_id = client.send(method, params)
+    reply = client.receive()
+    assert reply.get("id") == request_id and "result" in reply, reply
+    return reply["result"]
+
+
+def change(client, method, params, schema=None):
+    if schema:
+        result = client.rpc(method, params, schema)
+    else:
+        result = raw_rpc(client, method, params)
+    notice = client.receive()
+    assert notice["method"] == "skills/changed"
+    test.validator("SkillsChangedNotification").validate(notice["params"])
+    return result
+
+
+def set_plugin(client, enabled):
+    params = {
+        "keyPath": 'plugins."news@wasix".enabled',
+        "value": enabled,
+        "mergeStrategy": "replace",
+    }
+    test.validator("ConfigValueWriteParams").validate(params)
+    result = raw_rpc(client, "config/value/write", params)
+    test.validator("ConfigWriteResponse").validate(result)
+
+
+def lifecycle(server, root, volume):
+    def skills(client):
+        (row,) = client.rpc("skills/list", {}, "SkillsListResponse")["data"]
+        return {s["name"]: s for s in row["skills"]}
+
+    manifest = "marketplace/plugins/news/.codex-plugin/plugin.json"
+    source = "marketplace/plugins/news/skills/digest/SKILL.md"
+    write(root, manifest, json.dumps({"name": "news", "version": "1"}))
+    write(root, source, "---\ndescription: Summarize.\n---\nFirst")
+    write(root, "marketplace/skills/reader/SKILL.md", "---\ndescription: Read.\n---\nRead")
+    query = {"marketplacePath": "/extensions/marketplace", "pluginName": "news"}
+    with test.host(server, volume, extensions=root) as url, session(url) as client:
+        assert client.rpc("plugin/install", query) == -32602
+        assert skills(client) == {}
+    env = {"CODEX_EXTENSION_MANAGEMENT": "1"}
+    with test.host(server, volume, extensions=root, extra_env=env) as url, session(url) as client:
+        (market,) = client.rpc("plugin/list", {}, "PluginListResponse")["marketplaces"]
+        (news,) = market["plugins"]
+        assert market["path"] == query["marketplacePath"]
+        assert not news["installed"] and news["localVersion"] is None
+        (installed,) = client.rpc("plugin/installed", {}, "PluginInstalledResponse")["marketplaces"]
+        assert not installed["plugins"]
+        assert client.rpc("plugin/install", {**query, "marketplacePath": "/data"}) == -32602
+        assert client.rpc("skills/install", {"name": "../private"}) == -32602
+        (reader,) = raw_rpc(client, "skills/available", {})["skills"]
+        assert reader["name"] == "reader" and not reader["installed"]
+        change(client, "skills/install", {"name": "reader"})
+        change(client, "plugin/install", query, "PluginInstallResponse")
+        assert skills(client)["news:digest"]["enabled"]
+        set_plugin(client, False)
+        assert not skills(client)["news:digest"]["enabled"]
+        tid = start(client)
+        mention = {"type": "mention", "name": "news", "path": "plugin://news@wasix"}
+        assert client.rpc("turn/start", {"threadId": tid, "input": [mention]}) == -32602
+        set_plugin(client, True)
+        assert skills(client)["news:digest"]["enabled"]
+        edit = {"path": skills(client)["reader"]["path"], "enabled": False}
+        result = change(client, "skills/config/write", edit, "SkillsConfigWriteResponse")
+        assert not result["effectiveEnabled"]
+        assert client.rpc("skills/config/write", {**edit, "name": "reader"}) == -32602
+        write(root, source, "invalid")
+        assert client.rpc("plugin/reconcile", {}) == -32602
+        assert skills(client)["news:digest"]["description"] == "Summarize."
+        write(root, source, "---\ndescription: Updated.\n---\nSecond")
+        result = change(client, "plugin/reconcile", {}, "PluginReconcileResponse")
+        (changed,) = result["changedPlugins"]
+        assert changed["id"] == "news@wasix" and changed["hasSkills"]
+        assert skills(client)["news:digest"]["description"] == "Updated."
+    with test.host(server, volume, extensions=root, extra_env=env) as url, session(url) as client:
+        assert not skills(client)["reader"]["enabled"]
+        assert skills(client)["news:digest"]["enabled"]
+        change(client, "skills/uninstall", {"name": "reader"})
+        change(client, "plugin/uninstall", {"pluginId": "news@wasix"}, "PluginUninstallResponse")
+        assert not skills(client)
+    with test.host(server, volume, extensions=root, extra_env=env) as url, session(url) as client:
+        assert not skills(client)
+
+
 if __name__ == "__main__":
     with (
         test.fixture() as server,
@@ -148,4 +275,8 @@ if __name__ == "__main__":
     ):
         install(root)
         check(server, root, volume, trace)
-    print("Wasmer mounted plugins, skill loading, explicit policy and restart checks passed")
+    with test.fixture() as server, TemporaryDirectory() as root, TemporaryDirectory() as volume:
+        lifecycle(server, root, volume)
+    with test.fixture() as server, TemporaryDirectory() as root:
+        plugin_hook(server, root)
+    print("Wasmer mounted plugins, marketplace lifecycle, skill policy and restart checks passed")
