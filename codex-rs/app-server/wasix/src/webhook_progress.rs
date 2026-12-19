@@ -27,32 +27,27 @@ impl Notice {
 }
 
 pub(crate) struct Progress {
-    server: String,
     buffer: String,
     receipt: String,
     last_working: Option<Instant>,
 }
 
 impl Progress {
-    pub(crate) fn configured(source: &str, thread_id: &str, receipt: &str) -> Option<Self> {
-        let allowed_source = std::env::var("CODEX_IRC_PROGRESS_SOURCE")
-            .unwrap_or_else(|_| "weechat".into());
-        if source != allowed_source
-            || std::env::var("CODEX_IRC_PROGRESS_THREAD").ok().as_deref() != Some(thread_id)
-        {
+    pub(crate) fn for_route(
+        source: &str,
+        event_name: &str,
+        filter: &serde_json::Map<String, Value>,
+        receipt: &str,
+    ) -> Option<Self> {
+        if source != "weechat" || event_name != "message.created" {
             return None;
         }
-        Self::new(
-            std::env::var("CODEX_IRC_PROGRESS_SERVER").ok()?,
-            std::env::var("CODEX_IRC_PROGRESS_BUFFER").ok()?,
-            receipt,
-        )
+        Self::new(filter.get("channel_id")?.as_str()?.to_owned(), receipt)
     }
 
-    fn new(server: String, buffer: String, receipt: &str) -> Option<Self> {
+    fn new(buffer: String, receipt: &str) -> Option<Self> {
         let (network, channel) = buffer.strip_prefix("irc.")?.split_once(".#")?;
-        if server.is_empty()
-            || network.is_empty()
+        if network.is_empty()
             || channel.is_empty()
             || buffer.len() > 180
             || !buffer.bytes().all(|b| b.is_ascii_graphic() && b != b',')
@@ -63,7 +58,6 @@ impl Progress {
             return None;
         }
         Some(Self {
-            server,
             buffer,
             receipt: receipt.into(),
             last_working: None,
@@ -117,14 +111,14 @@ impl Progress {
     }
 
     async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
-        if !mcp.has_tool(&self.server, TOOL) {
+        let Some(server) = mcp.unique_server_for_tool(TOOL) else {
             return;
-        }
+        };
         let Some(args) = self.arguments(notice, Instant::now()) else {
             return;
         };
         // A slow or failed notification must not fail or retry the accepted turn.
-        let result = tokio::time::timeout(SEND_TIMEOUT, mcp.call(&self.server, TOOL, args)).await;
+        let result = tokio::time::timeout(SEND_TIMEOUT, mcp.call(&server, TOOL, args)).await;
         if !matches!(result, Ok(Ok(ref response)) if response["isError"] != true) {
             eprintln!("IRC progress delivery failed receipt={}", self.receipt);
         }
@@ -137,7 +131,7 @@ mod tests {
 
     #[test]
     fn notices_have_fixed_destination_and_text_and_working_is_throttled() {
-        let mut progress = Progress::new("remote".into(), "irc.test.#codex".into(), "abc").unwrap();
+        let mut progress = Progress::new("irc.test.#codex".into(), "abc").unwrap();
         let now = Instant::now();
         assert_eq!(
             progress.arguments(Notice::Started, now),
@@ -152,10 +146,19 @@ mod tests {
     }
 
     #[test]
+    fn defaults_only_to_a_channel_pinned_by_a_weechat_route() {
+        let filter = json!({"channel_id":"irc.test.#codex"});
+        let filter = filter.as_object().unwrap();
+        assert!(Progress::for_route("weechat", "message.created", filter, "abc").is_some());
+        assert!(Progress::for_route("whatsapp", "message.created", filter, "abc").is_none());
+        assert!(Progress::for_route("weechat", "message.created", &Default::default(), "abc").is_none());
+    }
+
+    #[test]
     fn rejects_private_combined_or_multiline_destinations() {
         for buffer in ["irc.test.person", "irc.test.#", "irc.test.#one,#two", "irc.test.#one\n#two"] {
-            assert!(Progress::new("remote".into(), buffer.into(), "abc").is_none());
+            assert!(Progress::new(buffer.into(), "abc").is_none());
         }
-        assert!(Progress::new("remote".into(), "irc.test.#codex".into(), "/quit").is_none());
+        assert!(Progress::new("irc.test.#codex".into(), "/quit").is_none());
     }
 }
