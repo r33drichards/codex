@@ -337,6 +337,14 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
 - `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no remote MCP tools. Local tools (run_js, Code Mode exec, agents, extensions, and the QuickJS pipe when `CODEX_QUICKJS_PIPE=1`) are the same as interactive turns regardless. The route does not add reply transport or shell. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
 
+Optional IRC progress for trusted operator turns: set `CODEX_IRC_PROGRESS_THREAD`
+to the exact webhook thread ID, `CODEX_IRC_PROGRESS_SERVER` to a configured MCP
+server that allows `weechat_msg`, and `CODEX_IRC_PROGRESS_BUFFER` to an exact
+`irc.NETWORK.#CHANNEL` buffer. `CODEX_IRC_PROGRESS_SOURCE` defaults to
+`weechat`. This sends only fixed lifecycle status (start, periodic working,
+completion, or failure) plus a short receipt, never model or tool output.
+Progress is best-effort, off by default, and cannot affect the turn outcome.
+
 The payload enters the model as an MCP event with the configured trust
 level. Webhook turns inherit the thread's reasoning effort.
 
