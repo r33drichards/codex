@@ -47,6 +47,7 @@ pub struct Snapshot {
     pub turns: Vec<Value>,
     pub code_mode: Option<Value>,
     pub(crate) effort: Option<Effort>,
+    pub(crate) settings_generation: u64,
 }
 
 // Cumulative serialized bytes and model item count before this revision.
@@ -67,7 +68,12 @@ struct TurnMetadata(
     usize,
     usize,
     #[serde(default, skip_serializing_if = "Option::is_none")] Option<Effort>,
+    #[serde(default, skip_serializing_if = "is_zero")] u64,
 );
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 // Preserve legacy six-field records. A changed private Code Mode snapshot
 // shares the checksum and atomic rename. Parse it separately so the outer
@@ -140,6 +146,7 @@ struct Delta {
     before: Checkpoint,
     after: Checkpoint,
     effort: Option<Effort>,
+    settings_generation: u64,
     items: Vec<ResponseItem>,
     turn: Value,
     code_mode: Option<Value>,
@@ -215,7 +222,9 @@ impl Store {
                 ensure!(!snapshot.archived, "archived thread");
                 snapshot.receipts.push(delta.turn["id"].clone());
                 if let Some(receipts) = delta.turn["webhookFollowUpReceipts"].as_array() {
-                    snapshot.receipts.extend(receipts.iter().filter(|id| id.is_string()).cloned());
+                    snapshot
+                        .receipts
+                        .extend(receipts.iter().filter(|id| id.is_string()).cloned());
                 }
                 snapshot.retained.push((revision, progress.1));
                 live.push(delta);
@@ -223,6 +232,8 @@ impl Store {
         }
         for delta in live {
             snapshot.effort = delta.effort.or(snapshot.effort);
+            snapshot.settings_generation =
+                snapshot.settings_generation.max(delta.settings_generation);
             if delta.code_mode.is_some() {
                 snapshot.code_mode = delta.code_mode;
             }
@@ -353,6 +364,20 @@ impl Store {
         code_mode: Option<&Value>,
         effort: Option<Effort>,
     ) -> Result<()> {
+        self.append_with_settings(id, expected_revision, items, turn, code_mode, effort, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_with_settings(
+        &self,
+        id: ThreadId,
+        expected_revision: usize,
+        items: &[ResponseItem],
+        turn: &Value,
+        code_mode: Option<&Value>,
+        effort: Option<Effort>,
+        settings_generation: u64,
+    ) -> Result<()> {
         ensure!(expected_revision < MAX_TURNS, "thread turn limit reached");
         let (path, _) = self.thread_path(id)?;
         let revision = expected_revision + 1;
@@ -370,7 +395,7 @@ impl Store {
             prior.after
         };
         validate(before, items, turn)?;
-        let metadata = TurnMetadata(before.0, before.1, effort);
+        let metadata = TurnMetadata(before.0, before.1, effort, settings_generation);
         let success: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
@@ -522,7 +547,10 @@ impl Store {
 
     pub(crate) fn read_webhook_job(&self, id: &str) -> Result<Option<Value>> {
         // Only UUIDs from the thread journal or the authenticated router.
-        ensure!(uuid::Uuid::parse_str(id)?.to_string() == id, "invalid webhook job ID");
+        ensure!(
+            uuid::Uuid::parse_str(id)?.to_string() == id,
+            "invalid webhook job ID"
+        );
         let path = self.root.join("webhook-jobs-v1").join(id);
         if !path.try_exists()? {
             return Ok(None);
@@ -578,7 +606,10 @@ impl Store {
         let root = self.root.join("webhook-spawns-v1").join(turn_id);
         fs::create_dir_all(&root)?;
         for n in 1..=64u32 {
-            if self.publish(&root.join(n.to_string()), &n.to_be_bytes()).is_ok() {
+            if self
+                .publish(&root.join(n.to_string()), &n.to_be_bytes())
+                .is_ok()
+            {
                 return Ok(n);
             }
         }
@@ -617,6 +648,64 @@ impl Store {
 
     pub(crate) fn recovery_root(&self) -> PathBuf {
         self.root.join("recovery-v1")
+    }
+
+    /// Durable pending-settings overlay (thread/settings/update). Each
+    /// update publishes the next numbered generation outside the thread
+    /// directory; the rename arbitrates concurrent publishers. A turn
+    /// commit records the consumed generation as a watermark, so a
+    /// crash before cleanup cannot resurrect stale settings.
+    pub(crate) fn publish_pending_settings(&self, id: ThreadId, effort: Effort) -> Result<u64> {
+        self.thread_path(id)?;
+        let root = self.root.join("pending-settings-v1").join(id.to_string());
+        fs::create_dir_all(&root)?;
+        for generation in 1..=100_000u64 {
+            let record = serde_json::json!({"version":1,"generation":generation,"effort":effort});
+            if self
+                .publish(
+                    &root.join(generation.to_string()),
+                    &serde_json::to_vec(&record)?,
+                )
+                .is_ok()
+            {
+                return Ok(generation);
+            }
+        }
+        anyhow::bail!("pending settings generation exhausted")
+    }
+
+    pub(crate) fn pending_settings(
+        &self,
+        id: ThreadId,
+        consumed: u64,
+    ) -> Result<Option<(u64, Effort)>> {
+        let root = self.root.join("pending-settings-v1").join(id.to_string());
+        if !root.try_exists()? {
+            return Ok(None);
+        }
+        let mut latest = None;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(generation) = name.parse::<u64>() else {
+                continue;
+            };
+            if generation <= consumed || name != generation.to_string() {
+                continue;
+            }
+            if latest.is_some_and(|(g, _)| g >= generation) {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(&read_record(&entry.path(), 1024)?)?;
+            ensure!(
+                value["version"] == 1 && value["generation"] == generation,
+                "corrupt pending settings"
+            );
+            let effort = Effort::parse(&value["effort"])?.context("corrupt pending settings")?;
+            latest = Some((generation, effort));
+        }
+        Ok(latest)
     }
 
     pub(crate) fn publish(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
@@ -692,6 +781,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         before,
         after,
         effort: metadata.2,
+        settings_generation: metadata.3,
         items,
         turn,
         code_mode: snapshot,
@@ -921,7 +1011,10 @@ pub(crate) mod tests {
             assert!(store.load(id)?.receipts.is_empty());
             store.append(id, 0, &messages()?, &turn)?;
             let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
-            assert_eq!(reopened.load(id)?.receipts, vec![turn["id"].clone(), json!("follow-up")]);
+            assert_eq!(
+                reopened.load(id)?.receipts,
+                vec![turn["id"].clone(), json!("follow-up")]
+            );
             Ok(())
         })
     }

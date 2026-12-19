@@ -127,11 +127,19 @@ pub async fn run(
             crate::recovery::available(thread)?;
             compact::before_turn(thread, model).await?;
             run.start_ordinary(thread, &turn_id)
-        }.await;
+        }
+        .await;
         if let Err(error) = prepared {
             if let Trigger::Client { id, .. } = &trigger {
-                return send(ws, crate::error(id, -32000,
-                    "Could not claim thread. Check active turn or recovery status.")).await;
+                return send(
+                    ws,
+                    crate::error(
+                        id,
+                        -32000,
+                        "Could not claim thread. Check active turn or recovery status.",
+                    ),
+                )
+                .await;
             }
             return Err(error);
         }
@@ -158,6 +166,7 @@ pub async fn run(
     let (steer, steering) = mpsc::channel(8);
     let interactive = matches!(&trigger, Trigger::Client { .. });
     let mut steering_count = 0;
+    let settings_store = thread.store.clone();
     let result = {
         let running = async {
             if let Some(store) = &thread.store {
@@ -203,6 +212,27 @@ pub async fn run(
                                     json!({"id":id,"result":{"turnId":turn_id}})
                                 } else { error(id,-32000,"Turn is finishing") }
                             } else { error(id,-32602,"Invalid steering input") };
+                            send(ws, reply).await?;
+                            continue;
+                        }
+                        if let Ok(req) = serde_json::from_str::<Value>(&text)
+                            && req["method"] == "thread/settings/update"
+                            && let Some(id) = req.get("id")
+                        {
+                            // Durable ack mid-turn; running turn unchanged,
+                            // overlay applies to the next turn.
+                            let reply = match &settings_store {
+                                Some(store) => match crate::settings::update(
+                                    store,
+                                    &req["params"],
+                                    &model.model,
+                                ) {
+                                    Ok(result) => json!({"id":id,"result":result}),
+                                    Err(_) => error(id, -32602,
+                                        "Invalid or unsupported thread settings"),
+                                },
+                                None => error(id, -32601, "Thread storage disabled"),
+                            };
                             send(ws, reply).await?;
                             continue;
                         }
