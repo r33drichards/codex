@@ -865,6 +865,7 @@ mod tests {
             assert!(store.read_webhook_job(&b)?.is_some());
 
             owner.turn_id = b.clone();
+            journal.clear()?;
             journal.write(owner, Some(b"{}"))?;
             stop_active_delivery(&peer, id, scope, "stop-1")?;
             assert!(!webhook_control::stopped(store, &b));
