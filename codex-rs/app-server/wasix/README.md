@@ -345,6 +345,14 @@ event. Unpinned routes, private buffers, and ambiguous senders are skipped.
 Notices are best-effort: start, periodic working, completion, or failure, plus
 a short receipt. Model output, reasoning, and tool data are not included.
 
+Trusted WeeChat senders matched by the existing `operatorFilter` can send
+`!steer RECEIPT more context` or `!stop RECEIPT`, using the receipt shown in
+progress. Controls are saved to shared storage, affect only that outstanding
+turn, and need no feature flag. Steering enters at the next model boundary;
+a late control never starts a new turn. Stop cannot undo tool effects already
+sent. Normal messages still start or queue their own turns. The bridge must
+subscribe to messages that include these controls.
+
 The payload enters the model as an MCP event with the configured trust
 level. Webhook turns inherit the thread's reasoning effort.
 
