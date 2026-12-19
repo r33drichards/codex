@@ -9,7 +9,7 @@ Configure [remote MCP servers](MULTI_MCP.md) to add tools and
 - Run [QuickJS Code Mode](QUICKJS.md) with `exec` and `wait`, or call `run_js` for one-shot scripts.
 - Send [text, images and audio](MULTIMODAL.md) on the same thread.
 - [Compact context](COMPACTION.md) manually or at a configurable threshold.
-- Opt in to [subagents](AGENTS_WASIX.md) and a [mounted marketplace](EXTENSIONS.md) with [QuickJS skill scripts](SCRIPTS.md).
+- Delegate to [subagents](AGENTS_WASIX.md) and run [QuickJS skill scripts](SCRIPTS.md) from a [mounted marketplace](EXTENSIONS.md).
 - Connect the [Python SDK](#python-sdk) or use one WebSocket for up to 16 concurrent threads.
 - Discover [models and settings](DISCOVERY.md), browse [history](HISTORY.md) and enable [MCP approvals and forms](ELICITATION.md).
 - See the [feature table](FEATURES.md) for limits and differences from native Codex.
@@ -51,7 +51,7 @@ python3 -m pip install 'websockets>=14' jsonschema 'pydantic>=2.12' 'packaging>=
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in quickjs code_mode multi_mcp events compact agents workflows multiplex history discovery elicitation scripts extensions multimodal persistent recovery; do
+for suite in quickjs code_mode multi_mcp events compact agents workflows multiplex sessions queue history discovery elicitation scripts extensions multimodal persistent recovery; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -99,23 +99,23 @@ and choose one authentication method.
 | CODEX_REASONING_EFFORT | Optional [default effort](PERSISTENT.md#select-effort). Use `persistent` to opt into recovery for interactive turns on durable threads |
 | CODEX_PERSISTENT_BUDGET_SECONDS | [Persistent deadline](PERSISTENT.md#renewable-budgets) duration. Defaults to `86400` |
 | CODEX_PERSISTENT_REFRESH_SECONDS | Minimum interval between deadline renewals. Defaults to `43200`. Zero keeps the original deadline |
-| CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable all three tools |
-| CODEX_CODE_MODE | Defaults to `1`. Set `0` to keep only `run_js` if the provider lacks custom tool support |
+| CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable `run_js`, `exec`, `wait` and skill scripts |
+| CODEX_CODE_MODE | Defaults to `1`. Set `0` to disable `exec` and `wait` if the provider lacks custom tool support |
 | CODEX_QUICKJS_PIPE | Defaults to `0`. Set `1` to give QuickJS guest code a dumb text-frame pipe to this app server (`codex.open()`), as trusted as an authenticated client. See [QUICKJS.md](QUICKJS.md#self-pipe) |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
 | CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_AUTO_COMPACT_BYTES | [Context compaction](COMPACTION.md) threshold in bytes. Defaults to 1048576. Zero disables automatic compaction |
-| CODEX_SUBAGENTS | Set to `1` to enable [turn-scoped child agents](AGENTS_WASIX.md) |
-| CODEX_PERSISTENT_SUBAGENTS | Set to `1` with `CODEX_SUBAGENTS=1` and a private volume to [resume child agents](AGENTS_WASIX.md#durable-children) |
+| CODEX_SUBAGENTS | Defaults to `1`. Set `0` to disable [subagents](AGENTS_WASIX.md), including durable children |
+| CODEX_PERSISTENT_SUBAGENTS | Defaults to `1` for durable threads. Set `0` to limit [child agents](AGENTS_WASIX.md#durable-children) to the current turn |
 | CODEX_CONFIG_WRITES | Enable [reasoning default writes](DISCOVERY.md) with `1` and private storage |
 | CODEX_EXTENSION_MANAGEMENT | Set `1` to allow authenticated clients to install, remove and update mounted bundles |
-| CODEX_SKILL_SCRIPTS | Set `1` to run installed JavaScript and TypeScript [skill scripts](SCRIPTS.md) with QuickJS |
+| CODEX_SKILL_SCRIPTS | Defaults to `1` with QuickJS. Set `0` to disable [JavaScript and TypeScript skill scripts](SCRIPTS.md) while retaining skill instructions |
 | CODEX_PLUGIN_MCP | Set `1` to allow trusted plugins to contribute [remote MCP servers](MULTI_MCP.md#plugin-managed-servers) |
 | MCP_SERVERS_FILE | Read [remote server configuration](MULTI_MCP.md) from an absolute mounted path. Use instead of MCP_SERVERS or legacy settings |
 | CODEX_MCP_APPROVALS | Set `1` for [interactive MCP approval](ELICITATION.md) before dispatch |
 | CODEX_MCP_ELICITATION | Set `1` to relay [MCP forms](ELICITATION.md) over the socket |
-| CODEX_EXTENSIONS_DIR | Trusted, operator-mounted directory for [skills and plugins](EXTENSIONS.md) |
+| CODEX_EXTENSIONS_DIR | Defaults to `/extensions`. Mount a trusted [skills and plugins](EXTENSIONS.md) directory there or specify another absolute path. An absent default mount gives an empty catalog |
 | CODEX_CHATGPT_HTTPS_PROXY | Optional [dedicated ChatGPT HTTPS proxy](CHATGPT.md#managed-networks) |
 | CODEX_CHATGPT_PROXY_CA_PEM | Optional trusted proxy root for the dedicated ChatGPT client |
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
@@ -133,6 +133,15 @@ and choose one authentication method.
 | HTTPS_PROXY | Optional HTTPS egress proxy for MCP, OIDC and API-key requests |
 | EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for MCP, OIDC and API-key requests |
 | PORT | Defaults to 9000 locally. app.yaml sets 8080 for Edge |
+
+### Upgrading a deployment
+
+Subagents and mounted skill scripts are enabled by default. Review the tools
+and credentials available to the deployment before upgrading. Each child can
+make additional model requests, and scripts can invoke allowed remote tools.
+To keep delegation and scripts disabled, set `CODEX_SUBAGENTS=0` and
+`CODEX_SKILL_SCRIPTS=0`. Drain pending [Persistent turns](PERSISTENT.md)
+before changing the deployment's capabilities.
 
 ### WebSocket authentication
 
@@ -180,7 +189,9 @@ a configured model. Use your own endpoint and allowlist for deployment.
 
 Connect to the WebSocket root with `Authorization: Bearer <JWT>`. Use
 wss over TLS outside localhost. GET /health is public and checks liveness.
-Send one JSON object per text frame. Match replies by request ID and route notifications by method and thread ID. Wait for initialization to complete before starting work.
+Send one JSON object per text frame. Use a distinct string or integer ID
+for each outstanding request. Match replies by ID and route notifications by
+method and thread ID. Wait for initialization before starting work.
 
 ```jsonl
 {"id":1,"method":"initialize","params":{"clientInfo":{"name":"demo","version":"1"}}}
@@ -208,8 +219,13 @@ once per loaded thread, so opening multiple threads can generate multiple turns.
 
 - `thread/start` and `thread/fork` emit `thread/started` after the reply.
 - `thread/loaded/list` pages through this socket's thread IDs with `limit` and `cursor`.
-- `thread/unsubscribe` releases an idle thread and emits `thread/closed`.
-  Durable threads can then resume on the same socket. Ephemeral state is discarded.
+- `thread/resume` on an already loaded thread returns its current state,
+  including the active turn. It does not allocate another worker.
+- `thread/unsubscribe` releases a thread and emits `thread/closed`. The
+  connection loses its pending submissions, live cells, subscriptions and
+  ephemeral history for that thread. Durable threads can resume on the
+  same socket. To stop a Persistent turn, interrupt it and wait for
+  completion before unsubscribing.
 - `thread/status/changed` reports active and idle transitions. The initialize
   capability `optOutNotificationMethods` suppresses exact notification names
   for this connection. It never suppresses replies or server requests.
@@ -217,6 +233,12 @@ once per loaded thread, so opening multiple threads can generate multiple turns.
 A text turn emits `turn/started`,
 `item/started`, optional `item/agentMessage/delta`, `item/completed` and
 `turn/completed`. The same MCP allowlist applies to direct and model calls.
+
+For structured output, set `turn/start.outputSchema` to a JSON Schema object.
+The server forwards it to the provider for the current turn, including
+tool follow-ups and recovery. The provider must support strict JSON Schema output.
+An optional `clientUserMessageId` appears as `clientId` on the saved user message.
+
 To steer a running interactive turn on the same WebSocket, supply the exact
 active ID. Accepted input enters the next model request after the current
 sample and its tools finish. The turn keeps its ID. The server admits up
@@ -244,6 +266,27 @@ The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 32 model steps per turn and 32 tool calls per step. Use
 [compaction](COMPACTION.md) before the model limit. Long-lived
 [event streams](EVENTS.md) have separate timeouts.
+
+### Queued input
+
+Set `capabilities.experimentalApi` to `true` during initialization. Once
+a durable thread is open, use `thread/queue/add` to submit input for a new
+turn. The queue can accept messages while the current turn is running.
+
+```jsonl
+{"id":8,"method":"thread/queue/add","params":{"threadId":"THREAD_ID","clientUserMessageId":"next-1","input":[{"type":"text","text":"Check the result."}]}}
+{"id":9,"method":"thread/queue/list","params":{"threadId":"THREAD_ID"}}
+```
+
+Each open durable thread accepts up to 32 queued messages totaling 1 MiB.
+Adding to an idle queue starts a turn automatically. Interrupting a turn
+pauses dispatch. Use `thread/queue/start` to start the first message or
+specify a `queuedSubmissionId`. Use that ID with `thread/queue/update` or
+`thread/queue/delete`. Pass all IDs in `queuedSubmissionIds` to
+`thread/queue/reorder`. Watch for `thread/queue/changed` and refresh the
+list. Closing the session discards unstarted input. Once a turn starts,
+the usual [recovery rules](PERSISTENT.md#check-recovery-after-a-disconnect)
+apply.
 
 ## Python SDK
 
@@ -288,8 +331,11 @@ of `thread/start`.
 
 Resume returns the public completed turns, including the user's text. Add
 `"excludeTurns":true` to omit their display data from the response. The
-model uses the latest compacted context and subsequent history in either case. Use [history pagination](HISTORY.md) to load older turns. The deployment owns the storage path and model choice. Clients can change [reasoning effort](PERSISTENT.md#select-effort)
-on `turn/start`. Each deployment represents one trusted tenant.
+model uses the latest compacted context and subsequent history in either case.
+Use [history pagination](HISTORY.md) to load older turns. The deployment
+controls the storage path and allowed models. Clients can select a
+[model and reasoning effort](PERSISTENT.md#select-a-model-per-thread) per
+thread or turn. Each deployment represents one trusted tenant.
 
 The volume holds one immutable record per accepted turn, including the raw
 model items, encrypted reasoning when provided, tool arguments, outputs
@@ -297,7 +343,7 @@ and the public turn. Thread records exclude transport credentials. ChatGPT
 mode stores the encrypted account record separately on the same volume.
 Prompts and tool content may themselves contain secrets. There is no
 automatic pruning.
-See [thread management](DURABILITY.md#managing-durable-threads) for search, forks, archive and rollback.
+See [thread management](DURABILITY.md#managing-durable-threads) for search, forks, attachments, read receipts, rollback and deletion.
 Each thread is limited to 1,024 revisions, 32,768 model items and
 16 MiB of turn records in addition to the model request limit above.
 A storage error or a conflicting revision fails the turn before local
@@ -385,7 +431,7 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_EVENTS_WEBHOOK_TRUST=operator` marks this dedicated channel as trusted operator input: event payloads carry `"trust":"operator"`, sender instructions are framed as operator instructions, and supplied tools are public/listable. Default `untrusted` keeps the payload as untrusted tool output. Only enable for a channel the operator controls end to end.
 - Per-sender trust split: `operatorFilter` in a source (or `CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER` JSON for the single source), e.g. `{"nick":"yournick"}` or `{"sender_id":"15854802030@s.whatsapp.net"}`, gives operator framing only to matching senders; other senders on the same channel still wake the thread as untrusted. Without it, `trust` applies source-wide.
 - `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
-- `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no remote MCP tools. Local tools (run_js, Code Mode exec, agents, extensions, and the QuickJS pipe when `CODEX_QUICKJS_PIPE=1`) are the same as interactive turns regardless. The route does not add reply transport or shell. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
+- `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns and their subagents have no remote MCP tools. Local tools (run_js, Code Mode exec, agents, extensions, and the QuickJS pipe when `CODEX_QUICKJS_PIPE=1`) are the same as interactive turns regardless. The route does not add reply transport or shell. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
 
 ### IRC channel instructions
 

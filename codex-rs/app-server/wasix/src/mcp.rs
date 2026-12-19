@@ -289,6 +289,10 @@ impl Mcp {
         }
     }
 
+    pub(crate) fn has_model_tools(&self) -> bool {
+        !self.model_to_raw.is_empty()
+    }
+
     pub(crate) fn set_guard(&mut self, guard: Option<Guard>) {
         self.guard = guard;
     }

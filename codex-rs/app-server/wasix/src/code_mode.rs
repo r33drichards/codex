@@ -1,5 +1,5 @@
 //! The native Code Mode session protocol with an in-process QuickJS provider.
-//! A turn owns its workers. Only the thread's JSON store crosses turns.
+//! A thread may retain yielded cells. Only explicit JSON values survive restart.
 mod draft;
 mod host;
 mod session;
@@ -15,6 +15,10 @@ use codex_protocol::ToolName;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
+// A session belongs to one open thread. The adapter does not hold a
+// reference back to the state that parks it between turns.
+pub(crate) type ParkedSession = std::sync::Mutex<Option<Arc<session::Adapter>>>;
+
 pub struct CodeMode {
     provider: session::Provider,
     session: Option<Arc<dyn CodeModeSession>>,
@@ -22,10 +26,9 @@ pub struct CodeMode {
 
 impl CodeMode {
     pub fn new(state: Arc<CodeModeState>, pipes: Option<SelfPipe>) -> Self {
-        Self {
-            provider: session::Provider::new(state, pipes),
-            session: None,
-        }
+        let provider = session::Provider::new(state, pipes);
+        let session = provider.resume();
+        Self { provider, session }
     }
 
     pub fn definitions() -> [Value; 2] {
@@ -45,7 +48,8 @@ impl CodeMode {
 
     pub async fn finish(&mut self) -> anyhow::Result<()> {
         if let Some(session) = self.session.take() {
-            session.shutdown().await.map_err(anyhow::Error::msg)?;
+            self.provider.stage()?;
+            drop(session);
         }
         Ok(())
     }
@@ -101,7 +105,7 @@ impl CodeMode {
                 Ok(if failed {
                     json!({"error":output})
                 } else {
-                    Value::String(output)
+                    output
                 })
             }
             Err(message) => Ok(json!({"error": format!("Script failed\nOutput:\n{message}")})),

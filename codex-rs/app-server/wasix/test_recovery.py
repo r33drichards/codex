@@ -160,7 +160,12 @@ def check(server, volume):
         cancelled, blocked, pending = crash(server, volume)
     finally:
         server.killed.set()
-    with test.host(server, volume) as url, test.host(server, volume) as peer:
+    # Explicitly selecting the same defaults must preserve the checkpoint.
+    defaults = {"CODEX_SUBAGENTS": "1", "CODEX_PERSISTENT_SUBAGENTS": "1"}
+    with (
+        test.host(server, volume, extra_env=defaults) as url,
+        test.host(server, volume, extra_env=defaults) as peer,
+    ):
         # Two workers share the crashed process's volume. Exactly one may
         # reclaim the turn, without a client or authenticated heartbeat.
         assert server.retried.wait(45), "Missing automatic recovery after lease expiry"

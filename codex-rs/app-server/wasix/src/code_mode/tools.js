@@ -22,13 +22,55 @@ Object.defineProperties(globalThis, {
 
 // Keep the Codex helpers independent of the engine's global namespace.
 // A user notification is always text, even if it resembles a write event.
-const {emit, notify: send, yield: yieldControl} = execution;
+const {emit, notify: send, yield: boundary} = execution;
+// Engine cancellation coalesces unread observations. Leave a private
+// delimiter so exit() preserves explicit yields even before the first wait.
+function yieldControl() {
+    send("yield:");
+    return boundary();
+}
 const stringify = JSON.stringify;
 const parse = JSON.parse;
 const display = value => typeof value === "string" ? value : stringify(value) ?? String(value);
 const notify = value => send("notify:" + display(value));
-globalThis.execution = Object.freeze({emit, notify, yield: yieldControl});
-Object.assign(globalThis, {text: emit, notify, yield_control: yieldControl});
+globalThis.execution = Object.freeze({...execution, notify, yield: yieldControl});
+// Media goes through the ordered event stream, separate from both console
+// text and private state writes. The host verifies the decoded signature.
+function mediaUrl(value, kind) {
+    const url = typeof value === "string" ? value :
+        value?.type === kind && typeof value.data === "string"
+            ? `data:${value.mimeType};base64,${value.data}`
+            : value?.[kind + "_url"];
+    if (typeof url !== "string" || !url.startsWith("data:" + kind + "/") ||
+        !/^data:(image\/(png|jpeg|webp)|audio\/(mpeg|mp3|wav));base64,[a-zA-Z0-9+/]+={0,2}$/.test(url)) {
+        throw new TypeError("Expected an inline " + kind + " data URL or MCP block");
+    }
+    return url;
+}
+function image(value, detail) {
+    const image_url = mediaUrl(value, "image");
+    if (detail === undefined) detail = value.detail ?? value._meta?.["codex/imageDetail"];
+    detail ??= "high";
+    if (!["auto", "low", "high", "original"].includes(detail)) {
+        throw new TypeError("Invalid image detail");
+    }
+    send("media:" + stringify({type: "input_image", image_url, detail}));
+}
+function audio(value) {
+    send("media:" + stringify({type: "input_audio", audio_url: mediaUrl(value, "audio")}));
+}
+function generatedImage(value) {
+    if (!value || typeof value !== "object") throw new TypeError("Expected an image result");
+    const hint = value.output_hint;
+    if (hint !== undefined && typeof hint !== "string") throw new TypeError("Expected a string output_hint");
+    image(value);
+    if (hint !== undefined) emit(hint);
+}
+function exit() {
+    send("exit:");
+    throw new Error("Cell exited");
+}
+Object.assign(globalThis, {text: emit, image, audio, generatedImage, exit, notify, yield_control: yieldControl});
 
 const encoder = new TextEncoder();
 const size = value => encoder.encode(value).length;

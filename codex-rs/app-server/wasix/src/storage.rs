@@ -14,9 +14,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_TURNS: usize = 1024;
+pub(crate) const MAX_TURNS: usize = 1024;
 const MAX_ITEMS: usize = 32_768;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const CHECKSUM_BYTES: usize = 20;
 // Shared by the Code Mode adapter and durable records, including object overhead.
 pub(crate) const MAX_SNAPSHOT_KEYS: usize = 1024;
@@ -27,15 +27,35 @@ pub struct Store {
     root: PathBuf,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct ThreadInfo {
     pub name: Option<String>,
+    #[serde(alias = "gitInfo")]
     pub git_info: Value,
     pub forked_from: Option<String>,
+    #[serde(alias = "daybreakEnabled")]
+    pub daybreak_enabled: Option<bool>,
+    #[serde(alias = "readThrough")]
+    pub read_through: usize,
+    #[serde(alias = "markedUnread")]
+    pub marked_unread: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Attachment {
+    pub id: String,
+    pub attachment_type: String,
+    pub identity_key: String,
+    pub payload: Value,
+    pub created_at: i64,
 }
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub(crate) attachments: Vec<Attachment>,
+    pub(crate) paginated: bool,
     pub(crate) info: ThreadInfo,
     pub revision: usize,
     pub archived: bool,
@@ -68,6 +88,10 @@ struct ThreadHeader {
     effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default)]
+    paginated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<ThreadId>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -164,6 +188,38 @@ struct Delta {
     code_mode: Option<Value>,
 }
 
+impl Snapshot {
+    fn apply(&mut self, delta: Delta) {
+        self.effort = delta.effort.or(self.effort);
+        if delta.model.is_some() {
+            self.model = delta.model;
+        }
+        self.settings_generation = self.settings_generation.max(delta.settings_generation);
+        if delta.code_mode.is_some() {
+            self.code_mode = delta.code_mode;
+        }
+        if is_compaction(&delta.turn) {
+            // A checkpoint replaces the active model context only. Keep
+            // the entire public transcript available to thread/resume.
+            self.history = delta.items;
+        } else {
+            self.history.extend(delta.items);
+        }
+        self.turns.push(delta.turn);
+    }
+}
+impl ThreadInfo {
+    fn for_fork(&self, id: ThreadId) -> Self {
+        Self {
+            forked_from: Some(id.to_string()),
+            name: self.name.clone(),
+            git_info: self.git_info.clone(),
+            daybreak_enabled: self.daybreak_enabled,
+            ..Self::default()
+        }
+    }
+}
+
 impl Store {
     /// Require the mount itself to exist. A typo must not create a new store
     /// in the ephemeral filesystem when persistence was requested.
@@ -190,6 +246,16 @@ impl Store {
         effort: Option<Effort>,
         model: Option<String>,
     ) -> Result<()> {
+        self.create_with_mode(id, effort, model, false)
+    }
+
+    pub(crate) fn create_with_mode(
+        &self,
+        id: ThreadId,
+        effort: Option<Effort>,
+        model: Option<String>,
+        paginated: bool,
+    ) -> Result<()> {
         let key = id.to_string();
         self.publish(
             &self.root.join(&key),
@@ -198,6 +264,8 @@ impl Store {
                 created_at: crate::millis() / 1000,
                 effort,
                 model,
+                paginated,
+                forked_from: None,
             })?,
         )
     }
@@ -220,6 +288,11 @@ impl Store {
         }
         let mut snapshot = Snapshot {
             created_at: Some(created_at),
+            paginated: header.paginated,
+            info: ThreadInfo {
+                forked_from: header.forked_from.map(|v| v.to_string()),
+                ..Default::default()
+            },
             effort,
             model,
             ..Snapshot::default()
@@ -239,8 +312,28 @@ impl Store {
                     "bad checkpoint"
                 );
                 snapshot.archived = delta.turn["archive"].as_bool().context("archive flag")?;
-                if let Some(info) = delta.turn.get("threadInfo") {
-                    snapshot.info = serde_json::from_value(info.clone())?;
+                // A control record stores only changed attachments. Rewriting
+                // all payloads on every metadata edit would exhaust the volume.
+                if let Some(rows) = delta.turn.get("attach") {
+                    snapshot
+                        .attachments
+                        .extend(serde_json::from_value::<Vec<Attachment>>(rows.clone())?);
+                }
+                if let Some(removed) = delta.turn.get("detach") {
+                    snapshot.attachments.retain(|a| removed != &a.id);
+                }
+                if let Some(info) = delta
+                    .turn
+                    .get("threadInfo")
+                    .or_else(|| delta.turn.get("properties"))
+                {
+                    let mut next: ThreadInfo = serde_json::from_value(info.clone())?;
+                    next.forked_from = next.forked_from.or(snapshot.info.forked_from);
+                    snapshot.info = next;
+                    ensure!(
+                        snapshot.info.read_through <= revision,
+                        "invalid read receipt"
+                    );
                 }
             } else {
                 ensure!(!snapshot.archived, "archived thread");
@@ -255,21 +348,7 @@ impl Store {
             }
         }
         for delta in live {
-            snapshot.effort = delta.effort.or(snapshot.effort);
-            snapshot.model = delta.model.or(snapshot.model);
-            snapshot.settings_generation =
-                snapshot.settings_generation.max(delta.settings_generation);
-            if delta.code_mode.is_some() {
-                snapshot.code_mode = delta.code_mode;
-            }
-            if is_compaction(&delta.turn) {
-                // A checkpoint replaces the active model context only. Keep
-                // the entire public transcript available to thread/resume.
-                snapshot.history = delta.items;
-            } else {
-                snapshot.history.extend(delta.items);
-            }
-            snapshot.turns.push(delta.turn);
+            snapshot.apply(delta);
         }
         snapshot.revision = latest;
         Ok(snapshot)
@@ -289,6 +368,33 @@ impl Store {
             "active": retained.last().map_or(0, |r| r.1), "archive": false, "threadInfo": info,
         });
         self.append(id, revision, &[], &control)
+    }
+
+    // A memory fork replays only the committed prefix. Model and effort
+    // carry over, but pending settings belong to the source thread.
+    pub(crate) fn ephemeral_fork(
+        &self,
+        id: ThreadId,
+        source: &Snapshot,
+        keep: usize,
+    ) -> Result<Snapshot> {
+        let (path, header) = self.thread_path(id)?;
+        let mut branch = Snapshot {
+            created_at: Some(crate::millis() / 1000),
+            paginated: source.paginated,
+            effort: header.effort,
+            model: header.model,
+            info: source.info.for_fork(id),
+            ..Default::default()
+        };
+        for &(revision, count) in source.retained.get(..keep).context("invalid boundary")? {
+            let delta = read_delta(&path, id, revision, MAX_BYTES)?;
+            branch.revision += 1;
+            branch.retained.push((branch.revision, count));
+            branch.apply(delta);
+        }
+        branch.settings_generation = 0;
+        Ok(branch)
     }
 
     // Replay only retained deltas when branching. Publish the entire new
@@ -317,7 +423,7 @@ impl Store {
         };
         fs::create_dir(&stage.root)?;
         let result = (|| -> Result<()> {
-            stage.create_with_settings(target, initial_effort, initial_model)?;
+            stage.create_with_mode(target, initial_effort, initial_model, snapshot.paginated)?;
             for (index, (revision, _)) in revisions.iter().copied().enumerate() {
                 let d = read_delta(&path, id, revision, MAX_BYTES)?;
                 // Replay the retained selection; pending overlays and
@@ -333,12 +439,15 @@ impl Store {
                     d.model,
                 )?;
             }
-            let info = ThreadInfo {
-                forked_from: Some(id.to_string()),
-                git_info: snapshot.info.git_info.clone(),
-                ..ThreadInfo::default()
-            };
-            stage.save_info(target, keep, revisions, &info)?;
+            let info = snapshot.info.for_fork(id);
+            let mut copy = snapshot.attachments.clone();
+            for a in &mut copy {
+                a.id = uuid::Uuid::now_v7().to_string();
+                a.created_at = chrono::Utc::now().timestamp();
+            }
+            let control = serde_json::json!({"id":ThreadId::new(), "retain":keep,
+                "active":revisions.last().map_or(0,|r|r.1), "archive":false, "threadInfo":info, "attach":copy});
+            stage.append(target, keep, &[], &control)?;
             fs::rename(
                 stage.root.join(target.to_string()),
                 self.root.join(target.to_string()),
@@ -348,6 +457,43 @@ impl Store {
         let _ = fs::remove_dir_all(&stage.root);
         result?;
         Ok(target)
+    }
+
+    /// An atomic rename removes the thread from discovery and fences future
+    /// commits. If another writer won just before the rename, put it back.
+    pub(crate) fn delete(&self, id: ThreadId, revision: usize) -> Result<()> {
+        let key = id.to_string();
+        let path = self.root.join(&key);
+        let mut dependents = Vec::new();
+        for root in [
+            self.heartbeat_root(),
+            self.recovery_root(),
+            self.root.join("children"),
+            self.root.join("pending-settings-v1"),
+        ] {
+            if root.try_exists()? {
+                directory(&root)?;
+                let child = root.join(&key);
+                if child.try_exists()? {
+                    directory(&child)?;
+                    dependents.push(child);
+                }
+            }
+        }
+        let retired = self.root.join(format!(".delete-{}", ThreadId::new()));
+        fs::rename(&path, &retired)?;
+        if !matches!(
+            retired.join((revision + 1).to_string()).try_exists(),
+            Ok(false)
+        ) {
+            fs::rename(&retired, &path)?;
+            anyhow::bail!("stale thread revision")
+        }
+        for child in dependents {
+            remove_tree(&child)?;
+        }
+        remove_tree(&retired)?;
+        Ok(())
     }
 
     /// Store root (`<CODEX_STATE_DIR>/codex-threads-v1`), for db/query.
@@ -394,7 +540,16 @@ impl Store {
         code_mode: Option<&Value>,
         effort: Option<Effort>,
     ) -> Result<()> {
-        self.append_with_settings(id, expected_revision, items, turn, code_mode, effort, 0, None)
+        self.append_with_settings(
+            id,
+            expected_revision,
+            items,
+            turn,
+            code_mode,
+            effort,
+            0,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,7 +574,10 @@ impl Store {
         } else {
             let prior = read_delta(&path, id, expected_revision, MAX_BYTES)?;
             ensure!(
-                prior.turn["archive"] != true || turn["archive"] == false,
+                prior.turn["archive"] != true
+                    || turn["archive"] == false
+                    || turn.get("attach").is_some()
+                    || turn.get("detach").is_some(),
                 "archived thread"
             );
             ensure!(turn["id"] != prior.turn["id"], "repeated turn ID");
@@ -476,7 +634,24 @@ impl Store {
 
     fn thread_path(&self, id: ThreadId) -> Result<(PathBuf, ThreadHeader)> {
         let path = self.root.join(id.to_string());
-        let header: ThreadHeader = serde_json::from_slice(&read_record(&path, 1024)?)?;
+        let record = read_record(&path, 1024)?;
+        // An earlier WASIX fork encoded history mode and the parent in
+        // a fourth tuple slot. Keep both that and legacy settings headers readable.
+        let header: ThreadHeader = match serde_json::from_slice(&record) {
+            Ok(header) => header,
+            Err(_) => {
+                let (id, created_at, effort, (paginated, forked_from)) =
+                    serde_json::from_slice(&record)?;
+                ThreadHeader {
+                    id,
+                    created_at,
+                    effort,
+                    paginated,
+                    forked_from,
+                    model: None,
+                }
+            }
+        };
         ensure!(header.id == id.to_string(), "wrong thread header");
         Ok((path, header))
     }
@@ -485,6 +660,7 @@ impl Store {
     // Never sample with the superseded context in that case.
     pub fn check_controls(&self, id: ThreadId, revision: usize) -> Result<()> {
         let path = self.root.join(id.to_string());
+        directory(&path)?;
         for next in revision + 1..=MAX_TURNS {
             if !path.join(next.to_string()).try_exists()? {
                 break;
@@ -503,6 +679,7 @@ impl Store {
             "thread full"
         );
         let path = self.root.join(id.to_string());
+        directory(&path)?;
         ensure!(
             !path.join((revision + 1).to_string()).try_exists()?,
             "stale thread"
@@ -877,6 +1054,22 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     })
 }
 
+// Iterating a WASIX directory while deleting entries can skip siblings.
+// Collect the paths first and never follow symlinks.
+fn remove_tree(dir: &Path) -> Result<()> {
+    directory(dir)?;
+    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            remove_tree(&entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
 pub(crate) fn directory(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path)?.is_dir(),
@@ -1074,21 +1267,44 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("codex-storage-{}", ThreadId::new()));
         fs::create_dir(&dir)?;
         test(&Store::new(dir.clone())?, ThreadId::new())?;
-        // Iterating a WASIX directory while deleting entries can skip siblings.
-        // Collect the paths first, then remove the isolated test volume.
-        fn clean(dir: &Path) -> Result<()> {
-            let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-            for entry in entries {
-                if entry.file_type()?.is_dir() {
-                    clean(&entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-            fs::remove_dir(dir)?;
+        remove_tree(&dir).context("test volume cleanup")
+    }
+
+    #[test]
+    fn reads_legacy_paginated_fork_and_new_settings_together() -> Result<()> {
+        with_store(|store, id| {
+            let source = ThreadId::new();
+            store.publish(
+                &store.root.join(id.to_string()),
+                &serde_json::to_vec(&json!([id, 123, null, [true, source]]))?,
+            )?;
+            let control = json!({"id":ThreadId::new(),"retain":0,"archive":false,"active":0,
+                "properties":{"name":"Test","gitInfo":{"sha":"abc"},"markedUnread":true}});
+            store.append(id, 0, &[], &control)?;
+            store.append_with_settings(
+                id,
+                1,
+                &messages()?,
+                &completed(1),
+                None,
+                Some(Effort::High),
+                3,
+                Some("model".to_owned()),
+            )?;
+            let s = store.load(id)?;
+            assert_eq!(s.info.forked_from, Some(source.to_string()));
+            assert_eq!(s.info.git_info, json!({"sha":"abc"}));
+            assert!(s.paginated && s.info.marked_unread);
+            let child = store.ephemeral_fork(id, &s, 1)?;
+            assert_eq!(child.model.as_deref(), Some("model"));
+            assert_eq!(child.effort, Some(Effort::High));
+            assert_eq!(child.settings_generation, 0);
+            assert_eq!(child.info.forked_from, Some(id.to_string()));
+            assert!(child.paginated && !child.info.marked_unread);
+            assert_eq!(child.history, s.history);
+            assert_eq!(child.turns, s.turns);
             Ok(())
-        }
-        clean(&dir).context("test volume cleanup")
+        })
     }
 
     #[test]
@@ -1199,24 +1415,28 @@ pub(crate) mod tests {
     #[test]
     fn legacy_positional_header_and_metadata_still_read() -> Result<()> {
         let header: ThreadHeader = serde_json::from_value(json!(["abc", 123]))?;
-        assert_eq!((header.id.as_str(), header.effort, header.model), ("abc", None, None));
+        assert_eq!(
+            (header.id.as_str(), header.effort, header.model),
+            ("abc", None, None)
+        );
         let header: ThreadHeader = serde_json::from_value(json!(["abc", 123, "high"]))?;
         assert_eq!(header.effort, Some(Effort::High));
         let metadata: TurnMetadata = serde_json::from_value(json!([10, 2]))?;
-        assert_eq!((metadata.bytes, metadata.items, metadata.model), (10, 2, None));
+        assert_eq!(
+            (metadata.bytes, metadata.items, metadata.model),
+            (10, 2, None)
+        );
         let metadata: TurnMetadata = serde_json::from_value(json!([10, 2, "high", 7]))?;
         assert_eq!(metadata.effort, Some(Effort::High));
         assert_eq!(metadata.settings_generation, 7);
         // New map form round-trips with skipped fields unambiguous.
-        let metadata: TurnMetadata = serde_json::from_value(
-            serde_json::to_value(TurnMetadata {
-                bytes: 10,
-                items: 2,
-                effort: None,
-                settings_generation: 0,
-                model: Some("other".into()),
-            })?,
-        )?;
+        let metadata: TurnMetadata = serde_json::from_value(serde_json::to_value(TurnMetadata {
+            bytes: 10,
+            items: 2,
+            effort: None,
+            settings_generation: 0,
+            model: Some("other".into()),
+        })?)?;
         assert_eq!(metadata.model.as_deref(), Some("other"));
         assert_eq!(metadata.effort, None);
         Ok(())
@@ -1248,10 +1468,7 @@ pub(crate) mod tests {
             assert_eq!(snapshot.effort, Some(Effort::Low));
             assert_eq!(snapshot.settings_generation, 7);
             // Hand-publish a v1 effort-only overlay record.
-            let root = store
-                .root
-                .join("pending-settings-v1")
-                .join(id.to_string());
+            let root = store.root.join("pending-settings-v1").join(id.to_string());
             fs::create_dir_all(&root)?;
             store.publish(
                 &root.join("8"),

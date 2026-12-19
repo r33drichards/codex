@@ -18,10 +18,10 @@ class ResumeModel(test.Mock):
 
 
 @contextmanager
-def session(url):
+def session(url, *, notifications=()):
     headers = {"Authorization": "Bearer " + test.TEST_TOKEN}
     with connect(url, additional_headers=headers) as ws:
-        client = test.Session(ws)
+        client = test.Session(ws, notifications=notifications)
         info = {"clientInfo": {"name": "resume-test", "version": "1"}}
         client.rpc("initialize", info, "InitializeResponse")
         ws.send('{"method":"initialized"}')
@@ -119,6 +119,40 @@ def check_history(server):
     assert sum(req["method"] == "tools/call" for req in server.mcp_requests) == 3
 
 
+def check_attachments(url, tid):
+    identity = {"attachmentType": "document", "identityKey": "file-1"}
+    target = dict(identity, threadId=tid)
+    with session(url, notifications={"thread/attachment/updated"}) as client:
+        created = client.rpc(
+            "thread/attachment/add", dict(target, payload={"title": "Example"}),
+            "ThreadAttachmentAddResponse",
+        )
+        assert created["outcome"] == "created"
+        item = created["attachment"]
+
+        def changed(peer, operation):
+            frame = peer.receive()
+            assert frame["method"] == "thread/attachment/updated"
+            test.validator("ThreadAttachmentUpdatedNotification").validate(frame["params"])
+            assert frame["params"] == dict(target, attachmentId=item["id"], operation=operation)
+
+        changed(client, "created")
+        existing = client.rpc(
+            "thread/attachment/add", dict(target, payload=None), "ThreadAttachmentAddResponse"
+        )
+        assert existing == {"outcome": "existing", "attachment": item}
+        owners = client.rpc("thread/attachmentOwner/list", identity, "ThreadAttachmentOwnerListResponse")
+        assert owners["data"] == [{"threadId": tid, "archived": False}]
+    with session(url, notifications={"thread/attachment/updated"}) as client:
+        page = client.rpc("thread/attachment/list", {"threadId": tid}, "ThreadAttachmentListResponse")
+        assert page == {"data": [item], "nextCursor": None}
+        assert client.rpc("thread/attachment/remove", target, "ThreadAttachmentRemoveResponse") == {}
+        changed(client, "deleted")
+        assert client.rpc("thread/attachment/remove", target, "ThreadAttachmentRemoveResponse") == {}
+        page = client.rpc("thread/attachment/list", {"threadId": tid}, "ThreadAttachmentListResponse")
+        assert page["data"] == []
+
+
 def check_records(volume, url, tid):
     secrets = (test.TEST_TOKEN.encode(), b"mcp-test", b"model-test", b"session-test")
     corrupted = False
@@ -153,6 +187,7 @@ def main():
                 check_history(server)
             with session(url) as client:
                 resume(client, tid, turns)
+            check_attachments(url, tid)
             check_records(volume, url, tid)
     print("Wasmer thread resume, interruption, isolation and stale write checks passed")
 

@@ -68,7 +68,7 @@ def check_metadata(client, params):
 
 def main():
     with test.fixture() as server, TemporaryDirectory() as volume:
-        with test.host(server, volume) as url, session(url) as c:
+        with test.host(server, volume) as url, session(url, notifications={"thread/name/updated"}) as c:
             tid = start(c)
             params = {"threadId": tid}
             first = c.turn(tid, "JSON", "success", calls=("call_json",))
@@ -99,10 +99,16 @@ def main():
             assert reply["id"] == request
             test.validator("ThreadItemsListResponse").validate(reply["result"])
             assert reply["result"]["data"][0]["item"] == first["items"][0]
-        with test.host(server) as url, session(url) as c:
-            params = {"threadId": start(c, expect_ephemeral=True)}
-            assert c.rpc("thread/read", params, "ThreadReadResponse")["thread"]["ephemeral"]
-            assert c.rpc("thread/read", dict(params, includeTurns=True)) == -32602
+    with test.fixture() as server, test.host(server) as url, session(url) as c:
+        tid = start(c, expect_ephemeral=True)
+        params = {"threadId": tid}
+        completed = c.turn(tid, "JSON", "success", calls=("call_json",))
+        summary = c.rpc("thread/read", params, "ThreadReadResponse")["thread"]
+        assert summary["ephemeral"] and not summary["turns"]
+        full = c.rpc("thread/read", dict(params, includeTurns=True), "ThreadReadResponse")
+        (saved,) = full["thread"]["turns"]
+        assert saved["id"] == completed["id"] and saved["items"][1:] == completed["items"]
+        assert saved["items"][0]["type"] == "userMessage"
     print("Thread history, metadata, pagination and restart checks passed")
 
 

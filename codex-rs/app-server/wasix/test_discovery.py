@@ -44,7 +44,24 @@ def catalog(client):
     first = client.rpc(method, {"limit": 1}, schema)
     rest = client.rpc(method, {"compact": True, "cursor": first["nextCursor"]}, schema)
     assert len(first["data"]) == 1 and rest["data"] == [] and rest["nextCursor"] is None
-    assert [s[0] for s in rest["states"]] == ["multi_agent", "plugins"]
+    assert rest["states"] == [
+        ["multi_agent", "deprecated", True, True],
+        ["plugins", "stable", False, False],
+        ["apps", "stable", False, False],
+    ]
+    profiles = client.rpc("permissionProfile/list", {"cwd": "/"}, "PermissionProfileListResponse")
+    (profile,) = profiles["data"]
+    assert profile["id"] == ":read-only" and profile["allowed"]
+    assert profiles["nextCursor"] is None
+    assert client.rpc("permissionProfile/list", {"cursor": "2"}) == -32602
+    assert client.rpc("app/list", {"forceRefetch": True}, "AppsListResponse") == {
+        "data": [], "nextCursor": None
+    }
+    assert client.rpc("app/installed", {"forceRefresh": True}, "AppsInstalledResponse") == {
+        "apps": []
+    }
+    assert client.rpc("app/installed", {"threadId": "invalid"}) == -32602
+    assert client.rpc("app/list", {"forceRefetch": 1}) == -32602
     (entry,) = client.rpc(method, {"names": ["code_mode", "unknown"]}, schema)["data"]
     assert entry == first["data"][0] and entry["enabled"]
     read = client.rpc("config/read", {"includeLayers": True}, "ConfigReadResponse")
@@ -100,12 +117,21 @@ def plugin_settings(server, volume, root):
         path = Path(root, "plugins", name, ".codex-plugin", "plugin.json")
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({"name": name, "version": "1.0"}))
-    env = {"CODEX_EXTENSION_MANAGEMENT": "1", "CODEX_CONFIG_WRITES": "1"}
+    env = {
+        "CODEX_EXTENSION_MANAGEMENT": "1", "CODEX_CONFIG_WRITES": "1", "CODEX_SUBAGENTS": "0"
+    }
 
     def read(client):
         return client.rpc("config/read", {"includeLayers": True}, "ConfigReadResponse")
 
     with test.host(server, volume, extensions=root, extra_env=env) as url, session(url) as client:
+        flags = client.rpc(
+            "experimentalFeature/list", {"names": ["multi_agent", "plugins"], "compact": True},
+            "ExperimentalFeatureListResponse",
+        )
+        assert flags["states"] == [
+            ["multi_agent", "deprecated", False, True], ["plugins", "stable", True, False]
+        ]
         original = read(client)
         params = {
             "edits": [

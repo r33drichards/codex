@@ -324,9 +324,9 @@ pub(super) fn mutate(method: &str, params: &Value) -> Result<Value> {
     ) {
         return c.change(method, params);
     }
-    let root = env::var_os("CODEX_EXTENSIONS_DIR").context("missing extension mount")?;
+    let root = c.mount.as_deref().context("missing extension mount")?;
     // Validate the whole replacement before publishing anything, even on refresh.
-    let mut next = Catalog::load(Path::new(&root))?;
+    let mut next = Catalog::load(root)?;
     next.apply(c.settings.clone());
     next.validate_servers()?;
     let result = match method {

@@ -31,6 +31,8 @@ const MAX_RECOVERIES: u32 = 3;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Original {
+    #[serde(default)]
+    options: crate::turn::Options,
     input: Vec<Value>,
     content_hash: [u8; 32],
     started: i64,
@@ -64,12 +66,26 @@ fn configuration() -> [u8; 32] {
         "CODEX_OPERATOR_INSTRUCTIONS",
     ] {
         hash.update(name);
-        if let Ok(value) = std::env::var(name) {
+        // An implicit default grants the same tools as an explicit opt-in.
+        // A checkpoint created before the default changed must not silently
+        // acquire additional capabilities on recovery.
+        let value = match name {
+            "CODEX_SUBAGENTS" => Some(if crate::agents::enabled() { "1" } else { "0" }.to_owned()),
+            "CODEX_EXTENSIONS_DIR" if crate::extensions::mounted() => Some(
+                std::env::var(name).unwrap_or_else(|_| crate::extensions::DEFAULT_DIR.to_owned()),
+            ),
+            _ => std::env::var(name).ok(),
+        };
+        if let Some(value) = value {
             hash.update([1]);
             hash.update(value.as_bytes());
         }
         hash.update([0]);
     }
+    if crate::agents::persistent() {
+        hash.update(b"CODEX_PERSISTENT_SUBAGENTS=1\0");
+    }
+    crate::extensions::script_digest(&mut hash);
     hash.finalize().into()
 }
 
@@ -98,7 +114,10 @@ impl Fence {
         let mut journal = self.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
         journal.check_revision()?;
         let mut entry = journal.active().context("inactive recovery")?.clone();
-        ensure!(entry.lease_until > Utc::now().timestamp(), "expired turn lease");
+        ensure!(
+            entry.lease_until > Utc::now().timestamp(),
+            "expired turn lease"
+        );
         if let Some(p) = phase {
             entry.phase = p;
         }
@@ -134,9 +153,16 @@ impl Guard {
     pub(crate) fn check(&self) -> Result<()> {
         match self {
             Self::Persistent(fence) => {
-                let journal = fence.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
-                ensure!(journal.active().is_some_and(|e| e.lease_until > Utc::now().timestamp()),
-                    "expired turn lease");
+                let journal = fence
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("journal lock"))?;
+                ensure!(
+                    journal
+                        .active()
+                        .is_some_and(|e| e.lease_until > Utc::now().timestamp()),
+                    "expired turn lease"
+                );
                 journal.check_tools()
             }
             Self::Ordinary(store, id, revision) => {
@@ -198,6 +224,7 @@ impl Drop for Lease {
 /// Every durable turn claims the same journal slot. Persistent client turns
 /// additionally keep enough state for checkpoint recovery.
 pub(crate) struct Execution {
+    pub(crate) options: turn::Options,
     reasoning: Reasoning,
     recovery: Option<(Lease, Saved)>,
     admission: Option<Lease>,
@@ -227,13 +254,16 @@ impl std::error::Error for UncertainWebhook {}
 pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>> {
     let journal = Journal::open(store, id)?;
     let now = Utc::now().timestamp();
-    Ok(journal.active().filter(|e| e.lease_until > now && e.phase != Phase::Blocked)
+    Ok(journal
+        .active()
+        .filter(|e| e.lease_until > now && e.phase != Phase::Blocked)
         .map(|e| e.turn_id.clone()))
 }
 
 impl Execution {
     pub(crate) fn new(effort: Option<Effort>, started: i64) -> Result<Self> {
         Ok(Self {
+            options: Default::default(),
             reasoning: Reasoning::new(effort, started)?,
             recovery: None,
             admission: None,
@@ -255,6 +285,7 @@ impl Execution {
             return Ok(());
         }
         let original = Original {
+            options: self.options.clone(),
             input: input.public.clone(),
             content_hash: content_hash(input)?,
             started,
@@ -285,7 +316,9 @@ impl Execution {
     }
 
     pub(crate) fn start_ordinary(&mut self, thread: &Thread, turn_id: &str) -> Result<()> {
-        let Some(store) = thread.store() else { return Ok(()) };
+        let Some(store) = thread.store() else {
+            return Ok(());
+        };
         let now = Utc::now().timestamp();
         let mut journal = Journal::open(store, thread.core.id)?;
         if let Some(entry) = reconcile(&mut journal, store, thread.core.id, now)? {
@@ -318,7 +351,9 @@ impl Execution {
         self.recovery.is_some()
     }
     pub(crate) fn fence(&self) -> Option<Fence> {
-        self.recovery.as_ref().map(|(l, _)| l.fence.clone())
+        self.recovery
+            .as_ref()
+            .map(|(l, _)| l.fence.clone())
             .or_else(|| self.admission.as_ref().map(|l| l.fence.clone()))
     }
     pub(crate) fn guard(&self, thread: &Thread) -> Option<Guard> {
@@ -341,6 +376,9 @@ impl Execution {
         submissions: usize,
     ) -> Result<()> {
         self.reasoning.apply(prompt, Utc::now().timestamp())?;
+        if let Some(schema) = &self.options.output_schema {
+            prompt["text"] = json!({"format":{"type":"json_schema","strict":true,"name":"codex_output_schema","schema":schema}});
+        }
         let Some((lease, saved)) = &mut self.recovery else {
             return Ok(());
         };
@@ -364,7 +402,9 @@ impl Execution {
         self.admission.as_ref().is_some_and(|lease| {
             // Poisoning makes the outcome uncertain as well.
             lease.fence.0.lock().map_or(true, |journal| {
-                journal.active().is_some_and(|entry| entry.phase == Phase::Tools)
+                journal
+                    .active()
+                    .is_some_and(|entry| entry.phase == Phase::Tools)
             })
         })
     }
@@ -500,6 +540,7 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
     entry.attempts += 1;
     journal.write(entry.clone(), None)?;
     let mut run = Execution {
+        options: saved.original.options.clone(),
         reasoning: saved.reasoning.clone(),
         recovery: Some((Lease::start(journal), saved)),
         admission: None,
@@ -677,7 +718,9 @@ mod tests {
             peer.write(running, Some(b"new turn"))?;
             store.append(id, 0, &messages()?, &completed(2))?;
             assert_eq!(
-                reconcile(&mut peer, store, id, Utc::now().timestamp() + 1000)?.unwrap().phase,
+                reconcile(&mut peer, store, id, Utc::now().timestamp() + 1000)?
+                    .unwrap()
+                    .phase,
                 Phase::Blocked
             );
             peer.clear()?;

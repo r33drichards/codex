@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 
 import test
+from test_multimodal import PNG, audio_url
 from test_resume import resume, session, start
 
 RUNNING = "Script running with cell ID "
@@ -287,7 +288,7 @@ def check_legacy_provider():
             [{"code": "const n: number = 42; console.log(n)"}],
         )
         initial, final = server.samples
-        assert {t["name"] for t in initial["tools"]} == {test.MODEL_TOOL, "run_js"}
+        assert {t["name"] for t in initial["tools"]} == {test.MODEL_TOOL, *test.AGENT_TOOLS, "run_js"}
         assert json.loads(final["input"][-1]["output"])["output"].strip() == "42"
 
 
@@ -509,6 +510,66 @@ def check_schema(server, client, tid):
     )
 
 
+def check_cross_turn_media(server, client, tid):
+    # Leave a live computation and a buffered observation on the thread.
+    wav = audio_url(64)
+    script = f"""
+    text("start");
+    await yield_control();
+    await new Promise(resolve => setTimeout(resolve, 400));
+    store("later", 77);
+    image({{type: "image", mimeType: "image/png", data: "{PNG.split(",")[1]}"}}, "low");
+    audio({{audio_url: "{wav}"}});
+    generatedImage({{image_url: "{PNG}", output_hint: "hint"}});
+    exit();
+    text("unreachable");
+    """
+    initial, (reply,) = turn(server, client, tid, "start media", script)
+    assert reply[0].startswith(RUNNING) and reply[1] == "start", reply
+    call = next(i for i in initial["items"] if i["type"] == "dynamicToolCall")
+    assert call["contentItems"] == [
+        {"type": "inputText", "text": server.samples[-1]["input"][-1]["output"]}
+    ]
+    cell_id = reply[0].removeprefix(RUNNING)
+    # A second thread on the same connection has a separate cell registry.
+    other = start(client, ephemeral=True, expect_ephemeral=True)
+    run_turn(server, client, other, "wrong thread", [{"cell_id": cell_id}])
+    assert "Unknown or closed cell" in server.samples[-1]["input"][-1]["output"]
+    completed = run_turn(server, client, tid, "collect media", [{"cell_id": cell_id}])
+    parts = server.samples[-1]["input"][-1]["output"]
+    assert parts[0]["type"] == "input_text" and parts[0]["text"].startswith(COMPLETE)
+    assert parts[1:] == [
+        {"type": "input_image", "image_url": PNG, "detail": "low"},
+        {"type": "input_audio", "audio_url": wav},
+        {"type": "input_image", "image_url": PNG, "detail": "high"},
+        {"type": "input_text", "text": "hint"},
+    ], parts
+    item = next(i for i in completed["items"] if i["type"] == "dynamicToolCall")
+    assert item["success"] is True
+    assert item["contentItems"][1:] == [
+        {"type": "inputImage", "imageUrl": PNG},
+        {"type": "inputAudio", "audioUrl": wav},
+        {"type": "inputImage", "imageUrl": PNG},
+        {"type": "inputText", "text": "hint"},
+    ]
+    run_turn(server, client, tid, "closed cell", [{"cell_id": cell_id}])
+    assert "Unknown or closed cell" in server.samples[-1]["input"][-1]["output"]
+    _, (stored, rejected) = turn(
+        server,
+        client,
+        tid,
+        "media state",
+        'text(load("later"))',
+        'image("https://example.com/x.png")',
+    )
+    assert stored == (COMPLETE, "77")
+    assert rejected[0] == "Script failed"
+    run_turn(server, client, tid, "direct media", [f'image("{PNG}");'])
+    direct = server.samples[-1]["input"][-1]
+    assert direct["type"] == "custom_tool_call_output"
+    assert direct["output"][-1] == {"type": "input_image", "image_url": PNG, "detail": "high"}
+
+
 def check(server, volume):
     server.RequestHandlerClass = CodeModel
     with test.host(server, volume) as url, session(url) as client:
@@ -566,6 +627,7 @@ def check(server, volume):
         assert recovered[0] == COMPLETE and json.loads(recovered[1]) == STATE, recovered
         _, (committed,) = turn(server, client, tid, "after termination", EARLY)
         assert committed == (COMPLETE, "490"), committed
+        check_cross_turn_media(server, client, tid)
 
     with (
         TemporaryFile() as trace,

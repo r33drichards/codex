@@ -1,5 +1,5 @@
 //! Model-driven collaboration. Durable parents can retain child mailboxes across turns.
-//! Children run the same turn engine with a fresh allowlisted MCP client only.
+//! Descendants share a process-wide slot limit and can only manage their own children.
 use crate::recovery::Guard;
 use crate::{mcp::Mcp, model::Provider};
 use crate::{
@@ -7,30 +7,64 @@ use crate::{
     thread::Thread,
 };
 use anyhow::{Context, Result, bail, ensure};
-use codex_core::ModelClient;
+use codex_core::{ModelClient, RemoteTools, TurnProgress};
 use codex_hooks::Hooks;
 use codex_protocol::{ThreadId, protocol::AgentStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const MAX_CHILDREN: usize = 4;
+const MAX_CHILDREN: usize = 8;
+// The interactive thread is depth 0. Grandchildren can use MCP but cannot delegate.
+const MAX_DEPTH: usize = 2;
 const MAX_MESSAGES: usize = 8;
 const MAX_BYTES: usize = 16 * 1024;
-static SLOTS: Semaphore = Semaphore::const_new(8);
+static SLOTS: Semaphore = Semaphore::const_new(MAX_CHILDREN);
+
+struct Settings {
+    enabled: bool,
+    persistent: bool,
+}
+
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+
+pub fn init() -> Result<()> {
+    let enabled = crate::flag("CODEX_SUBAGENTS", true)?;
+    let persistent = crate::flag("CODEX_PERSISTENT_SUBAGENTS", true)? && enabled;
+    SETTINGS
+        .set(Settings {
+            enabled,
+            persistent,
+        })
+        .map_err(|_| anyhow::anyhow!("subagents already configured"))
+}
+
+pub fn enabled() -> bool {
+    SETTINGS.get().is_some_and(|s| s.enabled)
+}
+
+pub fn persistent() -> bool {
+    SETTINGS.get().is_some_and(|s| s.persistent)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Parked(Arc<std::sync::Mutex<Option<(BTreeMap<String, Child>, Arc<Notify>)>>>);
 
 pub struct Agents {
     parent: Option<(Store, ThreadId, Parked)>,
-    /// Muse: children inherit the parent thread's effective model.
+    /// Children inherit their immediate parent's effective model.
     parent_model: String,
+    depth: usize,
     enabled: bool,
+    allow_remote: bool,
     provider: Provider,
     hooks: Hooks,
     guard: Option<Guard>,
@@ -41,11 +75,29 @@ pub struct Agents {
 }
 
 impl Agents {
-    pub fn new(provider: &Provider, thread: &Thread, model: &str, guard: Option<Guard>) -> Self {
+    pub fn new(
+        provider: &Provider,
+        thread: &Thread,
+        model: &str,
+        guard: Option<Guard>,
+        remote: &Mcp,
+    ) -> Self {
+        Self::at_depth(provider, thread, model, guard, remote, 0)
+    }
+
+    fn at_depth(
+        provider: &Provider,
+        thread: &Thread,
+        model: &str,
+        guard: Option<Guard>,
+        remote: &Mcp,
+        depth: usize,
+    ) -> Self {
+        let enabled = depth < MAX_DEPTH && enabled();
         let parent = thread
             .store
             .clone()
-            .filter(|_| env::var("CODEX_PERSISTENT_SUBAGENTS").as_deref() == Ok("1"))
+            .filter(|_| enabled && persistent())
             .map(|store| (store, thread.core.id, thread.children.clone()));
         let (children, changed) = parent
             .as_ref()
@@ -53,7 +105,9 @@ impl Agents {
             .unwrap_or_default();
         Self {
             parent_model: model.to_owned(),
-            enabled: env::var("CODEX_SUBAGENTS").as_deref() == Ok("1"),
+            depth,
+            enabled,
+            allow_remote: remote.has_model_tools(),
             provider: provider.clone(),
             hooks: thread.core.hooks.clone(),
             guard,
@@ -77,6 +131,29 @@ impl Agents {
             .as_ref()
             .map(|(s, id, _)| s.child_store(*id))
             .transpose()
+    }
+
+    async fn start_child(&self, id: ThreadId, resume: bool) -> Result<Child> {
+        ensure!(
+            self.enabled && self.depth < MAX_DEPTH,
+            "delegation disabled"
+        );
+        ensure!(self.children.len() < MAX_CHILDREN, "too many children");
+        // Never wait on a slot here. All live parents could be holding slots
+        // while trying to delegate to the next level.
+        let slot = SLOTS.try_acquire()?;
+        let store = self.store()?;
+        let previous = if resume {
+            Some(store.as_ref().context("missing volume")?.load(id)?)
+        } else {
+            None
+        };
+        let selected = previous
+            .as_ref()
+            .and_then(|snapshot| snapshot.model.as_deref())
+            .unwrap_or(&self.parent_model);
+        let model = self.provider.client_for(selected).await?;
+        Child::start(self, id, store, previous, model, slot)
     }
 
     pub fn handles(&self, name: &str) -> bool {
@@ -118,10 +195,23 @@ impl Agents {
                 "type":"object","properties":properties,"required":required,"additionalProperties":false
             }})
         };
+        let mut delegate = format!(
+            "Delegate a task to an isolated child with your remote tools. It only sees your message. Up to {MAX_CHILDREN} live agents across all delegations and {MAX_MESSAGES} submissions per turn."
+        );
+        if self.depth + 1 == MAX_DEPTH {
+            delegate.push_str(" Your children cannot delegate further.");
+        } else {
+            delegate.push_str(" Children can delegate one more level.");
+        }
+        if self.parent.is_some() {
+            delegate.push_str(" Live children continue between turns on this socket. Use list_agents and resume_agent after reconnect. Close idle children to free slots.");
+        } else {
+            delegate.push_str(" Wait for results before finishing the turn.");
+        }
         let mut tools = vec![
             tool(
                 "spawn_agent",
-                "Delegate a task to an isolated child with the same remote tools. It only sees your message. Up to four concurrent children and eight total submissions per turn. Wait for results before finishing the turn.",
+                &delegate,
                 json!({"message":message}),
                 &["message"],
             ),
@@ -146,9 +236,6 @@ impl Agents {
             ),
         ];
         if self.parent.is_some() {
-            tools[0]["description"] = json!(
-                "Delegate to an isolated child. Live children continue between turns on this socket. Use list_agents and resume_agent after reconnect. Close idle children to free slots."
-            );
             tools.push(tool(
                 "list_agents",
                 "List durable child IDs owned by this parent, including closed children.",
@@ -174,17 +261,7 @@ impl Agents {
                 let id = ThreadId::from_string(&target)?;
                 ensure!(id.to_string() == target, "invalid ID");
                 if !self.children.contains_key(&target) {
-                    ensure!(self.children.len() < MAX_CHILDREN, "too many children");
-                    let child = Child::start(
-                        id,
-                        &self.provider,
-                        self.hooks.clone(),
-                        self.changed.clone(),
-                        self.store()?,
-                        true,
-                        &self.parent_model,
-                    )
-                    .await?;
+                    let child = self.start_child(id, true).await?;
                     self.children.insert(target.clone(), child);
                 }
                 Ok(json!({"agent_id":target,"status":self.children[&target].status()}))
@@ -192,18 +269,8 @@ impl Agents {
             "spawn_agent" => {
                 let Spawn { message } = serde_json::from_value(arguments)?;
                 self.check_message(&message)?;
-                ensure!(self.children.len() < MAX_CHILDREN, "too many children");
                 let id = ThreadId::new();
-                let mut child = Child::start(
-                    id,
-                    &self.provider,
-                    self.hooks.clone(),
-                    self.changed.clone(),
-                    self.store()?,
-                    false,
-                    &self.parent_model,
-                )
-                .await?;
+                let mut child = self.start_child(id, false).await?;
                 child.submit(message, false, self.guard.clone())?;
                 let key = id.to_string();
                 self.children.insert(key.clone(), child);
@@ -401,39 +468,38 @@ struct Child {
 }
 
 impl Child {
-    async fn start(
+    fn start(
+        parent: &Agents,
         id: ThreadId,
-        provider: &Provider,
-        hooks: Hooks,
-        changed: Arc<Notify>,
         store: Option<Store>,
-        resume: bool,
-        parent_model: &str,
+        previous: Option<Snapshot>,
+        model: ModelClient,
+        slot: SemaphorePermit<'static>,
     ) -> Result<Self> {
-        let slot = SLOTS.try_acquire()?;
-        let client = provider.http.clone();
+        let provider = parent.provider.clone();
+        let hooks = parent.hooks.clone();
+        let changed = parent.changed.clone();
+        let depth = parent.depth + 1;
+        // A webhook can deliberately supply an empty catalog. Descendants
+        // must not open the deployment's MCP servers in that case.
+        let allow_remote = parent.allow_remote;
         let (queue, mut jobs) = mpsc::channel::<Submission>(MAX_MESSAGES);
         let (epoch, mut cancel) = watch::channel(0);
-        // Muse: a spawned child inherits the parent's effective
-        // model (recorded in its header); a resumed child keeps its
-        // own committed selection, falling back to the parent's.
-        let snapshot = if resume {
-            store.as_ref().context("missing volume")?.load(id)?
+        let resume = previous.is_some();
+        let snapshot = if let Some(mut snapshot) = previous {
+            // Legacy records have no selection. Persist the inherited model
+            // on the next commit, just as for a newly spawned worker.
+            snapshot.model.get_or_insert_with(|| model.model.clone());
+            snapshot
         } else {
             if let Some(s) = &store {
-                s.create_with_settings(id, None, Some(parent_model.to_owned()))?;
+                s.create_with_settings(id, None, Some(model.model.clone()))?;
             }
             Snapshot {
-                model: Some(parent_model.to_owned()),
+                model: Some(model.model.clone()),
                 ..Snapshot::default()
             }
         };
-        let selected = snapshot
-            .model
-            .clone()
-            .unwrap_or_else(|| parent_model.to_owned());
-        let model = provider.client_for(&selected).await?;
-        let default_model = provider.model.clone();
         let initial = if resume {
             snapshot
                 .turns
@@ -451,9 +517,8 @@ impl Child {
             let _slot = slot;
             let session = hooks.lifecycle.session(id, &model.model);
             if session.start(resume).await.is_ok() {
-                let mut thread =
-                    Thread::child(id, store, snapshot, &default_model, hooks.clone());
-                let mut remote = None;
+                let mut thread = Thread::child(id, store, snapshot, &provider.model, hooks.clone());
+                let mut remote = (!allow_remote).then(Mcp::empty);
                 while let Some(job) = jobs.recv().await {
                     if job.epoch != *cancel.borrow_and_update() {
                         continue;
@@ -462,19 +527,26 @@ impl Child {
                     let running = async {
                         thread.check_writable()?;
                         if remote.is_none() {
-                            let child_remote = Mcp::open(client.clone()).await?;
-
-                            remote = Some(child_remote);
+                            remote = Some(Mcp::open(provider.http.clone()).await?);
                         }
-                        remote.as_mut().context("no client")?.set_guard(job.guard);
-                        run(
-                            &mut thread,
-                            &model,
-                            remote.as_mut().context("no client")?,
-                            &turn,
-                            job.message,
-                        )
-                        .await
+                        let remote = remote.as_mut().context("no client")?;
+                        remote.set_guard(job.guard.clone());
+                        let mut tools = ChildTools {
+                            id,
+                            agents: Agents::at_depth(
+                                &provider,
+                                &thread,
+                                &model.model,
+                                job.guard,
+                                remote,
+                                depth,
+                            ),
+                            remote,
+                        };
+                        let answer =
+                            run(&mut thread, &model, &mut tools, &turn, job.message).await?;
+                        tools.agents.park();
+                        Ok::<_, anyhow::Error>(answer)
                     };
                     // Dropping the owning turn closes both senders. Check the
                     // cancellation channel before polling another model or tool.
@@ -548,10 +620,64 @@ impl Child {
     }
 }
 
+// Keep the child's tool surface narrow. In particular, delegating cannot
+// grant a child the parent's local JavaScript runtime or its server pipe.
+struct ChildTools<'a> {
+    id: ThreadId,
+    remote: &'a mut Mcp,
+    agents: Agents,
+}
+
+impl RemoteTools for ChildTools<'_> {
+    fn definitions(&self) -> Vec<Value> {
+        let mut definitions = self.remote.definitions();
+        definitions.extend(self.agents.definitions());
+        definitions
+    }
+
+    fn prepare_sample(&mut self, prompt: &mut Value, progress: &TurnProgress) -> Result<()> {
+        self.remote.prepare_sample(prompt, progress)
+    }
+
+    fn server(&self, name: &str) -> Option<&str> {
+        self.remote.server(name)
+    }
+
+    fn resolve(&self, name: &str) -> Option<&str> {
+        if self.agents.handles(name) {
+            Some("host")
+        } else {
+            self.remote.resolve(name)
+        }
+    }
+
+    fn local_item(&self, id: &str, name: &str, args: &Value, done: Option<bool>) -> Option<Value> {
+        self.agents
+            .handles(name)
+            .then(|| self.agents.item(self.id, id, name, args, done))
+    }
+
+    async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        if self.agents.handles(name) {
+            // After the root turn commits, durable children can still collect
+            // results and release workers. Starting work requires a current
+            // submission. MCP checks the same guard at its own RPC boundary.
+            if !matches!(name, "wait_agent" | "list_agents" | "close_agent")
+                && let Some(guard) = &self.agents.guard
+            {
+                guard.check()?;
+            }
+            self.agents.call(name, args).await
+        } else {
+            RemoteTools::call(self.remote, name, args).await
+        }
+    }
+}
+
 async fn run(
     thread: &mut Thread,
     model: &ModelClient,
-    remote: &mut Mcp,
+    tools: &mut ChildTools<'_>,
     turn: &str,
     message: String,
 ) -> Result<String> {
@@ -559,7 +685,7 @@ async fn run(
     let started = crate::millis() / 1000;
     let running = thread
         .core
-        .stage_turn(turn, model, remote, vec![message], tx);
+        .stage_turn(turn, model, tools, vec![message], tx);
     // The parent receives only the final answer. Keep draining intermediate
     // events so the child cannot stall a streaming turn on a full channel.
     let (staged, ()) = tokio::join!(running, async { while rx.recv().await.is_some() {} });
@@ -577,6 +703,71 @@ async fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn parked_child_can_collect_results_but_cannot_submit_more_work() -> Result<()> {
+        use crate::storage::tests::{completed, messages, with_store};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        with_store(|store, root| {
+            runtime.block_on(async {
+                store.create(root)?;
+                let guard = Guard::Ordinary(store.clone(), root, 0);
+                let provider = Provider {
+                    http: reqwest::Client::new(),
+                    account: None,
+                    model: "fixture".into(),
+                };
+                let id = ThreadId::new();
+                let thread =
+                    Thread::child(id, None, Snapshot::default(), "fixture", Hooks::default());
+                let mut agents =
+                    Agents::at_depth(&provider, &thread, "fixture", Some(guard), &Mcp::empty(), 1);
+                agents.enabled = true;
+                let target = ThreadId::new().to_string();
+                let (queue, _jobs) = mpsc::channel(1);
+                let (epoch, _cancel) = watch::channel(0);
+                let latest = Uuid::new_v4();
+                let (_report, progress) =
+                    watch::channel((latest, AgentStatus::Completed(Some("done".into()))));
+                agents.children.insert(
+                    target.clone(),
+                    Child {
+                        queue,
+                        epoch,
+                        latest,
+                        progress,
+                        task: tokio::spawn(async {}),
+                    },
+                );
+                let mut tools = ChildTools {
+                    id,
+                    remote: &mut Mcp::empty(),
+                    agents,
+                };
+                store.append(root, 0, &messages()?, &completed(1))?;
+                tools.before_tools()?;
+                let wait = tools
+                    .call("wait_agent", json!({"targets":[target]}))
+                    .await?;
+                assert_eq!(wait["status"][&target]["completed"], "done");
+                let send = json!({"target":target,"message":"another task"});
+                assert_eq!(
+                    tools
+                        .call("send_input", send)
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    "stale thread"
+                );
+                tools.call("close_agent", json!({"target":target})).await?;
+                assert!(tools.agents.can_checkpoint());
+                Ok(())
+            })
+        })
+    }
+
     #[tokio::test]
     async fn recovery_does_not_reset_the_child_submission_limit() -> Result<()> {
         let provider = Provider {
@@ -591,7 +782,7 @@ mod tests {
             "fixture",
             Hooks::default(),
         );
-        let mut agents = Agents::new(&provider, &thread, "fixture", None);
+        let mut agents = Agents::new(&provider, &thread, "fixture", None, &Mcp::empty());
         assert!(agents.can_checkpoint());
         assert!(agents.restore_submissions(MAX_MESSAGES + 1).is_err());
         agents.restore_submissions(MAX_MESSAGES)?;

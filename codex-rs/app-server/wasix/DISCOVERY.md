@@ -21,9 +21,16 @@ perform a model call.
   and endpoint stay deployment-wide.
 - `account/read` reports API-key presence in API-key mode. ChatGPT mode still
   uses the [managed account](CHATGPT.md).
-- `experimentalFeature/list` exposes `code_mode`, `multi_agent` and `plugins`,
-  including name filtering, pagination and compact rows. The flags apply to
-  the entire deployment. A supplied `threadId` is checked for valid syntax.
+- `experimentalFeature/list` exposes `code_mode`, `multi_agent`, `plugins` and
+  `apps`, including name filtering, pagination and compact rows. The flags
+  apply to the entire deployment. Subagents default to enabled and can be
+  disabled with `CODEX_SUBAGENTS=0`. The plugins flag tracks the extension
+  mount. A supplied `threadId` is checked for valid syntax.
+- `permissionProfile/list` returns the fixed `:read-only` profile. Remote
+  tools run with their own permissions.
+- `app/list` and `app/installed` return empty catalogs because hosted
+  ChatGPT connectors are unavailable. Use `mcpServerStatus/list` for remote
+  servers and `plugin/installed` for mounted plugins.
 - `config/read` exposes a limited set of effective defaults. Use
   `includeLayers: true` for precedence and versions or `excludeOrigins: true`
   to skip origin metadata. There are no project layers, so `cwd` has no

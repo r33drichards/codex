@@ -24,7 +24,7 @@ def concurrent(url, server):
     with session(url) as c:
         first = start(c)
         second = start(c)
-        assert c.rpc("thread/resume", {"threadId": first}) == -32600
+        assert c.rpc("thread/resume", {"threadId": first}, "ThreadResumeResponse")["thread"]["id"] == first
         page = c.rpc("thread/loaded/list", {"limit": 1}, "ThreadLoadedListResponse")
         tail = c.rpc("thread/loaded/list", {"cursor": page["nextCursor"]}, "ThreadLoadedListResponse")
         assert page["data"] + tail["data"] == sorted([first, second])

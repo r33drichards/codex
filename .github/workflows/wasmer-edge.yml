@@ -61,7 +61,7 @@ jobs:
           WASM=target/codex-mcp.webc python test_heartbeat.py
           WASM=target/codex-mcp.webc python test_persistent.py
           WASM=target/codex-mcp.webc python test_recovery.py
-      - name: Verify QuickJS, Code Mode, MCP events, compaction, subagents, skills and media
+      - name: Verify sessions, queues, discovery, agents, tools and media
         working-directory: codex-rs/app-server/wasix
         env:
           WASM: target/codex-mcp.webc
@@ -74,6 +74,8 @@ jobs:
           python test_agents.py
           python test_workflows.py
           python test_multiplex.py
+          python test_sessions.py
+          python test_queue.py
           python test_history.py
           python test_discovery.py
           python test_elicitation.py

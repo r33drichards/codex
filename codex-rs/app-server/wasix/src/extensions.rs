@@ -3,6 +3,7 @@
 mod registry;
 pub(crate) mod scripts;
 pub use registry::{changes_catalog, plugin_config, set_plugins_enabled};
+pub use scripts::script_digest;
 #[path = "../../../skills/src/parser.rs"]
 mod parser;
 
@@ -19,11 +20,13 @@ use std::{
 
 const MAX_FILE: usize = 64 * 1024;
 const MAX_SKILLS: usize = 64;
+pub const DEFAULT_DIR: &str = "/extensions";
 const MARKET: &str = "wasix";
 pub const TOOL: &str = "load_skill";
 
 #[derive(Default)]
 struct Catalog {
+    mount: Option<PathBuf>,
     skills: BTreeMap<String, Skill>,
     plugins: BTreeMap<String, Value>,
     bundles: BTreeMap<String, Bundle>,
@@ -124,10 +127,18 @@ pub fn active_manifests() -> Vec<(PathBuf, Arc<Value>)> {
 }
 
 pub fn init() -> Result<()> {
-    let mut catalog = match env::var_os("CODEX_EXTENSIONS_DIR") {
-        Some(root) => Catalog::load(Path::new(&root))
-            .map_err(|_| anyhow::anyhow!("invalid CODEX_EXTENSIONS_DIR or extension package"))?,
-        None => Catalog::default(),
+    let configured = env::var_os("CODEX_EXTENSIONS_DIR");
+    let root = configured
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(Path::new(DEFAULT_DIR));
+    // Only the conventional mount is optional. A bad explicit override must
+    // never silently load another directory's scripts or plugins.
+    let mut catalog = if configured.is_none() && !directory(root)? {
+        Catalog::default()
+    } else {
+        Catalog::load(root)
+            .map_err(|_| anyhow::anyhow!("invalid CODEX_EXTENSIONS_DIR or extension package"))?
     };
     catalog.apply(registry::Settings::load()?);
     catalog.validate_servers()?;
@@ -136,6 +147,10 @@ pub fn init() -> Result<()> {
         "catalog already initialized"
     );
     Ok(())
+}
+
+pub fn mounted() -> bool {
+    catalog().is_ok_and(|c| c.mount.is_some())
 }
 
 fn directory(path: &Path) -> Result<bool> {
@@ -239,7 +254,10 @@ impl Catalog {
         for path in root.ancestors().take_while(|p| p.parent().is_some()) {
             ensure!(directory(path)?, "missing extension directory");
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            mount: Some(root.to_owned()),
+            ..Self::default()
+        };
         let skills = root.join("skills");
         if directory(&skills)? {
             catalog.add_skills(&skills, None, true)?;
