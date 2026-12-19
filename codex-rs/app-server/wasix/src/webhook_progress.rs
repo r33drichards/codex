@@ -160,23 +160,23 @@ mod tests {
 
     #[test]
     fn notices_have_fixed_destination_and_text_and_working_is_throttled() {
-        let mut progress = Progress::new("irc.test.#codex".into(), "abc").unwrap();
+        let mut progress = Progress::new("irc.test.#dev".into(), "abc").unwrap();
         let now = Instant::now();
         assert_eq!(
             progress.arguments(Notice::Started, now),
-            Some(json!({"buffer":"irc.test.#codex","arguments":"[Codex abc] started"}))
+            Some(json!({"buffer":"irc.test.#dev","arguments":"[Codex abc] started"}))
         );
         assert!(progress.arguments(Notice::Working, now).is_none());
         assert!(progress.arguments(Notice::Working, now + WORKING_INTERVAL).is_some());
         assert_eq!(
             progress.arguments(Notice::Completed, now + WORKING_INTERVAL),
-            Some(json!({"buffer":"irc.test.#codex","arguments":"[Codex abc] finished"}))
+            Some(json!({"buffer":"irc.test.#dev","arguments":"[Codex abc] finished"}))
         );
     }
 
     #[test]
     fn defaults_only_to_a_channel_pinned_by_a_weechat_route() {
-        let filter = json!({"channel_id":"irc.test.#codex"});
+        let filter = json!({"channel_id":"irc.test.#dev"});
         let filter = filter.as_object().unwrap();
         assert!(Progress::for_route("weechat", "message.created", filter, "abc").is_some());
         assert!(Progress::for_route("whatsapp", "message.created", filter, "abc").is_none());
@@ -188,7 +188,7 @@ mod tests {
         for buffer in ["irc.test.person", "irc.test.#", "irc.test.#one,#two", "irc.test.#one\n#two"] {
             assert!(Progress::new(buffer.into(), "abc").is_none());
         }
-        assert!(Progress::new("irc.test.#codex".into(), "/quit").is_none());
+        assert!(Progress::new("irc.test.#dev".into(), "/quit").is_none());
     }
 
     #[test]

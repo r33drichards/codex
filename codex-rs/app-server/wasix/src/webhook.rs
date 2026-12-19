@@ -147,6 +147,44 @@ fn parse_trust(value: Option<&str>) -> Result<bool> {
     }
 }
 
+/// Operator filter: keys are ANDed; a scalar value must match exactly,
+/// an array value matches any one of its entries (so several operator
+/// identities, e.g. two IRC nicks, can share one route). Values must
+/// be nonempty strings, numbers, or booleans; empty arrays, nulls,
+/// objects, and nested arrays are rejected at config time rather than
+/// silently never matching (or matching everything).
+fn parse_operator_filter(value: &Value) -> Result<Option<Map<String, Value>>> {
+    let scalar = |v: &Value| match v {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+        _ => false,
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(map) if !map.is_empty() => {
+            for value in map.values() {
+                let valid = match value {
+                    Value::Array(items) => !items.is_empty() && items.iter().all(&scalar),
+                    other => scalar(other),
+                };
+                ensure!(
+                    valid,
+                    "webhook operatorFilter values must be nonempty scalars or nonempty arrays of scalars"
+                );
+            }
+            Ok(Some(map.clone()))
+        }
+        _ => anyhow::bail!("webhook operatorFilter must be a nonempty object"),
+    }
+}
+
+fn operator_filter_matches(filter: &Map<String, Value>, data: &Map<String, Value>) -> bool {
+    filter.iter().all(|(key, value)| match value {
+        Value::Array(items) => data.get(key).is_some_and(|actual| items.contains(actual)),
+        _ => data.get(key) == Some(value),
+    })
+}
+
 fn parse_sources(raw: &str) -> Result<Vec<SourceConfig>> {
     let entries: Vec<Value> = serde_json::from_str(raw).context("invalid CODEX_EVENTS_WEBHOOKS")?;
     ensure!(
@@ -171,11 +209,7 @@ fn parse_sources(raw: &str) -> Result<Vec<SourceConfig>> {
                 enable_tools: entry["enableTools"] == true,
                 trust_operator: parse_trust(entry["trust"].as_str())?,
                 topic_instructions: entry["topicInstructions"] == true,
-                operator_filter: match &entry["operatorFilter"] {
-                    Value::Null => None,
-                    Value::Object(map) if !map.is_empty() => Some(map.clone()),
-                    _ => anyhow::bail!("webhook operatorFilter must be a nonempty object"),
-                },
+                operator_filter: parse_operator_filter(&entry["operatorFilter"])?,
             })
         })
         .collect()
@@ -201,12 +235,9 @@ fn legacy_source() -> Result<Option<SourceConfig>> {
         trust_operator: parse_trust(env::var("CODEX_EVENTS_WEBHOOK_TRUST").ok().as_deref())?,
         topic_instructions: env::var("CODEX_EVENTS_WEBHOOK_TOPIC_INSTRUCTIONS").as_deref() == Ok("1"),
         operator_filter: match env::var("CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER") {
-            Ok(raw) => {
-                let map: Map<String, Value> =
-                    serde_json::from_str(&raw).context("invalid webhook operator filter")?;
-                ensure!(!map.is_empty(), "webhook operator filter must be nonempty");
-                Some(map)
-            }
+            Ok(raw) => parse_operator_filter(
+                &serde_json::from_str(&raw).context("invalid webhook operator filter")?,
+            )?,
             Err(_) => None,
         },
     }))
@@ -379,11 +410,11 @@ impl Receiver {
     /// Per-sender trust split: with an operator filter, only matching
     /// senders get operator framing; others wake as untrusted. Without
     /// one, the source-wide trust setting applies to every event.
+    /// Channel topic instructions never affect this: trust comes only
+    /// from operator configuration, not from channel-controlled text.
     fn trust_for(&self, data: &Map<String, Value>) -> bool {
         match &self.operator_filter {
-            Some(filter) => filter
-                .iter()
-                .all(|(key, value)| data.get(key) == Some(value)),
+            Some(filter) => operator_filter_matches(filter, data),
             None => self.trust_operator,
         }
     }
@@ -986,7 +1017,7 @@ mod tests {
     #[test]
     fn parses_multiple_webhook_sources() {
         let sources = parse_sources(
-            r#"[{"secret":"whsec_x","name":"message.created","source":"irc","filter":{"channel_id":"irc.docker.#codex"},"dedupeField":"message_id","thread":"t1","enableTools":true,"trust":"operator"},{"secret":"whsec_y","name":"message.created","source":"whatsapp","thread":"t2"}]"#,
+            r#"[{"secret":"whsec_x","name":"message.created","source":"irc","filter":{"channel_id":"irc.example.#dev"},"dedupeField":"message_id","thread":"t1","enableTools":true,"trust":"operator"},{"secret":"whsec_y","name":"message.created","source":"whatsapp","thread":"t2"}]"#,
         )
         .unwrap();
         assert_eq!(sources.len(), 2);
@@ -997,6 +1028,62 @@ mod tests {
             parse_sources(r#"[{"secret":"s","name":"n","thread":"t","trust":"root"}]"#).is_err()
         );
         assert!(parse_sources("[]").is_err());
+    }
+
+#[test]
+    fn operator_filter_array_matches_any_operator_identity() {
+        // Several operator nicks on one route: array is any-of, keys
+        // stay ANDed, scalar filters keep their exact-match meaning.
+        let filter = parse_operator_filter(&json!({"nick": ["alice", "bob"]}))
+            .unwrap()
+            .unwrap();
+        for (nick, expected) in [("alice", true), ("bob", true), ("mallory", false)] {
+            let data = json!({"nick": nick}).as_object().unwrap().clone();
+            assert_eq!(operator_filter_matches(&filter, &data), expected, "{nick}");
+        }
+        let data = json!({"channel_id": "irc.example.#dev"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(!operator_filter_matches(&filter, &data));
+        let both = parse_operator_filter(
+            &json!({"nick": ["alice", "bob"], "channel_id": "irc.example.#dev"}),
+        )
+        .unwrap()
+        .unwrap();
+        let wrong_channel = json!({"nick": "alice", "channel_id": "irc.example.#ops"})
+            .as_object().unwrap().clone();
+        assert!(!operator_filter_matches(&both, &wrong_channel));
+        let scalar = parse_operator_filter(&json!({"nick": "alice"}))
+            .unwrap()
+            .unwrap();
+        let alice = json!({"nick": "alice"}).as_object().unwrap().clone();
+        let bob = json!({"nick": "bob"}).as_object().unwrap().clone();
+        assert!(operator_filter_matches(&scalar, &alice));
+        assert!(!operator_filter_matches(&scalar, &bob));
+        assert!(parse_operator_filter(&Value::Null).unwrap().is_none());
+        for invalid in [
+            json!({}),
+            json!({"nick": []}),
+            json!({"nick": ["alice", ""]}),
+            json!({"nick": [["alice"]]}),
+            json!({"nick": null}),
+            json!({"nick": {"any": "alice"}}),
+            json!(["alice"]),
+        ] {
+            assert!(parse_operator_filter(&invalid).is_err(), "{invalid}");
+        }
+        // The multi-source config path accepts the array form too.
+        let sources = parse_sources(
+            r#"[{"secret":"s","name":"message.created","source":"weechat","thread":"t","filter":{"channel_id":"irc.example.#dev"},"topicInstructions":true,"operatorFilter":{"nick":["alice","bob"]}}]"#,
+        )
+        .unwrap();
+        assert!(sources[0].topic_instructions);
+        let data = json!({"nick": "bob"}).as_object().unwrap().clone();
+        assert!(operator_filter_matches(
+            sources[0].operator_filter.as_ref().unwrap(),
+            &data
+        ));
     }
 
     #[test]
