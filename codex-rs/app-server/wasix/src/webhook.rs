@@ -310,6 +310,19 @@ fn sweep_decision(stopped: bool, committed: bool, spawns: u32) -> SweepDecision 
     }
 }
 
+// A stop received on any replica uses the shared journal, not that
+// replica's task list. Never cancel other deliveries from this route.
+fn stop_active_delivery(store: &Store, thread_id: ThreadId, scope: &str, delivery: &str) -> Result<()> {
+    let thread = thread_id.to_string();
+    let target = match crate::recovery::active_turn(store, thread_id)? {
+        Some(id) if store.read_webhook_job(&id)?.is_some_and(|job| {
+            job["scope"] == scope && job["threadId"] == thread.as_str() && job["trust"] == true
+        }) => Some(id),
+        _ => None,
+    };
+    webhook_control::stop_delivery(store, delivery, target.as_deref(), &[])
+}
+
 impl Receiver {
     /// Per-sender trust split: with an operator filter, only matching
     /// senders get operator framing; others wake as untrusted. Without
@@ -372,17 +385,7 @@ impl Receiver {
         if self.controls_allowed(trust)
             && data.get("text").and_then(Value::as_str).is_some_and(webhook_control::is_stop)
         {
-            let status = match self.stop_target(&scope).and_then(|target| {
-                // No live turn: ,stop tombstones this scope's persisted
-                // queued jobs (e.g. a crash-looping replay with no worker).
-                let queued: Vec<String> = if target.is_none() {
-                    self.store.webhook_jobs().into_iter()
-                        .filter(|(_, bytes)| serde_json::from_slice::<Value>(bytes)
-                            .is_ok_and(|job| job["scope"] == scope.as_str()))
-                        .map(|(turn, _)| turn).collect()
-                } else { Vec::new() };
-                webhook_control::stop_delivery(&self.store, &turn, target.as_deref(), &queued)
-            }) {
+            let status = match stop_active_delivery(&self.store, self.thread_id, &scope, &turn) {
                 Ok(()) => StatusCode::NO_CONTENT,
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -455,17 +458,6 @@ impl Receiver {
     fn controls_allowed(&self, trust: bool) -> bool {
         trust && self.operator_filter.is_some()
             && Progress::for_route(&self.source, &self.name, &self.filter, "000000000000").is_some()
-    }
-
-    fn stop_target(&self, scope: &str) -> Result<Option<String>> {
-        let Some(target) = crate::recovery::active_turn(&self.store, self.thread_id)? else {
-            return Ok(None);
-        };
-        let thread = self.thread_id.to_string();
-        Ok(self.store.read_webhook_job(&target)?.and_then(|job| {
-            (job["scope"] == scope && job["threadId"] == thread.as_str() && job["trust"] == true)
-                .then_some(target)
-        }))
     }
 
     fn follow_ups(
@@ -792,6 +784,49 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_worker_stop_keeps_queued_follow_up_and_duplicate_cannot_stop_it() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let peer = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            let mut journal = Journal::open(store, id)?;
+            let scope = "irc-test";
+            let a = turn_id(scope, "a");
+            let b = turn_id(scope, "b");
+            let payload = json!({"scope":scope,"threadId":id.to_string(),"trust":true});
+            let bytes = serde_json::to_vec(&payload)?;
+            store.save_webhook_job(&a, &bytes)?;
+            store.save_webhook_job(&b, &bytes)?;
+            let mut owner = Entry {
+                admission_only: true,
+                turn_id: a.clone(),
+                revision: 0,
+                phase: Phase::Running,
+                lease_until: chrono::Utc::now().timestamp() + 60,
+                attempts: 0,
+            };
+            stop_active_delivery(&peer, id, scope, "idle-stop")?;
+            assert!(!webhook_control::stopped(store, &a));
+            assert!(!webhook_control::stopped(store, &b));
+            journal.write(owner.clone(), Some(b"{}"))?;
+            stop_active_delivery(&peer, id, scope, "idle-stop")?;
+            assert!(!webhook_control::stopped(store, &a));
+
+            stop_active_delivery(&peer, id, scope, "stop-1")?;
+            assert!(webhook_control::stopped(store, &a));
+            assert!(!webhook_control::stopped(store, &b));
+            assert!(store.read_webhook_job(&b)?.is_some());
+
+            owner.turn_id = b.clone();
+            journal.write(owner, Some(b"{}"))?;
+            stop_active_delivery(&peer, id, scope, "stop-1")?;
+            assert!(!webhook_control::stopped(store, &b));
+            assert!(store.read_webhook_job(&b)?.is_some());
+            Ok(())
+        })
+    }
 
     #[test]
     fn authentication_binds_id_timestamp_and_original_bytes() {

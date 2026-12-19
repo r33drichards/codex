@@ -404,9 +404,9 @@ or new flag is needed. The follow-up remains a durable job until the current
 turn commits its receipt. If it isn't admitted, it can run as a separate turn.
 An exact `,stop` (optionally prefixed by the bot's IRC mention) targets the
 active IRC turn from any worker with the same volume. HTTP 204 acknowledges
-delivery, not cancellation. With no live turn it tombstones the scope's
-persisted queued jobs, so a crash-looping replay can be stopped too.
-Stop cannot undo tool effects already sent.
+delivery, not cancellation. With no active IRC turn, stop has no effect.
+Queued messages stay eligible, and crash-looping jobs are handled by the
+separate dead-letter limit. Stop cannot undo tool effects already sent.
 The bridge must deliver these messages.
 
 Durable interactive, webhook and scheduled turns use one per-thread
