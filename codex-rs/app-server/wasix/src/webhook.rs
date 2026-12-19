@@ -9,6 +9,7 @@
 //! remains the receipt; the persisted job lets a sweep replay a turn
 //! whose worker died after the ack.
 use crate::{events, mcp::Mcp, millis, model::Provider, storage::Store, thread::Thread};
+use crate::webhook_progress::{Notice, Progress};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -435,6 +436,16 @@ impl Receiver {
                 })
             };
             let _active = receiver.active.lock().await;
+            let progress = if trust {
+                Progress::configured(&receiver.source, &receiver.thread_id.to_string(), &hash)
+                    .map(|progress| {
+                        let (done, terminal) = tokio::sync::oneshot::channel();
+                        tokio::spawn(progress.run(receiver.provider.http.clone(), terminal));
+                        done
+                    })
+            } else {
+                None
+            };
             let mut attempt = 0;
             let outcome = loop {
                 attempt += 1;
@@ -454,6 +465,14 @@ impl Receiver {
             heartbeat.abort();
             receiver.store.delete_webhook_job(&turn);
             receiver.store.release_webhook_claim(&turn);
+            if let Some(progress) = progress {
+                let notice = if outcome.is_ok() {
+                    Notice::Completed
+                } else {
+                    Notice::Failed
+                };
+                let _ = progress.send(notice);
+            }
             match outcome {
                 Ok(()) => println!(
                     "webhook turn-completed source={} receipt={hash}",
