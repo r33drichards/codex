@@ -14,7 +14,7 @@ use std::{
 };
 
 static PICKER: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/picker.json")))
+    serde_json::from_str(include_str!(concat!(std::env!("OUT_DIR"), "/picker.json")))
         .expect("invalid bundled picker")
 });
 const EFFORT: &str = "model_reasoning_effort";
