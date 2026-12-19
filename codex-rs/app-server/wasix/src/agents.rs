@@ -28,6 +28,8 @@ pub(crate) struct Parked(Arc<std::sync::Mutex<Option<(BTreeMap<String, Child>, A
 
 pub struct Agents {
     parent: Option<(Store, ThreadId, Parked)>,
+    /// Muse: children inherit the parent thread's effective model.
+    parent_model: String,
     enabled: bool,
     provider: Provider,
     hooks: Hooks,
@@ -39,7 +41,7 @@ pub struct Agents {
 }
 
 impl Agents {
-    pub fn new(provider: &Provider, thread: &Thread, guard: Option<Guard>) -> Self {
+    pub fn new(provider: &Provider, thread: &Thread, model: &str, guard: Option<Guard>) -> Self {
         let parent = thread
             .store
             .clone()
@@ -50,6 +52,7 @@ impl Agents {
             .and_then(|(_, _, p)| p.0.lock().unwrap_or_else(|e| e.into_inner()).take())
             .unwrap_or_default();
         Self {
+            parent_model: model.to_owned(),
             enabled: env::var("CODEX_SUBAGENTS").as_deref() == Ok("1"),
             provider: provider.clone(),
             hooks: thread.core.hooks.clone(),
@@ -179,6 +182,7 @@ impl Agents {
                         self.changed.clone(),
                         self.store()?,
                         true,
+                        &self.parent_model,
                     )
                     .await?;
                     self.children.insert(target.clone(), child);
@@ -197,6 +201,7 @@ impl Agents {
                     self.changed.clone(),
                     self.store()?,
                     false,
+                    &self.parent_model,
                 )
                 .await?;
                 child.submit(message, false, self.guard.clone())?;
@@ -403,20 +408,32 @@ impl Child {
         changed: Arc<Notify>,
         store: Option<Store>,
         resume: bool,
+        parent_model: &str,
     ) -> Result<Self> {
         let slot = SLOTS.try_acquire()?;
-        let model = provider.client().await?;
         let client = provider.http.clone();
         let (queue, mut jobs) = mpsc::channel::<Submission>(MAX_MESSAGES);
         let (epoch, mut cancel) = watch::channel(0);
+        // Muse: a spawned child inherits the parent's effective
+        // model (recorded in its header); a resumed child keeps its
+        // own committed selection, falling back to the parent's.
         let snapshot = if resume {
             store.as_ref().context("missing volume")?.load(id)?
         } else {
             if let Some(s) = &store {
-                s.create_with_effort(id, None)?;
+                s.create_with_settings(id, None, Some(parent_model.to_owned()))?;
             }
-            Snapshot::default()
+            Snapshot {
+                model: Some(parent_model.to_owned()),
+                ..Snapshot::default()
+            }
         };
+        let selected = snapshot
+            .model
+            .clone()
+            .unwrap_or_else(|| parent_model.to_owned());
+        let model = provider.client_for(&selected).await?;
+        let default_model = provider.model.clone();
         let initial = if resume {
             snapshot
                 .turns
@@ -434,7 +451,8 @@ impl Child {
             let _slot = slot;
             let session = hooks.lifecycle.session(id, &model.model);
             if session.start(resume).await.is_ok() {
-                let mut thread = Thread::child(id, store, snapshot, hooks.clone());
+                let mut thread =
+                    Thread::child(id, store, snapshot, &default_model, hooks.clone());
                 let mut remote = None;
                 while let Some(job) = jobs.recv().await {
                     if job.epoch != *cancel.borrow_and_update() {
@@ -566,8 +584,14 @@ mod tests {
             account: None,
             model: "fixture".into(),
         };
-        let thread = Thread::child(ThreadId::new(), None, Snapshot::default(), Hooks::default());
-        let mut agents = Agents::new(&provider, &thread, None);
+        let thread = Thread::child(
+            ThreadId::new(),
+            None,
+            Snapshot::default(),
+            "fixture",
+            Hooks::default(),
+        );
+        let mut agents = Agents::new(&provider, &thread, "fixture", None);
         assert!(agents.can_checkpoint());
         assert!(agents.restore_submissions(MAX_MESSAGES + 1).is_err());
         agents.restore_submissions(MAX_MESSAGES)?;

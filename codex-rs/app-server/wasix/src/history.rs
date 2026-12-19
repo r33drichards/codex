@@ -53,6 +53,7 @@ pub async fn request(
         let snapshot = Snapshot {
             created_at: Some(t.opened_at),
             effort: t.effort,
+            model: Some(t.effective_model().to_owned()),
             ..Default::default()
         };
         return Ok(json!({"thread":metadata(id,&snapshot,true)}));

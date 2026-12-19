@@ -37,6 +37,10 @@ pub struct Thread {
     pub core: CodexThread,
     pub(crate) opened_at: u64,
     pub(crate) effort: Option<Effort>,
+    /// Per-thread model override (Muse, settings v2); `None` selects
+    /// the deployment default in `default_model`.
+    pub(crate) model: Option<String>,
+    pub(crate) default_model: String,
     pub(crate) settings_generation: u64,
     pub(crate) pending_generation: u64,
     pub(crate) children: crate::agents::Parked,
@@ -117,6 +121,27 @@ pub fn configured_hooks(trace: bool) -> Hooks {
 }
 
 impl Thread {
+    pub(crate) fn effective_model(&self) -> &str {
+        self.model.as_deref().unwrap_or(&self.default_model)
+    }
+
+    /// Apply a settings patch in memory: present fields replace the
+    /// current selection, explicit resets resolve to configured
+    /// defaults, omitted fields are unchanged.
+    pub(crate) fn apply_patch(&mut self, patch: &crate::settings::Patch) -> Result<()> {
+        match &patch.model {
+            None => {}
+            Some(None) => self.model = None,
+            Some(Some(model)) => self.model = Some(model.clone()),
+        }
+        match patch.effort {
+            None => {}
+            Some(None) => self.effort = Effort::configured()?,
+            Some(Some(effort)) => self.effort = Some(effort),
+        }
+        Ok(())
+    }
+
     pub(crate) fn store(&self) -> Option<&Store> {
         self.store.as_ref()
     }
@@ -165,9 +190,11 @@ impl Thread {
         resume: bool,
         params: &Value,
         storage: Option<&Store>,
-        model: &str,
+        provider: &crate::model::Provider,
         hooks: Hooks,
     ) -> Result<(Self, Value)> {
+        let model = provider.model.as_str();
+        let available = provider.available_models();
         let default_effort = Effort::configured()?;
         let approval = if std::env::var("CODEX_MCP_APPROVALS").as_deref() == Ok("1") {
             "on-request"
@@ -182,7 +209,13 @@ impl Thread {
                 fields.iter().all(|(k, v)| v.is_null()
                     || matches!(k.as_str(), "threadId" | "excludeTurns")
                     || match k.as_str() {
-                        "model" => v == model,
+                        // Muse: an available model is accepted but
+                        // ignored on resume; the committed selection plus
+                        // pending overlay stays the source of truth.
+                        // Unknown models are rejected.
+                        "model" => v
+                            .as_str()
+                            .is_some_and(|m| available.iter().any(|a| a == m)),
                         "modelProvider" => v == "openai",
                         "cwd" => v == "/",
                         "approvalPolicy" => v == approval,
@@ -207,13 +240,26 @@ impl Thread {
         } else {
             let id = ThreadId::new();
             let effort = requested_effort(params)?.or(default_effort);
+            // Muse: thread/start may select an available model; it is
+            // stored in the header so empty durable threads keep it.
+            let selected = match &params["model"] {
+                Value::Null => None,
+                value => {
+                    let selected = value.as_str().context("model must be a string")?;
+                    ensure!(
+                        available.iter().any(|a| a == selected),
+                        "model not available"
+                    );
+                    Some(selected.to_owned())
+                }
+            };
             ensure!(
                 params["ephemeral"].is_null() || params["ephemeral"].is_boolean(),
                 "invalid ephemeral"
             );
             let store = storage.filter(|_| params["ephemeral"] != true);
             if let Some(store) = store {
-                store.create_with_effort(id, effort)?;
+                store.create_with_settings(id, effort, selected.clone())?;
             }
             (
                 id,
@@ -221,30 +267,46 @@ impl Thread {
                 Snapshot {
                     created_at: Some(millis() / 1000),
                     effort,
+                    model: selected,
                     ..Snapshot::default()
                 },
             )
         };
-        hooks.lifecycle.session(id, model).start(resume).await?;
-        let mut metadata = crate::management::metadata(id, &snapshot, store.is_none());
-        let mut heads = crate::history::heads(id, &snapshot);
-        metadata["model"] = json!(model);
-        if params["excludeTurns"] != true {
-            metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
-        }
         let mut effort = snapshot.effort.or(default_effort);
+        let mut selected_model = snapshot.model.clone();
         let mut pending_generation = snapshot.settings_generation;
         if resume
             && let Some(store) = store
             && let Some((generation, pending)) =
                 store.pending_settings(id, snapshot.settings_generation)?
         {
-            effort = Some(pending);
+            match pending.model {
+                None => {}
+                Some(None) => selected_model = None,
+                Some(Some(selected)) => selected_model = Some(selected),
+            }
+            match pending.effort {
+                None => {}
+                Some(None) => effort = default_effort,
+                Some(Some(selected)) => effort = Some(selected),
+            }
             pending_generation = generation;
+        }
+        let effective_model = selected_model.as_deref().unwrap_or(model).to_owned();
+        hooks
+            .lifecycle
+            .session(id, &effective_model)
+            .start(resume)
+            .await?;
+        let mut metadata = crate::management::metadata(id, &snapshot, store.is_none());
+        let mut heads = crate::history::heads(id, &snapshot);
+        metadata["model"] = json!(effective_model);
+        if params["excludeTurns"] != true {
+            metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
         }
         let mut reply = json!({
             "thread":metadata,
-            "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":approval,
+            "model":effective_model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":approval,
             "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
         });
         if resume {
@@ -262,6 +324,8 @@ impl Thread {
                 core,
                 opened_at: snapshot.created_at.unwrap_or_else(|| millis() / 1000),
                 effort,
+                model: selected_model,
+                default_model: model.to_owned(),
                 settings_generation: snapshot.settings_generation,
                 pending_generation,
                 children: Default::default(),
@@ -275,11 +339,19 @@ impl Thread {
         ))
     }
 
-    pub fn child(id: ThreadId, store: Option<Store>, snapshot: Snapshot, hooks: Hooks) -> Self {
+    pub fn child(
+        id: ThreadId,
+        store: Option<Store>,
+        snapshot: Snapshot,
+        default_model: &str,
+        hooks: Hooks,
+    ) -> Self {
         let mut thread = Self {
             opened_at: millis() / 1000,
             core: CodexThread::new(id, vec![], hooks),
             effort: None,
+            model: None,
+            default_model: default_model.to_owned(),
             settings_generation: 0,
             pending_generation: 0,
             restored_code_mode: None,
@@ -299,13 +371,14 @@ impl Thread {
         self.core
             .set_operator_instructions(crate::plugin_hooks::instructions());
         self.effort = s.effort.or_else(|| Effort::configured().ok().flatten());
+        self.model = s.model;
         self.settings_generation = s.settings_generation;
         self.pending_generation = s.settings_generation;
         if let Some(store) = &self.store
             && let Ok(Some((generation, pending))) =
                 store.pending_settings(self.core.id, s.settings_generation)
+            && self.apply_patch(&pending).is_ok()
         {
-            self.effort = Some(pending);
             self.pending_generation = generation;
         }
         self.restored_code_mode = None;
@@ -316,14 +389,14 @@ impl Thread {
 
     /// Pick up a pending-settings overlay published while this thread
     /// was loaded (idle update from another connection). Explicit
-    /// turn/start effort still wins at admission in main.
+    /// turn/start model/effort still wins at admission in main.
     pub(crate) fn refresh_pending_settings(&mut self) {
         if let Some(store) = &self.store
             && let Ok(Some((generation, pending))) =
                 store.pending_settings(self.core.id, self.settings_generation)
             && generation > self.pending_generation
+            && self.apply_patch(&pending).is_ok()
         {
-            self.effort = Some(pending);
             self.pending_generation = generation;
         }
     }
@@ -361,6 +434,10 @@ impl Thread {
             let snapshot = next.clone();
             let store = store.clone();
             let effort = self.effort;
+            // Muse: commit the effective model explicitly (a reset
+            // therefore records the configured default string).
+            let model = Some(self.effective_model().to_owned())
+                .filter(|model| !model.is_empty());
             let settings_generation = self.pending_generation;
             let revision = self.revision;
             let offset = self.core.history_len();
@@ -397,6 +474,7 @@ impl Thread {
                                 snapshot.as_deref(),
                                 effort,
                                 settings_generation,
+                                model.clone(),
                             )
                         });
                     Box::pin(async move {
@@ -418,8 +496,8 @@ impl Thread {
         if let Some(store) = &self.store
             && let Ok(Some((generation, pending))) =
                 store.pending_settings(self.core.id, self.settings_generation)
+            && self.apply_patch(&pending).is_ok()
         {
-            self.effort = Some(pending);
             self.pending_generation = generation;
         }
         if let Some(next) = next {
@@ -462,6 +540,8 @@ mod tests {
             opened_at: millis() / 1000,
             core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
             effort: None,
+            model: None,
+            default_model: "m".into(),
             settings_generation: 0,
             pending_generation: 0,
             store: None,
@@ -492,5 +572,35 @@ mod tests {
         assert!(next.changed().is_none());
         next.stage(json!({}));
         assert_eq!(next.changed().as_deref(), Some(&json!({})));
+    }
+
+    #[test]
+    fn apply_patch_resets_fields_independently() -> Result<()> {
+        let mut thread = Thread::child(
+            ThreadId::new(),
+            None,
+            Snapshot {
+                effort: Some(Effort::High),
+                model: Some("other".into()),
+                ..Snapshot::default()
+            },
+            "m",
+            Hooks::default(),
+        );
+        assert_eq!(thread.effective_model(), "other");
+        // Model reset leaves effort; effort reset leaves model.
+        thread.apply_patch(&crate::settings::Patch {
+            model: Some(None),
+            effort: None,
+        })?;
+        assert_eq!(thread.effective_model(), "m");
+        assert_eq!(thread.effort, Some(Effort::High));
+        thread.apply_patch(&crate::settings::Patch {
+            model: Some(Some("other".into())),
+            effort: Some(None),
+        })?;
+        assert_eq!(thread.effective_model(), "other");
+        assert_eq!(thread.effort, Effort::configured()?);
+        Ok(())
     }
 }

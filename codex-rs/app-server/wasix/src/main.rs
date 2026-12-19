@@ -295,7 +295,11 @@ async fn serve_requests(
                             .await?;
                         return Ok(());
                     }
-                    if let Ok(model) = provider.client().await {
+                    // Muse: event turns use the thread's effective
+                    // model after picking up any pending settings.
+                    active.refresh_pending_settings();
+                    let selected = active.effective_model().to_owned();
+                    if let Ok(model) = provider.client_for(&selected).await {
                         turn::run(&mut ws, active, &model, m, provider, turn::Trigger::Event(item), &broker).await?;
                     }
                 }
@@ -354,15 +358,32 @@ async fn serve_requests(
             send(&mut ws, error(id, -32600, "Initialize first")).await?;
             continue;
         };
-        if method == "thread/settings/update" {
+        // Muse (settings v2): a loaded thread's update routes to its
+        // worker below (ephemeral in-memory, durable overlay + refresh;
+        // mid-turn the turn loop reads it from the same inbox). Only an
+        // unloaded thread is handled durably here.
+        if method == "thread/settings/update"
+            && worker.is_none()
+            && !hub.contains(&params["threadId"])
+        {
             let Some(store) = storage.cloned() else {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
                 continue;
             };
             let p = params.clone();
             let model = provider.model.clone();
-            match tokio::task::spawn_blocking(move || settings::update(&store, &p, &model)).await? {
-                Ok(reply) => send(&mut ws, json!({"id":id,"result":reply})).await?,
+            let available = provider.available_models();
+            match tokio::task::spawn_blocking(move || {
+                settings::update(&store, &p, &model, &available)
+            })
+            .await?
+            {
+                Ok((reply, notice)) => {
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if let Some(notice) = notice {
+                        hub.notice(&mut ws, notice).await?;
+                    }
+                }
                 Err(_) => {
                     send(&mut ws, error(id, -32602, "Invalid or unsupported thread settings")).await?
                 }
@@ -387,6 +408,76 @@ async fn serve_requests(
                 .await?;
                 continue;
             }
+        }
+        if method == "thread/settings/update" {
+            // Worker path (loaded thread), or a stray request on the
+            // control loop for a thread the hub no longer contains.
+            // Replies and notifications go through the hub, which
+            // honors notification opt-outs.
+            let available = provider.available_models();
+            let outcome = match settings::parse(params, &available) {
+                Err(_) => Err(()),
+                Ok((target, patch))
+                    if thread.as_ref().is_some_and(|t| t.core.id == target) =>
+                {
+                    let active = thread.as_mut().unwrap();
+                    if patch.is_empty() {
+                        Ok((json!({}), None))
+                    } else if let Some(store) = active.store().cloned() {
+                        let p = params.clone();
+                        let model = provider.model.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            settings::update(&store, &p, &model, &available)
+                        })
+                        .await?;
+                        if result.is_ok() {
+                            active.refresh_pending_settings();
+                        }
+                        result.map_err(|_| ())
+                    } else if active.apply_patch(&patch).is_ok() {
+                        Ok((
+                            json!({}),
+                            Some(settings::notification(
+                                target,
+                                active.effective_model(),
+                                active.effort,
+                            )),
+                        ))
+                    } else {
+                        Err(())
+                    }
+                }
+                Ok(_) => match storage.cloned() {
+                    // Not the active thread: durable update if a store
+                    // exists, otherwise the ephemeral ID is unknown.
+                    Some(store) => {
+                        let p = params.clone();
+                        let model = provider.model.clone();
+                        tokio::task::spawn_blocking(move || {
+                            settings::update(&store, &p, &model, &available)
+                        })
+                        .await?
+                        .map_err(|_| ())
+                    }
+                    None => Err(()),
+                },
+            };
+            match outcome {
+                Ok((reply, notice)) => {
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if let Some(notice) = notice {
+                        hub.notice(&mut ws, notice).await?;
+                    }
+                }
+                Err(()) => {
+                    send(
+                        &mut ws,
+                        error(id, -32602, "Invalid or unsupported thread settings"),
+                    )
+                    .await?
+                }
+            }
+            continue;
         }
         if let Some(account) = &provider.account
             && method.starts_with("account/")
@@ -509,7 +600,7 @@ async fn serve_requests(
                         if let Some(t) = thread.take() {
                             hooks
                                 .lifecycle
-                                .session(t.core.id, &provider.model)
+                                .session(t.core.id, t.effective_model())
                                 .end()
                                 .await?;
                         }
@@ -633,7 +724,19 @@ async fn serve_requests(
                     send(&mut ws, error(id, -32602, "Invalid reasoning effort")).await?;
                     continue;
                 }
-                match thread::Thread::open(resume, params, storage, &provider.model, hooks.clone())
+                if !resume
+                    && !params["model"].is_null()
+                    && !params["model"].as_str().is_some_and(|model| {
+                        provider
+                            .available_models()
+                            .iter()
+                            .any(|available| available == model)
+                    })
+                {
+                    send(&mut ws, error(id, -32602, "Unknown model")).await?;
+                    continue;
+                }
+                match thread::Thread::open(resume, params, storage, provider, hooks.clone())
                     .await
                 {
                     Ok((opened, response)) => {
@@ -758,15 +861,6 @@ async fn serve_requests(
                 }
             }
             "turn/start" | "thread/compact/start" => {
-                let Ok(model) = provider.client().await else {
-                    let message = if provider.account.is_some() {
-                        "ChatGPT sign-in required or account unavailable"
-                    } else {
-                        "Model not configured"
-                    };
-                    send(&mut ws, error(id, -32000, message)).await?;
-                    continue;
-                };
                 let Some(active) = thread.as_mut() else {
                     continue;
                 };
@@ -799,14 +893,50 @@ async fn serve_requests(
                     .await?;
                     continue;
                 }
-                if method == "thread/compact/start" {
-                    compact::start(&mut ws, active, &model, id).await?;
-                    continue;
-                }
+                // Muse (settings v2): explicit turn/start model wins
+                // over the pending overlay and persists as the thread
+                // default on commit, like effort. Resolve the client
+                // only after refreshing pending settings; manual
+                // compaction uses the effective model too.
+                let explicit_model = if method == "turn/start" {
+                    match &params["model"] {
+                        V::Null => None,
+                        value => match value.as_str().filter(|model| {
+                            provider
+                                .available_models()
+                                .iter()
+                                .any(|available| available == model)
+                        }) {
+                            Some(model) => Some(model.to_owned()),
+                            None => {
+                                send(&mut ws, error(id, -32602, "Unknown model")).await?;
+                                continue;
+                            }
+                        },
+                    }
+                } else {
+                    None
+                };
                 let Ok(effort) = reasoning::Effort::parse(&params["effort"]) else {
                     send(&mut ws, error(id, -32602, "Invalid reasoning effort")).await?;
                     continue;
                 };
+                active.refresh_pending_settings();
+                let selected = explicit_model
+                    .unwrap_or_else(|| active.effective_model().to_owned());
+                let Ok(model) = provider.client_for(&selected).await else {
+                    let message = if provider.account.is_some() {
+                        "ChatGPT sign-in required or account unavailable"
+                    } else {
+                        "Model not configured"
+                    };
+                    send(&mut ws, error(id, -32000, message)).await?;
+                    continue;
+                };
+                if method == "thread/compact/start" {
+                    compact::start(&mut ws, active, &model, id).await?;
+                    continue;
+                }
                 let Ok(input) = input::parse(&params["input"]) else {
                     send(
                         &mut ws,
@@ -815,7 +945,6 @@ async fn serve_requests(
                     .await?;
                     continue;
                 };
-                active.refresh_pending_settings();
                 let effort = effort.or(active.effort);
                 turn::run(
                     &mut ws,

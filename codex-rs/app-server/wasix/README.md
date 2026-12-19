@@ -128,6 +128,7 @@ and choose one authentication method.
 | MCP_TOOLS | Comma-separated exact tool names. Empty allows no tools |
 | OPENAI_API_KEY | Responses API key for model turns in the default mode |
 | OPENAI_MODEL | Required model name for interactive and scheduled turns |
+| CODEX_AVAILABLE_MODELS | Optional comma-separated additional model IDs threads may select per thread (same credentials/endpoint). See [thread settings](PERSISTENT.md#select-a-model-per-thread) |
 | RESPONSES_URL | Optional full Responses API endpoint for API-key turns |
 | HTTPS_PROXY | Optional HTTPS egress proxy for MCP, OIDC and API-key requests |
 | EXTRA_CA_CERT_PEM | Optional trusted public root certificate in PEM format for MCP, OIDC and API-key requests |

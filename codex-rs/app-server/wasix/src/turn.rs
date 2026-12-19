@@ -167,6 +167,13 @@ pub async fn run(
     let interactive = matches!(&trigger, Trigger::Client { .. });
     let mut steering_count = 0;
     let settings_store = thread.store.clone();
+    // Muse (settings v2): mid-turn updates never change the running
+    // turn. Durable threads publish the overlay; ephemeral patches are
+    // stashed here and applied in memory after this turn settles.
+    let settings_thread = thread.core.id;
+    let settings_default = provider.model.clone();
+    let settings_available = provider.available_models();
+    let mut ephemeral_patch: Option<crate::settings::Patch> = None;
     let result = {
         let running = async {
             if let Some(store) = &thread.store {
@@ -175,7 +182,7 @@ pub async fn run(
             thread
                 .core
                 .set_operator_instructions(crate::plugin_hooks::instructions());
-            let mut tools = Tools::new(&remote, provider, thread, &mut run)?;
+            let mut tools = Tools::new(&remote, provider, thread, &model.model, &mut run)?;
             match trigger {
                 Trigger::Client { input, .. } => {
                     tools.select_skills(&input);
@@ -219,21 +226,71 @@ pub async fn run(
                             && req["method"] == "thread/settings/update"
                             && let Some(id) = req.get("id")
                         {
-                            // Durable ack mid-turn; running turn unchanged,
-                            // overlay applies to the next turn.
-                            let reply = match &settings_store {
-                                Some(store) => match crate::settings::update(
-                                    store,
-                                    &req["params"],
-                                    &model.model,
-                                ) {
-                                    Ok(result) => json!({"id":id,"result":result}),
-                                    Err(_) => error(id, -32602,
-                                        "Invalid or unsupported thread settings"),
+                            // Ack mid-turn; running turn unchanged, the
+                            // patch applies to the next turn. Result
+                            // first, then the notification; both travel
+                            // through the hub, which honors opt-outs.
+                            let parsed = crate::settings::parse(
+                                &req["params"],
+                                &settings_available,
+                            );
+                            let outcome = match parsed {
+                                Err(_) => Err(()),
+                                Ok((target, patch)) if target == settings_thread
+                                    && settings_store.is_none() =>
+                                {
+                                    if patch.is_empty() {
+                                        Ok((json!({}), None))
+                                    } else {
+                                        let merged = ephemeral_patch
+                                            .take()
+                                            .unwrap_or_default()
+                                            .merged(&patch);
+                                        match merged.effective(
+                                            Some(&model.model),
+                                            effort,
+                                            &settings_default,
+                                        ) {
+                                            Ok((model, effort)) => {
+                                                let notice =
+                                                    crate::settings::notification(
+                                                        target, &model, effort,
+                                                    );
+                                                ephemeral_patch = Some(merged);
+                                                Ok((json!({}), Some(notice)))
+                                            }
+                                            Err(_) => Err(()),
+                                        }
+                                    }
+                                }
+                                Ok((target, _)) => match &settings_store {
+                                    Some(store) => {
+                                        let base = (target == settings_thread)
+                                            .then(|| (model.model.clone(), effort));
+                                        crate::settings::update_with_base(
+                                            store,
+                                            &req["params"],
+                                            &settings_default,
+                                            &settings_available,
+                                            base,
+                                        )
+                                        .map_err(|_| ())
+                                    }
+                                    None => Err(()),
                                 },
-                                None => error(id, -32601, "Thread storage disabled"),
                             };
-                            send(ws, reply).await?;
+                            match outcome {
+                                Ok((result, notice)) => {
+                                    send(ws, json!({"id":id,"result":result})).await?;
+                                    if let Some(notice) = notice {
+                                        send(ws, notice).await?;
+                                    }
+                                }
+                                Err(()) => {
+                                    send(ws, error(id, -32602,
+                                        "Invalid or unsupported thread settings")).await?;
+                                }
+                            }
                             continue;
                         }
                         if interrupt_request(ws, &text, thread_id, &turn_id,fence.as_ref()).await?{break None}
@@ -263,7 +320,12 @@ pub async fn run(
         Some(Ok(staged)) => {
             turn["status"] = json!("completed");
             let previous = thread.effort;
+            let previous_model = thread.model.clone();
             thread.effort = effort;
+            // The running model (explicit turn/start selection wins at
+            // admission) becomes the thread default on commit, like
+            // effort; a failed commit restores the prior selection.
+            thread.model = Some(model.model.clone()).filter(|m| !m.is_empty());
             let committed =
                 run.before_commit(thread).is_ok() && thread.commit(staged, &turn).await.is_ok();
             run.finish()?;
@@ -271,6 +333,7 @@ pub async fn run(
                 json!("completed")
             } else {
                 thread.effort = previous;
+                thread.model = previous_model;
                 turn["error"] = json!({"message":"Turn could not be committed. Reconnect and verify thread state before retrying."});
                 json!("failed")
             }
@@ -282,6 +345,11 @@ pub async fn run(
             json!("failed")
         }
     };
+    // Ephemeral mid-turn settings apply from the next turn, whatever
+    // this turn's outcome was.
+    if let Some(patch) = ephemeral_patch.take() {
+        let _ = thread.apply_patch(&patch);
+    }
     send(
         ws,
         json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":turn}}),
@@ -338,7 +406,7 @@ pub(crate) async fn background(
         thread
             .core
             .set_operator_instructions(crate::plugin_hooks::instructions());
-        let mut tools = Tools::new(remote, provider, thread, run)?;
+        let mut tools = Tools::new(remote, provider, thread, &model.model, run)?;
         let running = async {
             match source {
                 Background::Scheduled(envelope) => {

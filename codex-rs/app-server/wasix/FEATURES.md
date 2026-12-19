@@ -34,7 +34,7 @@ Deployment manifests can leave optional features disabled.
 | Other turn modes | Not ported | Realtime audio and review sessions. |
 | [MCP approvals and elicitation](ELICITATION.md) | Partial | Opt-in interactive tool approval and SSE forms. No URL or biometric prompts. |
 | Local tools | Intentionally excluded | Terminal, shell, file editing and local sandbox execution. Allowed remote tools run with the remote server's permissions. |
-| [Models and settings](DISCOVERY.md) | Partial | Deployment model and provider discovery, config reads and opt-in writes for reasoning defaults and plugin enablement. No provider editing or saved account switching. |
+| [Models and settings](DISCOVERY.md) | Partial | Deployment model allowlist (`OPENAI_MODEL` + `CODEX_AVAILABLE_MODELS`) and provider discovery, per-thread model/effort settings with `thread/settings/updated`, config reads and opt-in writes for reasoning defaults and plugin enablement. No provider editing or saved account switching. |
 
 See [build and verification](README.md#build-and-verify). The
 [workflow](../../../.github/workflows/wasmer-edge.yml) uses synthetic
