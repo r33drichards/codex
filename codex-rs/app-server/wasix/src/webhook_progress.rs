@@ -34,6 +34,16 @@ pub(crate) struct Progress {
     last_working: Option<Instant>,
 }
 
+pub(crate) fn is_channel(buffer: &str) -> bool {
+    let Some((network, channel)) = buffer.strip_prefix("irc.").and_then(|s| s.split_once(".#")) else {
+        return false;
+    };
+    !network.is_empty()
+        && !channel.is_empty()
+        && buffer.len() <= 180
+        && buffer.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+}
+
 impl Progress {
     pub(crate) fn for_route(
         source: &str,
@@ -48,11 +58,7 @@ impl Progress {
     }
 
     fn new(buffer: String, receipt: &str) -> Option<Self> {
-        let (network, channel) = buffer.strip_prefix("irc.")?.split_once(".#")?;
-        if network.is_empty()
-            || channel.is_empty()
-            || buffer.len() > 180
-            || !buffer.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+        if !is_channel(&buffer)
             || receipt.is_empty()
             || receipt.len() > 24
             || !receipt.bytes().all(|b| b.is_ascii_hexdigit())
