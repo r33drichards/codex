@@ -245,7 +245,7 @@ impl Thread {
             reply["reasoningEffort"] = json!(effort);
         }
         let mut core = CodexThread::new(id, snapshot.history, hooks);
-        core.set_operator_instructions(operator_instructions());
+        core.set_operator_instructions(crate::plugin_hooks::instructions());
         Ok((
             Self {
                 core,
@@ -281,7 +281,8 @@ impl Thread {
     pub fn restore(&mut self, s: Snapshot) {
         self.children = Default::default();
         self.core = CodexThread::new(self.core.id, s.history, self.core.hooks.clone());
-        self.core.set_operator_instructions(operator_instructions());
+        self.core
+            .set_operator_instructions(crate::plugin_hooks::instructions());
         self.effort = s.effort.or_else(|| Effort::configured().ok().flatten());
         self.restored_code_mode = None;
         self.revision = s.revision;

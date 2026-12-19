@@ -49,6 +49,15 @@ struct Skill {
 }
 
 impl Skill {
+    fn render(&self) -> String {
+        let name = self.metadata["name"].as_str().expect("catalog skill name");
+        let path = self.metadata["path"].as_str().expect("catalog skill path");
+        format!(
+            "<skill>\n<name>{name}</name>\n<path>{path}</path>\n{}\n</skill>",
+            self.instructions
+        )
+    }
+
     fn enabled(&self) -> bool {
         self.installed && self.metadata["enabled"] == true
     }
@@ -291,10 +300,7 @@ impl Catalog {
             let skill = Skill {
                 metadata: json!({"name":name, "description":meta.description, "path":path,
                     "scope":"admin", "enabled":true, "shortDescription":meta.short_description, "pluginId":plugin.map(|p| format!("{p}@{MARKET}"))}),
-                instructions: format!(
-                    "<skill>\n<name>{name}</name>\n<path>{}</path>\n{contents}\n</skill>",
-                    path.display()
-                ),
+                instructions: contents,
                 implicit: allows_implicit(&dir)?,
                 scripts: scripts::Scripts::load(&dir)?,
                 preinstalled,
@@ -402,6 +408,69 @@ impl Catalog {
         Ok(())
     }
 
+    fn hook_inventory(&self) -> Value {
+        use sha2::{Digest, Sha256};
+        let mut hooks = vec![];
+        let mut warnings = vec![];
+        for (name, bundle) in &self.bundles {
+            let summary = &self.plugins[name]["summary"];
+            if summary["enabled"] != true {
+                continue;
+            }
+            let policy = &bundle.manifest["wasixHooks"];
+            let id = summary["id"].as_str().expect("catalog plugin ID");
+            // Native metadata has no handler type for an in-process deny list.
+            if policy["denyTools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+            {
+                warnings.push(format!("{id} has an active preToolUse denyTools policy. See plugin/read for its declaration."));
+            }
+            if let Some(prompt) = policy["instructions"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+            {
+                hooks.push(json!({
+                    "key":format!("{id}/instructions"), "eventName":"preModelRequest",
+                    "handlerType":"prompt","matcher":null,"timeoutSec":0,"statusMessage":null,
+                    "additionalContextLimit":null,"sourcePath":bundle.root.join(".codex-plugin/plugin.json"),
+                    "source":"plugin","pluginId":id,"environmentId":null,"displayOrder":hooks.len(),
+                    "enabled":true,"isManaged":true,"trustStatus":"managed",
+                    "currentHash":format!("{:x}",Sha256::digest(prompt.as_bytes()))
+                }));
+            }
+        }
+        json!({"data":[{"cwd":"/","hooks":hooks,"warnings":warnings,"errors":[]}]})
+    }
+
+    fn plugin_skill(&self, params: &Value) -> Result<Value> {
+        ensure!(
+            params["remoteMarketplaceName"] == MARKET,
+            "unknown marketplace"
+        );
+        let id = params["remotePluginId"]
+            .as_str()
+            .context("missing plugin ID")?;
+        let (plugin, MARKET) = id.split_once('@').context("invalid plugin ID")? else {
+            anyhow::bail!("invalid marketplace")
+        };
+        ensure!(
+            self.plugins
+                .get(plugin)
+                .is_some_and(|detail| detail["summary"]["enabled"] == true),
+            "unavailable plugin"
+        );
+        let skill = params["skillName"].as_str().context("missing skill name")?;
+        let short = skill.strip_prefix(&format!("{plugin}:")).unwrap_or(skill);
+        ensure!(valid_id(short), "invalid skill name");
+        let contents = self
+            .skills
+            .get(&format!("{plugin}:{short}"))
+            .filter(|s| s.enabled() && s.metadata["pluginId"] == id)
+            .map(|s| &s.instructions);
+        Ok(json!({"contents":contents}))
+    }
+
     fn query(&self, method: &str, params: &Value) -> Result<Value> {
         ensure!(params.is_null() || params.is_object(), "invalid parameters");
         if let Some(cwds) = params["cwds"].as_array() {
@@ -458,6 +527,15 @@ impl Catalog {
                 }
                 Ok(result)
             }
+            "hooks/list" => {
+                ensure!(
+                    params["threadId"].is_null()
+                        || (params["threadId"].is_string() && params["cwds"].is_null()),
+                    "invalid thread selector"
+                );
+                Ok(self.hook_inventory())
+            }
+            "plugin/skill/read" => self.plugin_skill(params),
             "plugin/search" => self.search(params),
             "plugin/read" => {
                 let detail = params["pluginName"]
@@ -501,7 +579,7 @@ impl Catalog {
             skill.enabled() && skill.metadata["path"] == path,
             "invalid skill path"
         );
-        Ok(skill.instructions.clone())
+        Ok(skill.render())
     }
 }
 
@@ -516,6 +594,8 @@ pub fn request(method: &str, params: &Value) -> Option<Result<Value>> {
             | "plugin/installed"
             | "plugin/read"
             | "plugin/search"
+            | "hooks/list"
+            | "plugin/skill/read"
             | "skills/available"
     )
     .then(|| catalog()?.query(method, params))
@@ -557,7 +637,7 @@ pub fn call(args: Value) -> Result<Value> {
         .and_then(|n| catalog.skills.get(n))
         .filter(|s| s.enabled() && s.implicit)
         .context("skill unavailable")?;
-    Ok(json!({"content":[{"type":"text","text":skill.instructions}]}))
+    Ok(json!({"content":[{"type":"text","text":skill.render()}]}))
 }
 
 #[cfg(test)]

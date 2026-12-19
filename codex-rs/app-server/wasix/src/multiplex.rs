@@ -18,17 +18,25 @@ const MAX_THREADS: usize = 16;
 pub enum Output {
     Message(Value),
     Close(u16, String),
-    End(String),
+    End(String, Option<Value>),
 }
 
 pub struct Worker {
     pub updates: watch::Receiver<Mcp>,
     pub experimental: bool,
+    pub unsubscribe: Option<Value>,
+}
+
+struct Subscription {
+    owner: String,
+    pending: Option<Value>,
 }
 
 pub struct Hub {
     threads: BTreeMap<String, mpsc::Sender<String>>,
-    subscriptions: HashMap<String, String>,
+    subscriptions: HashMap<String, Subscription>,
+    active: HashSet<String>,
+    ephemeral: HashSet<String>,
     excluded: HashSet<String>,
     tx: mpsc::Sender<Output>,
     rx: mpsc::Receiver<Output>,
@@ -41,6 +49,8 @@ impl Hub {
         Self {
             threads: BTreeMap::new(),
             subscriptions: HashMap::new(),
+            active: HashSet::new(),
+            ephemeral: HashSet::new(),
             excluded: HashSet::new(),
             tx,
             rx,
@@ -63,6 +73,24 @@ impl Hub {
         self.subscriptions.clear();
     }
 
+    pub fn contains(&self, thread: &Value) -> bool {
+        thread
+            .as_str()
+            .is_some_and(|id| self.threads.contains_key(id))
+    }
+
+    pub fn set_status(&self, thread: &mut Value) {
+        if let Some(id) = thread["id"].as_str() {
+            thread["status"] = if self.active.contains(id) {
+                json!({"type":"active", "activeFlags":[]})
+            } else if self.threads.contains_key(id) {
+                json!({"type":"idle"})
+            } else {
+                json!({"type":"notLoaded"})
+            };
+        }
+    }
+
     pub fn room(&self, method: &str, p: &Value) -> bool {
         self.threads.len() < MAX_THREADS
             && !(method == "thread/resume"
@@ -81,6 +109,9 @@ impl Hub {
         experimental: bool,
     ) {
         let id = thread.core.id.to_string();
+        if !thread.is_durable() {
+            self.ephemeral.insert(id.clone());
+        }
         let hooks = thread.core.hooks.clone();
         let updates = self
             .updates
@@ -95,6 +126,11 @@ impl Hub {
         };
         tokio::spawn(async move {
             let mut active = Some(thread);
+            let mut worker = Worker {
+                updates,
+                experimental,
+                unsubscribe: None,
+            };
             let result = crate::serve_requests(
                 conn,
                 &provider,
@@ -102,10 +138,7 @@ impl Hub {
                 &hooks,
                 &mut active,
                 broker,
-                Some(Worker {
-                    updates,
-                    experimental,
-                }),
+                Some(&mut worker),
             )
             .await;
             if let Some(t) = active {
@@ -120,7 +153,7 @@ impl Hub {
                     .send(Output::Close(1011, "Thread handler failed".into()))
                     .await;
             }
-            let _ = outgoing.send(Output::End(id)).await;
+            let _ = outgoing.send(Output::End(id, worker.unsubscribe)).await;
         });
     }
 
@@ -154,6 +187,17 @@ impl Hub {
         p: &Value,
         text: &str,
     ) -> Result<bool> {
+        if method == "hooks/list"
+            && !p["threadId"].is_null()
+            && (!self.contains(&p["threadId"]) || p.get("cwds").is_some())
+        {
+            send(
+                ws,
+                error(id, -32602, "Expected one loaded thread without cwds"),
+            )
+            .await?;
+            return Ok(true);
+        }
         if method == "thread/loaded/list" {
             let reply = match self.loaded(p) {
                 Ok(value) => json!({"id":id,"result":value}),
@@ -166,8 +210,14 @@ impl Hub {
         let sub = p["subscriptionId"].as_str().unwrap_or_default();
         match method {
             "thread/start" | "thread/resume" | "thread/fork" => return Ok(false),
+            // Durable reads use the last committed revision, even during a turn.
+            "thread/read" | "thread/turns/list" | "thread/items/read" | "thread/items/list"
+                if !target.is_some_and(|id| self.ephemeral.contains(id)) =>
+            {
+                return Ok(false);
+            }
             "mcpServer/event/stream/stop" => {
-                target = self.subscriptions.get(sub).map(String::as_str)
+                target = self.subscriptions.get(sub).map(|s| s.owner.as_str())
             }
             "mcpServer/event/stream/start" | "mcpServer/tool/call" | "skills/scripts/run" => (),
             _ if method.starts_with("thread/")
@@ -191,18 +241,23 @@ impl Hub {
             return Ok(false);
         };
         if method == "mcpServer/event/stream/start"
-            && (self
-                .subscriptions
-                .get(sub)
-                .is_some_and(|owner| owner != tid)
-                || self.subscriptions.len() >= 1024
-                || sub.len() > 256)
+            && (self.subscriptions.contains_key(sub)
+                || self.subscriptions.len() >= MAX_THREADS * 64
+                || sub.is_empty()
+                || sub.len() > 256
+                || id.as_str().is_some_and(|s| s.len() > 256))
         {
             send(ws, error(id, -32602, "Invalid or duplicate subscription")).await?;
         } else if sender.try_send(text.to_owned()).is_err() {
             send(ws, error(id, -32000, "Thread busy or closing")).await?;
         } else if method == "mcpServer/event/stream/start" {
-            self.subscriptions.insert(sub.to_owned(), tid.clone());
+            self.subscriptions.insert(
+                sub.to_owned(),
+                Subscription {
+                    owner: tid.clone(),
+                    pending: Some(id.clone()),
+                },
+            );
         } else if method == "mcpServer/event/stream/stop" {
             self.subscriptions.remove(sub);
         }
@@ -214,9 +269,15 @@ impl Hub {
     }
     pub async fn forward(&mut self, ws: &mut Conn, output: Output) -> Result<bool> {
         match output {
-            Output::End(id) => {
+            Output::End(id, unsubscribe) => {
                 self.threads.remove(&id);
-                self.subscriptions.retain(|_, t| *t != id);
+                self.active.remove(&id);
+                self.ephemeral.remove(&id);
+                self.subscriptions.retain(|_, s| s.owner != id);
+                // A client may immediately resume after receiving this reply.
+                if let Some(request) = unsubscribe {
+                    send(ws, json!({"id":request,"result":{"status":"unsubscribed"}})).await?;
+                }
                 self.notice(
                     ws,
                     json!({"method":"thread/closed","params":{"threadId":id}}),
@@ -228,6 +289,21 @@ impl Hub {
                 return Ok(false);
             }
             Output::Message(message) => {
+                if let Some(id) = message.get("id") {
+                    self.subscriptions.retain(|_, s| {
+                        if s.pending.as_ref() != Some(id) {
+                            return true;
+                        }
+                        s.pending = None;
+                        message.get("error").is_none()
+                    });
+                } else if message["method"] == "mcpServer/event/stream/notification"
+                    && message["params"]["notification"]["method"]
+                        == "notifications/events/terminated"
+                    && let Some(sub) = message["params"]["subscriptionId"].as_str()
+                {
+                    self.subscriptions.remove(sub);
+                }
                 let status = match message["method"].as_str() {
                     Some("turn/started") => Some(json!({"type":"active","activeFlags":[]})),
                     Some("turn/completed") => Some(json!({"type":"idle"})),
@@ -235,7 +311,12 @@ impl Hub {
                 };
                 let thread = message["params"]["threadId"].clone();
                 self.notice(ws, message).await?;
-                if let Some(status) = status {
+                if let (Some(status), Some(id)) = (status, thread.as_str()) {
+                    if status["type"] == "active" {
+                        self.active.insert(id.to_owned());
+                    } else {
+                        self.active.remove(id);
+                    }
                     self.notice(ws,json!({"method":"thread/status/changed","params":{"threadId":thread,"status":status}})).await?;
                 }
             }

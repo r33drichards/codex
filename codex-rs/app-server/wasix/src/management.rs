@@ -124,12 +124,10 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
             };
             json!({"thread":thread,"snippet":snippet})
         } else {
-            if !thread["name"]
-                .as_str()
-                .or_else(|| thread["preview"].as_str())
-                .unwrap_or("")
-                .to_lowercase()
-                .contains(&term)
+            if ![&thread["name"], &thread["preview"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .any(|field| field.to_lowercase().contains(&term))
             {
                 continue;
             }
@@ -147,12 +145,14 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
     let start = if p["cursor"].is_null() {
         0
     } else if let Some(raw) = p["cursor"].as_str().and_then(|c| c.strip_prefix("at:")) {
-        let timestamp = raw.parse::<u64>()?;
+        // The timestamp alone is ambiguous when several threads were
+        // opened in the same second. Preserve the full ordering key.
+        let anchor: (u64, String) = serde_json::from_str(raw)?;
         rows.partition_point(|r| {
             if p["sortDirection"] == "asc" {
-                r.0.0 < timestamp
+                r.0 < anchor
             } else {
-                r.0.0 > timestamp
+                r.0 > anchor
             }
         })
     } else {
@@ -163,7 +163,7 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
     };
     let end = (start + limit as usize).min(rows.len());
     let next = (end < rows.len()).then(|| rows[end - 1].0.1.clone());
-    let backwards = rows.get(start).map(|r| format!("at:{}", r.0.0));
+    let backwards = rows.get(start).map(|r| format!("at:{}", json!(r.0)));
     let data: Vec<_> = rows.drain(start..end).map(|r| r.1).collect();
     Ok(json!({"data":data,"nextCursor":next,"backwardsCursor":backwards}))
 }

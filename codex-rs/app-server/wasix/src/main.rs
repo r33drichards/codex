@@ -200,7 +200,7 @@ async fn serve_requests(
     hooks: &codex_hooks::Hooks,
     thread: &mut Option<thread::Thread>,
     broker: mcp::elicitation::Broker,
-    mut worker: Option<multiplex::Worker>,
+    mut worker: Option<&mut multiplex::Worker>,
 ) -> Result<()> {
     let mut hub = multiplex::Hub::new();
     let mut login = account::LoginFlow::default();
@@ -388,7 +388,10 @@ async fn serve_requests(
         }
         if history::handles(method) {
             match history::request(storage, thread.as_mut(), method, params, experimental).await {
-                Ok(reply) => {
+                Ok(mut reply) => {
+                    if method == "thread/read" && worker.is_none() {
+                        hub.set_status(&mut reply["thread"]);
+                    }
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
                     if let Some(msg) = history::notification(method, params) {
                         hub.notice(&mut ws, msg).await?;
@@ -448,12 +451,20 @@ async fn serve_requests(
                     if let Some(msg) = history::notification(method, params) {
                         hub.notice(&mut ws, msg).await?;
                     }
-                    if worker.is_some() && thread.is_none() {
-                        break;
-                    }
                     continue;
                 }
-                Ok(management::Change::Reply(reply)) => {
+                Ok(management::Change::Reply(mut reply)) => {
+                    if matches!(method, "thread/list" | "thread/search")
+                        && let Some(rows) = reply["data"].as_array_mut()
+                    {
+                        for row in rows {
+                            hub.set_status(if method == "thread/search" {
+                                &mut row["thread"]
+                            } else {
+                                row
+                            });
+                        }
+                    }
                     if method == "thread/archive"
                         && thread
                             .as_ref()
@@ -511,7 +522,10 @@ async fn serve_requests(
                 }
             }
             "thread/unsubscribe" if worker.is_some() => {
-                send(&mut ws, json!({"id":id,"result":{"status":"unsubscribed"}})).await?;
+                for msg in streams.clear() {
+                    send(&mut ws, msg).await?;
+                }
+                worker.as_mut().unwrap().unsubscribe = Some(id.clone());
                 break;
             }
             "mcpServerStatus/list" => match m.status(params) {
@@ -796,9 +810,11 @@ async fn serve_requests(
         };
         send(&mut ws, json!({"id":id,"result":reply})).await?;
         if started {
+            let mut thread = reply["thread"].clone();
+            thread["turns"] = json!([]);
             hub.notice(
                 &mut ws,
-                json!({"method":"thread/started","params":{"thread":reply["thread"]}}),
+                json!({"method":"thread/started","params":{"thread":thread}}),
             )
             .await?;
         }

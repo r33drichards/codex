@@ -81,6 +81,18 @@ def catalog(client):
     assert detail["summary"] == plugin and detail["skills"][0]["name"] == "docs:guide"
     assert detail["mcpServers"] == [] and detail["hooks"] == []
     assert "Plugin body" not in json.dumps(detail)
+    params = {
+        "remoteMarketplaceName": "wasix",
+        "remotePluginId": plugin["id"],
+        "skillName": "docs:guide",
+    }
+    result = client.rpc("plugin/skill/read", params, "PluginSkillReadResponse")
+    assert result["contents"].startswith("---") and result["contents"].endswith("Plugin body")
+    assert client.rpc("plugin/skill/read", {**params, "skillName": "../private"}) == -32602
+    assert client.rpc("plugin/skill/read", {**params, "remoteMarketplaceName": "other"}) == -32602
+    missing = {**params, "skillName": "unknown"}
+    result = client.rpc("plugin/skill/read", missing, "PluginSkillReadResponse")
+    assert result == {"contents": None}
     assert client.rpc("plugin/read", {**query, "marketplacePath": "/data"}) == -32602
     return skills
 
@@ -148,6 +160,14 @@ def plugin_hook(server, root):
     with test.host(server, extensions=root) as url, session(url) as client:
         detail = client.rpc("plugin/read", {"pluginName": "policy"}, "PluginReadResponse")
         assert {hook["key"] for hook in detail["plugin"]["hooks"]} == {"instructions", "denyTools"}
+        (row,) = client.rpc("hooks/list", {}, "HooksListResponse")["data"]
+        (hook,) = row["hooks"]
+        assert hook["pluginId"] == "policy@wasix" and hook["handlerType"] == "prompt"
+        assert hook["eventName"] == "preModelRequest" and hook["enabled"]
+        assert hook["sourcePath"] == "/extensions/plugins/policy/.codex-plugin/plugin.json"
+        assert any("denyTools" in warning for warning in row["warnings"])
+        assert "Use metric units" not in json.dumps(row)
+        assert client.rpc("hooks/list", {"cwds": ["/data"]}) == -32602
         tid = start(client, expect_ephemeral=True)
         params = {"threadId": tid, "input": [{"type": "text", "text": "Use echo"}]}
         client.rpc("turn/start", params, "TurnStartResponse")
@@ -178,7 +198,11 @@ def change(client, method, params, schema=None):
 
 
 def set_plugin(client, enabled):
-    params = {"keyPath": 'plugins."news@wasix".enabled', "value": enabled, "mergeStrategy": "replace"}
+    params = {
+        "keyPath": 'plugins."news@wasix".enabled',
+        "value": enabled,
+        "mergeStrategy": "replace",
+    }
     test.validator("ConfigValueWriteParams").validate(params)
     result = raw_rpc(client, "config/value/write", params)
     test.validator("ConfigWriteResponse").validate(result)

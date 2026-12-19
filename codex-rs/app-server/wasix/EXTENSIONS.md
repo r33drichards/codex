@@ -72,6 +72,23 @@ available skills.
 {"id":7,"method":"turn/start","params":{"threadId":"THREAD_ID","input":[{"type":"mention","name":"docs","path":"plugin://docs@wasix"},{"type":"text","text":"Use the guide to explain the steps."}]}}
 ```
 
+Use the native `plugin/skill/read` fields to request an enabled plugin's
+mounted skill text, including its frontmatter. Supply `wasix` and the local
+plugin ID from `plugin/list` in the remote selector fields. Both the short
+and namespaced skill names work. Unknown or disabled skills return null.
+This adapter reads the catalog snapshot without contacting a remote service.
+
+```jsonl
+{"id":20,"method":"plugin/skill/read","params":{"remoteMarketplaceName":"wasix","remotePluginId":"docs@wasix","skillName":"docs:guide"}}
+{"id":21,"method":"hooks/list","params":{}}
+```
+
+`hooks/list` reports active plugin instructions as managed prompt hooks.
+A timeout of zero indicates that instruction injection runs synchronously.
+The native hook schema has no handler type for an in-process deny list.
+The response identifies each active `denyTools` policy in its warnings.
+Use `plugin/read` to see both declared hook events.
+
 ## Local marketplace and lifecycle
 
 Use `CODEX_EXTENSION_MANAGEMENT=1` on private deployments to let authenticated

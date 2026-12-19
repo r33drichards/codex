@@ -349,6 +349,19 @@ def webhook_restart():
         except HTTPError as error:
             return error.code, error.read()
 
+    def wait_for_commit(url, tid, count):
+        # HTTP 204 acknowledges durable admission. The worker backs off for
+        # 30 seconds on its first collision with a Persistent turn.
+        deadline = time.monotonic() + 50
+        with session(url) as client:
+            while time.monotonic() < deadline:
+                read = client.rpc("thread/read", {"threadId": tid, "includeTurns": True},
+                                  "ThreadReadResponse")
+                if len(read["thread"]["turns"]) == count:
+                    return
+                time.sleep(0.5)
+        raise AssertionError("Webhook turn did not commit")
+
     with test.fixture() as server, TemporaryDirectory() as volume:
         server.RequestHandlerClass = BusyThread
         with test.host(server, volume) as url, session(url) as client:
@@ -384,7 +397,7 @@ def webhook_restart():
                 assert client.receive()["method"] == "turn/started"
                 try:
                     assert server.stalled.wait(10)
-                    assert post(url, event)[0] == 503
+                    assert post(url, event)[0] == 204
                     assert len(server.samples) == 1
                     ids = {"threadId": tid, "turnId": turn["id"]}
                     client.rpc("turn/interrupt", ids, "TurnInterruptResponse")
@@ -392,7 +405,10 @@ def webhook_restart():
                 finally:
                     server.release.set()
             assert post(url, event)[0] == 204
-            assert len(server.samples) == 2 and not server.samples[-1].get("tools")
+            wait_for_commit(url, tid, 1)
+            assert len(server.samples) == 2
+            assert not any(t["name"].startswith("mcp__") for t in server.samples[-1]["tools"])
+            assert "run_js" in [t["name"] for t in server.samples[-1]["tools"]]
             assert server.samples[-1]["reasoning"]["effort"] == "disabled"
             assert "<persistent_mode>" in server.samples[-1]["instructions"]
         with test.host(server, volume, extra_env=env) as url:
@@ -405,8 +421,10 @@ def webhook_restart():
         with test.host(server, volume, extra_env=opted_in) as url:
             second = {**event, "eventId": "delivery-3", "data": {**event["data"], "message_id": "msg2"}}
             assert post(url, second)[0] == 204
+            wait_for_commit(url, tid, 2)
             assert len(server.samples) == 3
-            assert [tool["name"] for tool in server.samples[-1]["tools"]] == ["mcp__remote__echo"]
+            tools = [t["name"] for t in server.samples[-1]["tools"]]
+            assert [t for t in tools if t.startswith("mcp__")] == ["mcp__remote__echo"]
             assert not any(r["method"] == "tools/call" for r in server.mcp_requests)
 
 

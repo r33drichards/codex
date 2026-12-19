@@ -11,6 +11,15 @@ from test_workflows import Steer
 from websockets.sync.client import connect
 
 
+class ConcurrentModel(Steer):
+    def respond(self, step):
+        if step == 1:
+            self.server.stalled.set()
+            assert self.server.release.wait(15)
+            return  # interrupted while waiting for the second thread
+        super().respond(step)
+
+
 def concurrent(url, server):
     with session(url) as c:
         first = start(c)
@@ -26,6 +35,11 @@ def concurrent(url, server):
         turn = c.rpc("turn/start", params, "TurnStartResponse")["turn"]["id"]
         assert c.receive()["method"] == "turn/started"
         assert server.stalled.wait(5)
+        read = c.rpc("thread/read", {"threadId": first, "includeTurns": True}, "ThreadReadResponse")
+        assert read["thread"]["status"]["type"] == "active"
+        assert not read["thread"]["turns"]
+        assert c.rpc("hooks/list", {"threadId": second}, "HooksListResponse")["data"]
+        assert c.rpc("hooks/list", {"threadId": first, "cwds": ["/"]}) == -32602
         # The first model request is still in flight. A complete turn on
         # another thread must finish without sharing steering or interrupts.
         c.turn(second, "fast", "answer fast")
@@ -44,6 +58,7 @@ def concurrent(url, server):
         assert c.rpc("thread/unsubscribe", params, "ThreadUnsubscribeResponse")["status"] == "notLoaded"
         resumed = c.rpc("thread/resume", params, "ThreadResumeResponse")["thread"]
         assert len(resumed["turns"]) == 1
+        assert c.rpc("thread/read", params, "ThreadReadResponse")["thread"]["status"]["type"] == "idle"
         assert len([r for r in server.mcp_requests if r["method"] == "initialize"]) == 1
 
 
@@ -100,7 +115,7 @@ def sdk(url):
 
 def main():
     with test.fixture() as server, TemporaryDirectory() as volume:
-        server.RequestHandlerClass = Steer
+        server.RequestHandlerClass = ConcurrentModel
         with test.host(server, volume) as url:
             concurrent(url, server)
             notifications(url)
