@@ -85,16 +85,14 @@ impl Progress {
     }
 
 
+    /// `mcp` is a progress clone of the turn's own opened catalog:
+    /// a second concurrent full `Mcp::open` collided with the turn
+    /// (401s, aborts) and is never needed for one notice tool.
     pub(crate) async fn run(
         mut self,
-        http: reqwest::Client,
+        mut mcp: Mcp,
         mut done: tokio::sync::oneshot::Receiver<Notice>,
     ) {
-        let Ok(Ok(mut mcp)) = tokio::time::timeout(Duration::from_secs(6), Mcp::open(http)).await
-        else {
-            eprintln!("IRC progress connection failed receipt={}", self.receipt);
-            return;
-        };
         self.emit(&mut mcp, Notice::Started).await;
         loop {
             tokio::select! {
@@ -119,12 +117,35 @@ impl Progress {
         let Some(args) = self.arguments(notice, Instant::now()) else {
             return;
         };
-        // A slow or failed notification must not fail or retry the accepted turn.
-        let result = tokio::time::timeout(SEND_TIMEOUT, mcp.call(&server, TOOL, args)).await;
-        if !matches!(result, Ok(Ok(ref response)) if response["isError"] != true) {
-            eprintln!("IRC progress delivery failed receipt={}", self.receipt);
-        }
+        // A slow or failed notification must not fail or retry the
+        // accepted turn. Detach the call: timing out on the join
+        // handle drops the handle, never the in-flight SSE future
+        // mid-read (dropping it was the abort suspect).
+        let receipt = self.receipt.clone();
+        let mut call_mcp = mcp.progress_clone();
+        await_detached(
+            async move {
+                let result = call_mcp.call(&server, TOOL, args).await;
+                if !matches!(result, Ok(ref response) if response["isError"] != true) {
+                    eprintln!("IRC progress delivery failed receipt={receipt}");
+                }
+            },
+            SEND_TIMEOUT,
+        )
+        .await;
     }
+}
+
+/// Await `future` for at most `limit`, but on timeout detach it
+/// instead of dropping it: the spawned task keeps running to
+/// completion. Dropping an in-flight MCP SSE read future mid-stream
+/// is what the timeout must never do.
+pub(crate) async fn await_detached<F>(future: F, limit: Duration)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handle = tokio::spawn(future);
+    let _ = tokio::time::timeout(limit, handle).await;
 }
 
 #[cfg(test)]
@@ -162,5 +183,39 @@ mod tests {
             assert!(Progress::new(buffer.into(), "abc").is_none());
         }
         assert!(Progress::new("irc.test.#codex".into(), "/quit").is_none());
+    }
+
+    #[test]
+    fn progress_clone_shares_the_turn_catalog() {
+        let mcp = Mcp::empty();
+        let progress = mcp.progress_clone();
+        assert!(mcp.shares_catalog_with(&progress));
+    }
+
+    #[test]
+    fn timed_out_emit_is_detached_not_dropped() {
+        // A future completing after the emit timeout must still
+        // run to completion: timeout drops the handle, not it.
+        // (tokio test-util paused time is not enabled in this
+        // crate, so use short real durations with wide margins.)
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            await_detached(
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = tx.send(());
+                },
+                Duration::from_millis(10),
+            )
+            .await;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), rx).await,
+                Ok(Ok(()))
+            );
+        });
     }
 }
