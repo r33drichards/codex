@@ -70,6 +70,21 @@ pub(crate) fn http_client() -> Result<reqwest::ClientBuilder> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    // WASIX panic=abort with stripped symbols otherwise leaves no
+    // trace in Edge logs; log location + payload before aborting.
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        eprintln!("panic at {location}: {payload}");
+    }));
     reasoning::Effort::configured()?;
     quickjs::init()?;
     extensions::init()?;

@@ -36,16 +36,29 @@ fn publish(store: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-pub(crate) fn stop_delivery(store: &Store, delivery: &str, target: Option<&str>) -> Result<()> {
-    // Persist the target before applying stop. A retry may reach another
+pub(crate) fn stop_delivery(
+    store: &Store,
+    delivery: &str,
+    target: Option<&str>,
+    queued: &[String],
+) -> Result<()> {
+    // Persist the targets before applying stop. A retry may reach another
     // worker or find a new active turn, but must not cancel a second turn.
+    // With no live turn, ,stop tombstones the persisted queued jobs:
+    // a crash-looping poison-pill job has no live turn to target, and
+    // the operator must still be able to stop its sweep replays.
+    let targets: Vec<&str> = match target {
+        Some(target) => vec![target],
+        None => queued.iter().map(String::as_str).collect(),
+    };
     let path = control_root(store, delivery)?.join("stop-target");
-    publish(store, &path, target.unwrap_or("-").as_bytes())?;
-    let bytes = read_record(&path, 128)?;
-    let target = std::str::from_utf8(&bytes)?;
-    if target != "-" {
+    publish(store, &path, targets.join(",").as_bytes())?;
+    let bytes = read_record(&path, 4096)?;
+    for target in std::str::from_utf8(&bytes)?.split(',').filter(|t| !t.is_empty() && *t != "-") {
         // Keep the tombstone so redelivery cannot start a cancelled job.
         publish(store, &control_root(store, target)?.join("stop"), b"stop")?;
+        store.delete_webhook_job(target);
+        store.release_webhook_claim(target);
     }
     Ok(())
 }
@@ -70,14 +83,29 @@ mod tests {
     #[test]
     fn duplicate_stop_does_not_cancel_the_next_turn() -> Result<()> {
         crate::storage::tests::with_store(|store, _| {
-            stop_delivery(store, "delivery-1", Some("turn-1"))?;
+            stop_delivery(store, "delivery-1", Some("turn-1"), &[])?;
             let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
-            stop_delivery(&reopened, "delivery-1", Some("turn-2"))?;
+            stop_delivery(&reopened, "delivery-1", Some("turn-2"), &[])?;
             assert!(stopped(&reopened, "turn-1"));
             assert!(!stopped(store, "turn-2"));
-            stop_delivery(store, "delivery-2", None)?;
-            stop_delivery(store, "delivery-2", Some("turn-2"))?;
+            stop_delivery(store, "delivery-2", None, &[])?;
+            stop_delivery(store, "delivery-2", Some("turn-2"), &[])?;
             assert!(!stopped(store, "turn-2"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_without_live_turn_tombstones_queued_jobs() -> Result<()> {
+        crate::storage::tests::with_store(|store, _| {
+            store.save_webhook_job("turn-9", b"{}")?;
+            let queued = vec!["turn-9".to_string()];
+            stop_delivery(store, "delivery-9", None, &queued)?;
+            assert!(stopped(store, "turn-9"));
+            assert!(store.webhook_jobs().is_empty());
+            // Idempotent: a retry with a different queue changes nothing.
+            stop_delivery(store, "delivery-9", None, &["turn-10".to_string()])?;
+            assert!(!stopped(store, "turn-10"));
             Ok(())
         })
     }

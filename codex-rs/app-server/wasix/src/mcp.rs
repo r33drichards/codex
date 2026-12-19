@@ -297,6 +297,27 @@ impl Mcp {
         self.reasoning = Some(reasoning);
     }
 
+    /// Clone sharing the opened connections/catalog, without per-turn
+    /// gate/guard/reasoning. Webhook progress notices use this instead
+    /// of a second concurrent `Mcp::open` of the whole catalog, which
+    /// collided with the turn's own connection (401s, ~30s aborts).
+    pub(crate) fn progress_clone(&self) -> Self {
+        Self {
+            servers: self.servers.clone(),
+            browser: self.browser.clone(),
+            model_to_raw: self.model_to_raw.clone(),
+            gate: None,
+            guard: None,
+            reasoning: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_catalog_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.servers, &other.servers)
+            && Arc::ptr_eq(&self.model_to_raw, &other.model_to_raw)
+    }
+
     pub async fn open(client: Client) -> Result<Self> {
         Self::discover(client, None).await
     }

@@ -393,6 +393,9 @@ Notice destinations come from that operator-configured filter, never from the
 event. Unpinned routes, private buffers, and ambiguous senders are skipped.
 Notices are best-effort: start, periodic working, completion, or failure, plus
 a short receipt. Model output, reasoning, and tool data are not included.
+Progress shares the turn's single opened MCP catalog (never a second
+concurrent open) and notice sends are detached on timeout, never
+dropping an in-flight MCP read future.
 
 For trusted WeeChat senders matched by the existing `operatorFilter`, a plain
 follow-up on the same worker joins the active turn after the next completed
@@ -400,7 +403,9 @@ tool batch. No command or flag is needed. The follow-up remains a durable job
 until the current turn commits its receipt. If the turn finishes without a
 tool, fails, or cannot take the follow-up, it runs as its own queued turn.
 An exact `,stop` (optionally prefixed by the bot's IRC mention) stops the
-current trusted turn on that worker, without a receipt argument. It cannot
+current trusted turn on that worker, without a receipt argument. With no
+live turn it tombstones the scope's persisted queued jobs, so a
+crash-looping replay can be stopped too. It cannot
 undo tool effects already sent. The bridge must deliver these messages.
 
 The payload enters the model as an MCP event with the configured trust
@@ -421,7 +426,10 @@ replays persisted jobs whose claim heartbeat is older than 150 seconds
 instance while a background turn runs; set `CODEX_KEEPALIVE_URL` to
 this app's public HTTPS health URL and the worker self-requests it
 every 30 seconds during the turn so the instance stays alive. The
-persisted job and sweep remain the fallback if it dies anyway. A turn that still fails after its retries is
+persisted job and sweep remain the fallback if it dies anyway. Each spawn
+(initial plus sweep replays) is counted durably; after 4 spawns a job is
+dead-lettered to `webhook-dead-letter-v1/` instead of replaying forever.
+A turn that still fails after its retries is
 logged and dropped — the producer was already acked, so it will not
 redeliver. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable
