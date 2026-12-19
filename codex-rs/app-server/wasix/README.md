@@ -393,6 +393,9 @@ Notice destinations come from that operator-configured filter, never from the
 event. Unpinned routes, private buffers, and ambiguous senders are skipped.
 Notices are best-effort: start, periodic working, completion, or failure, plus
 a short receipt. Model output, reasoning, and tool data are not included.
+Progress shares the turn's single opened MCP catalog (never a second
+concurrent open) and notice sends are detached on timeout, never
+dropping an in-flight MCP read future.
 
 For trusted WeeChat senders matched by the existing `operatorFilter`, a plain
 follow-up from the same configured source joins the active IRC turn at the
@@ -401,7 +404,9 @@ or new flag is needed. The follow-up remains a durable job until the current
 turn commits its receipt. If it isn't admitted, it can run as a separate turn.
 An exact `,stop` (optionally prefixed by the bot's IRC mention) targets the
 active IRC turn from any worker with the same volume. HTTP 204 acknowledges
-delivery, not cancellation. Stop cannot undo tool effects already sent.
+delivery, not cancellation. With no live turn it tombstones the scope's
+persisted queued jobs, so a crash-looping replay can be stopped too.
+Stop cannot undo tool effects already sent.
 The bridge must deliver these messages.
 
 Durable interactive, webhook and scheduled turns use one per-thread
@@ -430,7 +435,10 @@ replays persisted jobs whose claim heartbeat is older than 150 seconds
 instance while a background turn runs; set `CODEX_KEEPALIVE_URL` to
 this app's public HTTPS health URL and the worker self-requests it
 every 30 seconds during the turn so the instance stays alive. The
-persisted job and sweep remain the fallback if it dies anyway. A turn that still fails after its retries is
+persisted job and sweep remain the fallback if it dies anyway. Each spawn
+(initial plus sweep replays) is counted durably; after 4 spawns a job is
+dead-lettered to `webhook-dead-letter-v1/` instead of replaying forever.
+A turn that still fails after its retries is
 logged and dropped — the producer was already acked, so it will not
 redeliver. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable

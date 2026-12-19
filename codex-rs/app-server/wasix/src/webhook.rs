@@ -38,6 +38,10 @@ const MAX_BODY: usize = 32 * 1024;
 const CLAIM_STALE_AFTER: u64 = 150;
 const CLAIM_HEARTBEAT: Duration = Duration::from_secs(30);
 const TURN_ATTEMPTS: u32 = 3;
+/// Total spawns (initial + sweep replays) before a job is
+/// dead-lettered. A worker that keeps dying mid-turn must not
+/// replay the same job forever (poison-pill crash loop).
+const MAX_JOB_SPAWNS: u32 = 4;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -285,6 +289,27 @@ pub(crate) fn configure(
     ))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SweepDecision {
+    Replay,
+    Delete,
+    DeadLetter,
+}
+
+/// Pure sweep decision, deterministically testable over crash
+/// points: stopped/committed jobs are deleted, jobs spawned too
+/// many times dead-letter, everything else may replay (the claim
+/// still arbitrates liveness).
+fn sweep_decision(stopped: bool, committed: bool, spawns: u32) -> SweepDecision {
+    if stopped || committed {
+        SweepDecision::Delete
+    } else if spawns > MAX_JOB_SPAWNS {
+        SweepDecision::DeadLetter
+    } else {
+        SweepDecision::Replay
+    }
+}
+
 impl Receiver {
     /// Per-sender trust split: with an operator filter, only matching
     /// senders get operator framing; others wake as untrusted. Without
@@ -348,7 +373,15 @@ impl Receiver {
             && data.get("text").and_then(Value::as_str).is_some_and(webhook_control::is_stop)
         {
             let status = match self.stop_target(&scope).and_then(|target| {
-                webhook_control::stop_delivery(&self.store, &turn, target.as_deref())
+                // No live turn: ,stop tombstones this scope's persisted
+                // queued jobs (e.g. a crash-looping replay with no worker).
+                let queued: Vec<String> = if target.is_none() {
+                    self.store.webhook_jobs().into_iter()
+                        .filter(|(_, bytes)| serde_json::from_slice::<Value>(bytes)
+                            .is_ok_and(|job| job["scope"] == scope.as_str()))
+                        .map(|(turn, _)| turn).collect()
+                } else { Vec::new() };
+                webhook_control::stop_delivery(&self.store, &turn, target.as_deref(), &queued)
             }) {
                 Ok(()) => StatusCode::NO_CONTENT,
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -488,6 +521,13 @@ impl Receiver {
     fn spawn_turn(&self, turn: String, event: Value, trust: bool, hash: String) {
         let receiver = self.clone();
         tokio::spawn(async move {
+            let spawns = receiver.store.record_webhook_spawn(&turn).unwrap_or(1);
+            println!("webhook stage=spawn source={} receipt={hash} spawns={spawns}", receiver.source);
+            if spawns > MAX_JOB_SPAWNS {
+                println!("webhook dead-letter source={} receipt={hash} spawns={spawns}", receiver.source);
+                receiver.store.dead_letter_webhook_job(&turn);
+                return;
+            }
             let heartbeat = {
                 let store = receiver.store.clone();
                 let http = receiver.provider.http.clone();
@@ -524,6 +564,7 @@ impl Receiver {
             let mut attempt = 0;
             let outcome = loop {
                 attempt += 1;
+                println!("webhook stage=run source={} receipt={hash} attempt={attempt}", receiver.source);
                 // The delivery was already acknowledged; do not impose a turn deadline here.
                 let result = if controls {
                     if webhook_control::stopped(&receiver.store, &turn) {
@@ -615,11 +656,21 @@ impl Receiver {
             if job["scope"] != self.scope().as_str() {
                 continue;
             }
-            if webhook_control::stopped(&self.store, &turn)
-                || self.committed(&turn).unwrap_or(false)
-            {
-                self.store.delete_webhook_job(&turn);
-                continue;
+            match sweep_decision(
+                webhook_control::stopped(&self.store, &turn),
+                self.committed(&turn).unwrap_or(false),
+                self.store.webhook_spawn_count(&turn),
+            ) {
+                SweepDecision::Delete => {
+                    self.store.delete_webhook_job(&turn);
+                    continue;
+                }
+                SweepDecision::DeadLetter => {
+                    println!("webhook dead-letter source={} receipt={}", self.source, receipt_hash(&turn));
+                    self.store.dead_letter_webhook_job(&turn);
+                    continue;
+                }
+                SweepDecision::Replay => {}
             }
             match self
                 .store
@@ -676,11 +727,19 @@ impl Receiver {
         let item = events::webhook_item(&self.source, &self.name, &input, trust_operator)
             .context("invalid webhook event")?;
         let started = chrono::Utc::now().timestamp();
-        let mut remote = if self.enable_tools {
+        // Open the catalog once and share it with progress notices;
+        // a second concurrent open collided with the turn (aborts).
+        // enable_tools gates whether the model sees it at all.
+        let progress_route = if progress.is_none() {
+            Progress::for_route(&self.source, &self.name, &self.filter, hash)
+        } else { None };
+        println!("webhook stage=mcp-open source={} receipt={hash}", self.source);
+        let shared = if self.enable_tools || progress_route.is_some() {
             Mcp::open(self.provider.http.clone()).await?
         } else {
             Mcp::empty()
         };
+        let mut remote = if self.enable_tools { shared.clone() } else { Mcp::empty() };
         remote.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
         // Same local tool set as interactive/background turns (run_js,
         // Code Mode exec, agents, extensions, QuickJS pipe when opted
@@ -688,10 +747,9 @@ impl Receiver {
         // raw Mcp here left webhook turns with no QuickJS at all.
         let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
         execution.start_ordinary(&thread, id)?;
-        if progress.is_none()
-            && let Some(progress_route) = Progress::for_route(&self.source, &self.name, &self.filter, hash) {
+        if let Some(progress_route) = progress_route {
             let (done, terminal) = tokio::sync::oneshot::channel();
-            tokio::spawn(progress_route.run(self.provider.http.clone(), terminal));
+            tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
             *progress = Some(done);
         }
         let (tx, mut rx) = mpsc::channel(16);
@@ -798,5 +856,37 @@ mod tests {
         assert_eq!(turn_id("chat", "id"), turn_id("chat", "id"));
         assert_ne!(turn_id("chat", "id"), turn_id("chat", "other"));
         assert_ne!(turn_id("chat", "id"), turn_id("other", "id"));
+    }
+
+    #[test]
+    fn sweep_decision_crash_point_matrix_is_deterministic() {
+        // Seeded LCG over crash-point inputs (stopped, committed,
+        // spawn count at death): invariants must hold for every seed.
+        let mut state: u64 = 0x853c49e6748fea9b;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..1024 {
+            let stopped = next() % 2 == 0;
+            let committed = next() % 2 == 0;
+            let spawns = next() % 12;
+            let decision = sweep_decision(stopped, committed, spawns);
+            if stopped || committed {
+                assert_eq!(decision, SweepDecision::Delete);
+            } else if spawns > MAX_JOB_SPAWNS {
+                assert_eq!(decision, SweepDecision::DeadLetter);
+            } else {
+                assert_eq!(decision, SweepDecision::Replay);
+            }
+            // Replay is bounded: repeated crash+replay reaches dead-letter.
+            let mut count = spawns;
+            let mut steps = 0;
+            while sweep_decision(false, false, count) == SweepDecision::Replay {
+                count += 1;
+                steps += 1;
+                assert!(steps <= MAX_JOB_SPAWNS + 1);
+            }
+        }
     }
 }

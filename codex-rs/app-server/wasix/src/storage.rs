@@ -555,6 +555,62 @@ impl Store {
             .collect()
     }
 
+    fn valid_turn_id(turn_id: &str) -> Result<()> {
+        ensure!(
+            !turn_id.is_empty()
+                && turn_id.len() <= 128
+                && turn_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid webhook turn id"
+        );
+        Ok(())
+    }
+
+    /// Persisted count of how many times a webhook job has been
+    /// spawned (initial delivery plus sweep replays). Each spawn
+    /// publishes the next numbered slot; the rename arbitrates
+    /// replicas, and the count survives instance death, so a
+    /// crash-looping poison-pill job can be dead-lettered instead
+    /// of replayed forever.
+    pub(crate) fn record_webhook_spawn(&self, turn_id: &str) -> Result<u32> {
+        Self::valid_turn_id(turn_id)?;
+        let root = self.root.join("webhook-spawns-v1").join(turn_id);
+        fs::create_dir_all(&root)?;
+        for n in 1..=64u32 {
+            if self.publish(&root.join(n.to_string()), &n.to_be_bytes()).is_ok() {
+                return Ok(n);
+            }
+        }
+        Ok(64)
+    }
+
+    pub(crate) fn webhook_spawn_count(&self, turn_id: &str) -> u32 {
+        let root = self.root.join("webhook-spawns-v1").join(turn_id);
+        (1..=64u32)
+            .filter(|n| root.join(n.to_string()).is_dir())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Move a job out of the replay set after too many spawns. The
+    /// payload is retained under webhook-dead-letter-v1 for operator
+    /// inspection; spawn slots stay, so a redelivery of the same
+    /// receipt dead-letters again instead of restarting the loop.
+    pub(crate) fn dead_letter_webhook_job(&self, turn_id: &str) {
+        if Self::valid_turn_id(turn_id).is_err() {
+            return;
+        }
+        let job = self.root.join("webhook-jobs-v1").join(turn_id);
+        if let Ok(bytes) = read_record(&job, 64 * 1024) {
+            let root = self.root.join("webhook-dead-letter-v1");
+            let _ = fs::create_dir_all(&root);
+            let _ = self.publish(&root.join(turn_id), &bytes);
+        }
+        self.delete_webhook_job(turn_id);
+        self.release_webhook_claim(turn_id);
+    }
+
     pub(crate) fn heartbeat_root(&self) -> PathBuf {
         self.root.join("heartbeats-v1")
     }
@@ -932,6 +988,28 @@ pub(crate) mod tests {
             assert!(store.claim_webhook("turn-1", 1020, 120)?);
             assert!(store.claim_webhook("turn-1", 1200, 120)?);
             assert!(store.claim_webhook("../escape", 1200, 120).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn webhook_spawn_counter_survives_reopen_and_dead_letters() -> Result<()> {
+        with_store(|store, _id| {
+            store.save_webhook_job("turn-1", b"{\"scope\":\"s\"}")?;
+            assert_eq!(store.record_webhook_spawn("turn-1")?, 1);
+            assert_eq!(store.record_webhook_spawn("turn-1")?, 2);
+            let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            assert_eq!(reopened.webhook_spawn_count("turn-1"), 2);
+            assert_eq!(reopened.record_webhook_spawn("turn-1")?, 3);
+            reopened.dead_letter_webhook_job("turn-1");
+            assert!(reopened.webhook_jobs().is_empty());
+            assert_eq!(reopened.webhook_spawn_count("turn-1"), 3);
+            let dead = reopened
+                .root()
+                .join("webhook-dead-letter-v1")
+                .join("turn-1");
+            assert_eq!(read_record(&dead, 1024)?, b"{\"scope\":\"s\"}");
+            assert!(reopened.record_webhook_spawn("../escape").is_err());
             Ok(())
         })
     }
