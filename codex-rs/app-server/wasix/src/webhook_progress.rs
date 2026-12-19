@@ -13,6 +13,7 @@ pub(crate) enum Notice {
     Working,
     Completed,
     Failed,
+    Stopped,
 }
 
 impl Notice {
@@ -22,6 +23,7 @@ impl Notice {
             Self::Working => "still working",
             Self::Completed => "finished",
             Self::Failed => "failed",
+            Self::Stopped => "stopped",
         }
     }
 }
