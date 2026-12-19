@@ -109,8 +109,9 @@ model.
 - The [bundled Astra profile](../../models-manager/models.json) maps `ultra`
   to `xhigh` and `persistent` to the internal wire value `disabled`. Pass
   `persistent` to the app server. It adds the native task and follow-through
-  guidance adapted to WASIX tools. Neither preset changes `OPENAI_MODEL` or
-  enables subagents. Verify that the provider accepts the wire value.
+  guidance adapted to WASIX tools. Both presets preserve the selected model
+  and [subagent defaults](AGENTS_WASIX.md). Verify that the provider accepts
+  the wire value.
 
 ## Renewable budgets
 
@@ -192,8 +193,10 @@ cancellation method undoes remote actions or charges.
 - Recovery reopens the model and MCP clients. It checks the saved thread
   revision, expanded input including skill instructions, deployment settings
   for model, owner and tool routing, and the ChatGPT login identity.
-  Changed settings or exhausted attempts can
-  block the turn. A turn already committed under the same ID takes precedence.
+  Changes to the effective subagent settings or enabled skill scripts can
+  block recovery, including when an upgrade enables tools by default.
+  Drain pending work before an upgrade. A turn already committed under
+  the same ID takes precedence.
 - The worker may repeat an interrupted model request and incur another
   charge. It skips tool results already saved at a safe checkpoint. A crash
   during a tool batch, live subagent or yielded JavaScript session, or final

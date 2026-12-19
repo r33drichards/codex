@@ -27,7 +27,11 @@ class Steer(test.Mock):
 def threads():
     with test.fixture() as server, TemporaryDirectory() as volume:
         server.RequestHandlerClass = Steer
-        with test.host(server, volume) as url, session(url) as c:
+        notices = {
+            "thread/name/updated", "thread/readState/changed",
+            "thread/reverted", "thread/archived",
+        }
+        with test.host(server, volume) as url, session(url, notifications=notices) as c:
             tid = start(c)
             p = {"threadId": tid, "input": [{"type": "text", "text": "original"}]}
             turn = c.rpc("turn/start", p, "TurnStartResponse")["turn"]["id"]
@@ -50,9 +54,40 @@ def threads():
             assert reply["id"] == rid
             hits = reply["result"]
             assert hits["data"][0]["thread"]["id"] == tid
+            # Editing properties must leave both the transcript and live
+            # model context intact, including after the next revision.
+            query = {"threadId": tid}
+            c.rpc("thread/name/set", dict(query, name="  Example  "), "ThreadSetNameResponse")
+            event = c.receive()
+            assert event["method"] == "thread/name/updated"
+            assert event["params"] == dict(query, threadName="Example")
+            test.validator("ThreadNameUpdatedNotification").validate(event["params"])
+            git = dict(query, gitInfo={"branch": "feature/sessions"})
+            patched = c.rpc("thread/metadata/update", git, "ThreadMetadataUpdateResponse")
+            assert patched["thread"]["gitInfo"] == git["gitInfo"]
+            assert c.rpc("thread/read", query, "ThreadReadResponse")["thread"]["turns"] == []
+            saved = c.rpc("thread/read", dict(query, includeTurns=True), "ThreadReadResponse")
+            assert [t["id"] for t in saved["thread"]["turns"]] == [turn, second["id"]]
+            page = c.rpc("thread/turns/list", dict(query, limit=1), "ThreadTurnsListResponse")
+            assert page["data"][0]["id"] == second["id"]
+            older = dict(query, cursor=page["nextCursor"], itemsView="notLoaded")
+            page = c.rpc("thread/turns/list", older, "ThreadTurnsListResponse")
+            assert page["data"][0]["id"] == turn and page["data"][0]["items"] == []
+            items = c.rpc("thread/items/list", dict(query, turnId=turn), "ThreadItemsListResponse")
+            assert items["data"][0]["item"]["type"] == "userMessage"
+            op = dict(query, operation={"type": "read"}, expectedRevision=saved["readState"]["revision"])
+            rid = c.send("thread/readState/update", op)
+            reply = c.receive()
+            assert reply["id"] == rid and reply["result"]["readState"]["firstUnread"] is None
+            notice = c.receive()
+            assert notice["method"] == "thread/readState/changed"
+            test.validator("ThreadReadStateChangedNotification").validate(notice["params"])
+            assert notice["params"] == dict(query, readState=reply["result"]["readState"])
+            assert c.rpc("thread/readState/update", op) == -32602
             with session(url) as peer:
                 fork = peer.rpc("thread/fork", {"threadId": tid}, "ThreadForkResponse")["thread"]
                 assert fork["id"] != tid and len(fork["turns"]) == 2
+                assert fork["forkedFromId"] == tid and fork["name"] == "Example"
                 page = peer.rpc("thread/list", {"limit": 1}, "ThreadListResponse")
                 more = peer.rpc("thread/list", {"cursor": page["nextCursor"]}, "ThreadListResponse")
                 assert len(more["data"]) == 1 and more["data"] != page["data"]
@@ -66,7 +101,18 @@ def threads():
             notice = c.receive()
             assert notice["method"] == "thread/archived" and notice["params"]["threadId"] == tid
             test.validator("ThreadArchivedNotification").validate(notice["params"])
-        with test.host(server, volume) as url, session(url) as c:
+            paged = start(c, historyMode="paginated")
+            newest = c.turn(paged, "paged", "answer paged")
+        with test.host(server, volume) as url, session(url, notifications={"thread/unarchived"}) as c:
+            bootstrap = {"threadId": paged, "initialTurnsPage": {"limit": 1}}
+            latest = c.rpc("thread/resume", bootstrap, "ThreadResumeResponse")
+            assert latest["thread"]["historyMode"] == "paginated"
+            assert latest["thread"]["turns"] == []
+            assert latest["initialTurnsPage"]["data"][0]["id"] == newest["id"]
+            hydrate = {"threadId": paged, "cursor": latest["turnsBackwardsCursor"]}
+            page = c.rpc("thread/turns/list", hydrate, "ThreadTurnsListResponse")
+            assert page["data"][0]["id"] == newest["id"]
+            assert page["itemsRevision"] == latest["itemsRevision"]
             assert c.rpc("thread/resume", {"threadId": tid}) == -32602
             assert c.rpc("thread/list", {"archived": True}, "ThreadListResponse")["data"][0]["id"] == tid
             c.rpc("thread/unarchive", {"threadId": tid}, "ThreadUnarchiveResponse")
@@ -74,17 +120,25 @@ def threads():
             assert notice["method"] == "thread/unarchived" and notice["params"]["threadId"] == tid
             test.validator("ThreadUnarchivedNotification").validate(notice["params"])
             saved = c.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"]
+            assert saved["name"] == "Example" and saved["gitInfo"] == git["gitInfo"]
             assert len(saved["turns"]) == 2
             assert "redirect" in json.dumps(saved["turns"][0])
-            with session(url) as peer:
+            with session(url, notifications={"thread/deleted"}) as peer:
                 original = peer.rpc("thread/resume", {"threadId": fork["id"]}, "ThreadResumeResponse")
                 assert original["thread"]["turns"][1]["id"] == second["id"]
                 rid = peer.send("thread/rollback", {"threadId": fork["id"], "numTurns": 1})
                 reply = peer.receive()
                 assert reply["id"] == rid and len(reply["result"]["thread"]["turns"]) == 1
+                peer.rpc("thread/delete", {"threadId": fork["id"]}, "ThreadDeleteResponse")
+                notice = peer.receive()
+                assert notice["method"] == "thread/deleted" and notice["params"]["threadId"] == fork["id"]
+                test.validator("ThreadDeletedNotification").validate(notice["params"])
+                assert peer.rpc("thread/read", {"threadId": fork["id"]}) == -32602
 
 
 class Children(Agents):
+    parent_prompt = "delegate"
+
     def parent(self, outputs):
         if "spawn" not in outputs:
             return [call("spawn", "spawn_agent", message="first")]
@@ -111,15 +165,14 @@ class Children(Agents):
 
 
 def children():
-    env = {"CODEX_SUBAGENTS": "1", "CODEX_PERSISTENT_SUBAGENTS": "1"}
     with test.fixture() as server, TemporaryDirectory() as volume:
         server.RequestHandlerClass = Children
-        with test.host(server, volume, extra_env=env) as url, session(url) as c:
+        with test.host(server, volume) as url, session(url) as c:
             tid = start(c)
             c.turn(tid, "delegate", "saved")
             assert len(c.rpc("thread/list", {}, "ThreadListResponse")["data"]) == 1
         server.release.set()
-        with test.host(server, volume, extra_env=env) as url, session(url) as c:
+        with test.host(server, volume) as url, session(url) as c:
             c.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
             c.turn(tid, "continue", "restored")
 

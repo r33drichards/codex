@@ -16,7 +16,11 @@ PRIVATE = {"name": "private", "script": "hidden.js", "arguments": {}}
 
 class ScriptModel(test.Mock):
     def respond(self, step):
-        if step in (1, 2, 4, 6):
+        if step == 8:
+            self.server.stalled.set()
+            assert self.server.release.wait(15)
+            item = test.message("waiting")
+        elif step in (1, 2, 4, 6, 9, 11):
             item = test.call(f"script-{step}", "", TOOL)
             item["arguments"] = json.dumps(ARGS if step == 2 else PRIVATE)
         else:
@@ -29,8 +33,15 @@ class ScriptModel(test.Mock):
         )
 
 
-def run_turn(client, tid, item):
-    client.rpc("turn/start", {"threadId": tid, "input": [item]}, "TurnStartResponse")
+def run_turn(server, client, tid, item, steer=None):
+    params = {"threadId": tid, "input": [item]}
+    turn = client.rpc("turn/start", params, "TurnStartResponse")["turn"]
+    if steer is not None:
+        assert client.receive()["method"] == "turn/started"
+        assert server.stalled.wait(10)
+        control = {"threadId": tid, "expectedTurnId": turn["id"], "input": [steer]}
+        client.rpc("turn/steer", control, "TurnSteerResponse")
+        server.release.set()
     while True:
         event = client.receive()
         test.validator(test.NOTIFICATIONS[event["method"]]).validate(event["params"])
@@ -43,7 +54,7 @@ def run_turn(client, tid, item):
 def check(server, root):
     server.RequestHandlerClass = ScriptModel
     install(root)
-    write(root, "skills/private/scripts/hidden.js", "console.log('explicit only')")
+    write(root, "skills/private/scripts/hidden.js", "console.log(skillInput.label || 'explicit only')")
     write(root, "skills/demo/scripts/ignored.sh", "echo never")
     write(
         root,
@@ -54,13 +65,16 @@ def check(server, root):
         console.log(JSON.stringify([result.content[0].text, typeof codex]));
         """,
     )
-    for env in [{}, {"CODEX_QUICKJS": "0", "CODEX_SKILL_SCRIPTS": "1"}]:
+    for env in [
+        {"CODEX_SKILL_SCRIPTS": "0"},
+        {"CODEX_QUICKJS": "0", "CODEX_SKILL_SCRIPTS": "1"},
+    ]:
         with test.host(server, extensions=root, extra_env=env) as url, session(url) as client:
             assert raw_rpc(client, LIST, {}) == {"scripts": {}}
             tid = start(client, expect_ephemeral=True)
             assert client.rpc(RUN, {"threadId": tid, **ARGS}) == -32602
 
-    env = {"CODEX_SKILL_SCRIPTS": "1", "CODEX_EXTENSION_MANAGEMENT": "1"}
+    env = {"CODEX_EXTENSION_MANAGEMENT": "1"}
     with test.host(server, extensions=root, extra_env=env) as url:
         # Disabling the owning skill withdraws scripts on already-open sockets.
         with session(url) as client:
@@ -73,7 +87,9 @@ def check(server, root):
             assert "docs:guide" not in raw_rpc(client, LIST, {})["scripts"]
             assert client.rpc(RUN, {"threadId": tid, **ARGS}) == -32602
 
-    env = {"CODEX_SKILL_SCRIPTS": "1", "CODEX_QUICKJS_PIPE": "1"}
+    # Scripts and /extensions discovery are both enabled by default. The
+    # pipe is enabled separately to ensure scripts cannot access it.
+    env = {"CODEX_QUICKJS_PIPE": "1"}
     with test.host(server, extensions=root, extra_env=env) as url, session(url) as client:
         assert raw_rpc(client, LIST, {}) == {
             "scripts": {"docs:guide": ["echo.ts"], "private": ["hidden.js"]}
@@ -86,11 +102,14 @@ def check(server, root):
             {"script": "/data/file.js"},
             {"name": "demo", "script": "ignored.sh"},
             {"arguments": []},
+            {"input": {}},  # Cannot send both input and arguments.
             {"code": "console.log(1)"},
         ]:
             assert client.rpc(RUN, {**values, **invalid}) == -32602
         private = raw_rpc(client, RUN, {"threadId": tid, **PRIVATE})
         assert private["output"].strip() == "explicit only"
+        alias = {"threadId": tid, "name": "private", "script": "hidden.js", "input": {"label": "ok"}}
+        assert raw_rpc(client, RUN, alias)["output"].strip() == "ok"
         data = {"text": '"); throw Error("unquoted"); //\n` ${1} " 🍀'}
         result = raw_rpc(client, RUN, {**values, "arguments": data})
         assert json.loads(result["output"]) == [data["text"], "undefined"]
@@ -99,7 +118,7 @@ def check(server, root):
         assert not server.samples
 
         prompt = {"type": "text", "text": "Use the script"}
-        items = run_turn(client, tid, prompt)
+        items = run_turn(server, client, tid, prompt)
         host = [item for item in items if item["type"] == "dynamicToolCall"]
         assert [(i["tool"], i["success"]) for i in host] == [(TOOL, False), (TOOL, True)]
         (nested,) = [i for i in items if i["type"] == "mcpToolCall"]
@@ -110,14 +129,24 @@ def check(server, root):
         assert "explicit only" not in json.dumps(denied)
         output = json.loads(invoked["input"][-1]["output"])["output"]
         assert json.loads(output) == ["hello", "undefined"]
+        (installed,) = client.rpc("skills/list", {}, "SkillsListResponse")["data"]
         explicit = {
             "type": "skill",
             "name": "private",
-            "path": "/extensions/skills/private/SKILL.md",
+            "path": next(s["path"] for s in installed["skills"] if s["name"] == "private"),
         }
-        run_turn(client, tid, explicit)
-        run_turn(client, tid, prompt)
+        run_turn(server, client, tid, explicit)
+        run_turn(server, client, tid, prompt)
         selected, success, following, denied = server.samples[3:]
+        assert "hidden.js" in json.dumps(selected["tools"])
+        assert "explicit only" in success["input"][-1]["output"]
+        assert "hidden.js" not in json.dumps(following["tools"])
+        assert "error" in json.loads(denied["input"][-1]["output"])
+        # Only the current turn can gain a script through steering.
+        run_turn(server, client, tid, prompt, steer=explicit)
+        run_turn(server, client, tid, prompt)
+        before, selected, success, following, denied = server.samples[7:]
+        assert "hidden.js" not in json.dumps(before["tools"])
         assert "hidden.js" in json.dumps(selected["tools"])
         assert "explicit only" in success["input"][-1]["output"]
         assert "hidden.js" not in json.dumps(following["tools"])

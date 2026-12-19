@@ -35,12 +35,15 @@ to events without exposing any tools.
   or resume when both flags are true. Each entry has a nonempty `name`,
   optional object `arguments` and optional `enabled` (defaults to true).
   Set `enabled` to false to pause an entry. Omit the list for explicit
-  subscriptions only. Changing deployment settings requires a restart.
+  subscriptions only. After changing a mounted server configuration, use
+  [`config/mcpServer/reload`](MULTI_MCP.md#reloading-the-catalog) to restart
+  automatic listeners. Recreate explicit subscriptions after a reload.
 
-Each connection owns its streams. Scope automatic subscriptions to an
-appropriate deployment because multiple clients may each receive the
-same event. Automatic streams have no client subscription IDs or raw
-lifecycle notifications. They work without experimental client methods.
+Each loaded thread owns its streams. The same event can trigger turns on
+multiple threads, including threads on a single connection. Scope the
+subscription filters accordingly. Automatic streams have no client
+subscription IDs or raw lifecycle notifications. They work without
+experimental client methods.
 
 ## Control a stream from a client
 
@@ -82,8 +85,9 @@ untrusted. A wake sends normal turn and item notifications without a
 client `turn/start` request.
 
 - Each loaded thread processes queued events after its active turn finishes.
-  Explicit subscription IDs must be unique on the socket. The queue holds 16 notices and applies
-  backpressure to readers. Each thread supports up to 64 streams.
+  Other threads can process events independently. Each thread supports 64
+  streams and a queue of 16 notices that applies backpressure to readers.
+  Explicit subscription IDs must be unique across the socket.
   Filter size is limited to 16 KiB and each SSE notification to 64 KiB.
 - Each loaded thread admits at most eight event wakes per rolling minute.
   All streams on that thread share the last 128 admitted event identities.

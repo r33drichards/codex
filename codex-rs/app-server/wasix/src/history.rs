@@ -1,22 +1,28 @@
 //! v2 history reads project only the committed display transcript. Cursors bind
 //! to stable turn IDs and offsets, so new appends don't shift previous pages.
-use crate::management::metadata;
+use crate::management::{metadata, read_state, records, search};
 use crate::storage::{Snapshot, Store};
 use crate::thread::Thread;
 use anyhow::{Context, Result, ensure};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
-pub fn handles(method: &str) -> bool {
+pub fn is_read(method: &str) -> bool {
     matches!(
         method,
         "thread/read"
             | "thread/turns/list"
             | "thread/items/list"
             | "thread/items/read"
-            | "thread/name/set"
-            | "thread/metadata/update"
+            | "thread/images/read"
+            | "thread/metadata/list"
+            | "thread/timeline/list"
+            | "thread/searchOccurrences"
     )
+}
+
+pub fn handles(method: &str) -> bool {
+    is_read(method) || matches!(method, "thread/name/set" | "thread/metadata/update")
 }
 
 pub fn notification(method: &str, p: &Value) -> Option<Value> {
@@ -39,29 +45,20 @@ pub async fn request(
     active: Option<&mut Thread>,
     method: &str,
     p: &Value,
-    experimental: bool,
 ) -> Result<Value> {
     let id = ThreadId::from_string(p["threadId"].as_str().context("missing thread ID")?)?;
     ensure!(id.to_string() == p["threadId"], "invalid thread ID");
     let active = active.filter(|t| t.core.id == id);
     if let Some(t) = active.as_deref().filter(|t| !t.is_durable()) {
-        ensure!(
-            method == "thread/read"
-                && (p.get("includeTurns").is_none() || p["includeTurns"] == false),
-            "ephemeral history unavailable"
-        );
-        let snapshot = Snapshot {
-            created_at: Some(t.opened_at),
-            effort: t.effort,
-            model: Some(t.effective_model().to_owned()),
-            ..Default::default()
-        };
-        return Ok(json!({"thread":metadata(id,&snapshot,true)}));
+        let mut s = t.transcript.lock().unwrap_or_else(|e| e.into_inner());
+        s.effort = t.effort;
+        s.model = Some(t.effective_model().to_owned());
+        s.created_at = Some(t.opened_at);
+        if is_read(method) {
+            return read(id, &s, method, p, true);
+        }
+        return update(id, &mut s, method, p, true);
     }
-    ensure!(
-        method != "thread/items/read" || experimental,
-        "experimental API required"
-    );
     let store = storage.context("durability required")?.clone();
     let revision = active.as_deref().map(Thread::revision);
     let method = method.to_owned();
@@ -82,31 +79,15 @@ pub async fn request(
                     .is_none(),
                 "pending turn"
             );
-            let reply = if method == "thread/name/set" {
-                s.info.name = Some(text(&p["name"])?.to_owned());
-                json!({})
-            } else {
-                update_git(&mut s.info.git_info, &p)?;
-                json!({"thread":metadata(id,&s,false)})
-            };
+            let reply = update(id, &mut s, &method, &p, false)?;
             store.save_info(id, s.revision, &s.retained, &s.info)?;
             return Ok((reply, Some(s.revision + 1)));
         }
-        if method == "thread/read" {
-            ensure!(
-                p.get("includeTurns").is_none() || p["includeTurns"].is_boolean(),
-                "invalid includeTurns"
-            );
-            let mut thread = metadata(id, &s, false);
-            if revision.is_none() {
-                thread["status"] = json!({"type":"notLoaded"});
-            }
-            if p["includeTurns"] == true {
-                thread["turns"] = Value::Array(s.turns);
-            }
-            return Ok((json!({"thread":thread}), None));
+        let mut reply = read(id, &s, &method, &p, false)?;
+        if method == "thread/read" && revision.is_none() {
+            reply["thread"]["status"] = json!({"type":"notLoaded"});
         }
-        Ok((page(id, &s, &method, &p)?, None))
+        Ok((reply, None))
     })
     .await??;
     if let (Some(t), Some(revision)) = (active, changed) {
@@ -114,6 +95,44 @@ pub async fn request(
         t.revision = revision;
     }
     Ok(reply)
+}
+
+fn update(
+    id: ThreadId,
+    s: &mut Snapshot,
+    method: &str,
+    p: &Value,
+    ephemeral: bool,
+) -> Result<Value> {
+    let mut info = s.info.clone();
+    match method {
+        "thread/name/set" => info.name = Some(text(&p["name"])?.to_owned()),
+        "thread/metadata/update" => {
+            ensure!(
+                p["projectId"].is_null() || p["projectId"] == "",
+                "unknown project"
+            );
+            if !p["daybreakEnabled"].is_null() {
+                info.daybreak_enabled =
+                    Some(p["daybreakEnabled"].as_bool().context("invalid choice")?);
+            }
+            if !p["gitInfo"].is_null() {
+                update_git(&mut info.git_info, p)?;
+            } else {
+                ensure!(
+                    p["projectId"] == "" || !p["daybreakEnabled"].is_null(),
+                    "empty metadata"
+                );
+            }
+        }
+        _ => anyhow::bail!("unknown update"),
+    }
+    s.info = info;
+    Ok(if method == "thread/metadata/update" {
+        json!({"thread":metadata(id,s,ephemeral)})
+    } else {
+        json!({})
+    })
 }
 
 fn text(v: &Value) -> Result<&str> {
@@ -125,10 +144,7 @@ fn text(v: &Value) -> Result<&str> {
 
 fn update_git(info: &mut Value, p: &Value) -> Result<()> {
     let patch = p["gitInfo"].as_object().context("missing gitInfo")?;
-    ensure!(
-        !patch.is_empty() && p["projectId"].is_null() && p["daybreakEnabled"].is_null(),
-        "unsupported metadata patch"
-    );
+    ensure!(!patch.is_empty(), "unsupported metadata patch");
     for (k, v) in patch {
         ensure!(
             matches!(k.as_str(), "branch" | "sha" | "originUrl"),
@@ -173,9 +189,30 @@ impl Row<'_> {
         json!([id, scope, self.turn["id"], self.item, inclusive]).to_string()
     }
 
-    fn render(&self, view: &str) -> Value {
+    fn render(&self, view: &str, p: &Value) -> Value {
         if let Some(index) = self.item {
-            return json!({"turnId":self.turn["id"],"item":self.turn["items"][index]});
+            let mut item = self.turn["items"][index].clone();
+            let defer = &p["deferOutput"];
+            if p["deferImages"] == true {
+                defer_images(&mut item, &self.turn["id"]);
+            }
+            let mut entry = json!({"turnId":self.turn["id"],"startedAtMs":item["startedAtMs"],"completedAtMs":item["completedAtMs"]});
+            if item["type"] == "mcpToolCall"
+                && item["status"] == "completed"
+                && defer["mcpToolCall"] == true
+                && item["result"]["content"].as_array().is_some_and(|content| {
+                    !content.is_empty()
+                        && content
+                            .iter()
+                            .all(|c| c["type"] == "text" && c["text"].is_string())
+                })
+                && item["result"]["structuredContent"].is_null()
+            {
+                item["result"] = Value::Null;
+                entry["outputDeferred"] = json!(true);
+            }
+            entry["item"] = item;
+            return entry;
         }
         let mut turn = self.turn.clone();
         turn["itemsView"] = json!(view);
@@ -193,6 +230,14 @@ impl Row<'_> {
                 index += 1;
                 keep
             });
+        }
+        if p["deferImages"] == true
+            && view == "summary"
+            && let Some(items) = turn["items"].as_array_mut()
+        {
+            for item in items {
+                defer_images(item, &self.turn["id"]);
+            }
         }
         turn
     }
@@ -214,6 +259,149 @@ pub fn heads(id: ThreadId, s: &Snapshot) -> Value {
     })
 }
 
+pub fn turns(id: ThreadId, s: &Snapshot, p: &Value) -> Result<Value> {
+    ensure!(p.is_object(), "invalid page");
+    page(id, s, "thread/turns/list", p)
+}
+
+pub(crate) fn turn_cursor(id: ThreadId, t: &Value) -> String {
+    Row {
+        turn: t,
+        item: None,
+    }
+    .cursor(id, "turns", true)
+}
+
+pub(crate) fn limit(p: &Value, default: usize, max: usize) -> Result<usize> {
+    if p["limit"].is_null() {
+        return Ok(default);
+    }
+    let n = p["limit"].as_u64().context("invalid limit")?;
+    ensure!(n > 0 && n <= max as u64, "invalid limit");
+    Ok(n as usize)
+}
+
+fn defer_images(item: &mut Value, turn_id: &Value) {
+    if item["type"] != "userMessage" {
+        return;
+    }
+    let id = item["id"].clone();
+    if let Some(content) = item["content"].as_array_mut() {
+        for (index, input) in content.iter_mut().enumerate() {
+            if input["type"] == "image"
+                && input["url"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("data:"))
+            {
+                *input = json!({"type":"image","detail":input["detail"],
+                    "imageRef":{"turnId":turn_id,"itemId":id,"index":index,
+                    "width":null,"height":null,"sourceKey":null}});
+            }
+        }
+    }
+}
+
+fn scoped<'a>(s: &'a Snapshot, p: &Value) -> Result<&'a [Value]> {
+    if p["turnId"].is_null() {
+        return Ok(&s.turns);
+    }
+    let t = s
+        .turns
+        .iter()
+        .find(|t| t["id"] == p["turnId"])
+        .context("unknown turn")?;
+    Ok(std::slice::from_ref(t))
+}
+
+fn image(s: &Snapshot, p: &Value) -> Result<Value> {
+    ensure!(
+        p["turnId"].is_string() && p["sourceKey"].is_null(),
+        "invalid image source"
+    );
+    let index = usize::try_from(p["index"].as_u64().context("image index")?)?;
+    let item = scoped(s, p)?[0]["items"]
+        .as_array()
+        .context("missing items")?
+        .iter()
+        .find(|i| i["id"] == p["itemId"])
+        .context("item unavailable")?;
+    let input = &item["content"][index];
+    ensure!(
+        item["type"] == "userMessage"
+            && input["type"] == "image"
+            && input["url"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("data:")),
+        "not an inline image"
+    );
+    Ok(json!({"url":input["url"]}))
+}
+
+fn timeline(id: ThreadId, s: &Snapshot, p: &Value) -> Result<Value> {
+    let mut rows = Vec::new();
+    for t in &s.turns {
+        rows.push((rows.len(), t, None, true));
+        for item in t["items"].as_array().context("missing items")? {
+            rows.push((rows.len(), t, Some(item), false));
+        }
+        rows.push((rows.len(), t, None, false));
+    }
+    let key = |(i, t, _, _): &(usize, &Value, Option<&Value>, bool)| {
+        format!("{id}/timeline/{}/{i}", t["id"].as_str().unwrap_or_default())
+    };
+    let start = if p["cursor"].is_null() {
+        0
+    } else {
+        rows.iter()
+            .position(|row| key(row) == p["cursor"])
+            .context("unknown cursor")?
+    };
+    let end = (start + limit(p, 25, 100)?).min(rows.len());
+    let data: Vec<_> = rows[start..end].iter().map(
+        |(i, t, item, start)| match item {
+            Some(item) => json!({"type":"item","position":i,"turnId":t["id"],"item":item}),
+            None if *start => {
+                json!({"type":"turnStarted","position":i,"turnId":t["id"],"startedAt":t["startedAt"]})
+            }
+            None => {
+                json!({"type":"turnCompleted","position":i,"turnId":t["id"],"startedAt":t["startedAt"],
+                "status":t["status"],"completedAt":t["completedAt"],"error":t["error"],"durationMs":t["durationMs"]})
+            }
+        },
+    ).collect();
+    Ok(
+        json!({"data":data,"nextCursor":rows.get(end).map(key),"activeRealtimeSessionAtPageStart":null}),
+    )
+}
+
+pub fn read(id: ThreadId, s: &Snapshot, method: &str, p: &Value, ephemeral: bool) -> Result<Value> {
+    ensure!(p["threadId"] == id.to_string(), "invalid thread");
+    ensure!(
+        p["deferImages"].is_null() || p["deferImages"].is_boolean(),
+        "invalid deferImages"
+    );
+    match method {
+        "thread/read" => {
+            ensure!(
+                p.get("includeTurns").is_none() || p["includeTurns"].is_boolean(),
+                "invalid includeTurns"
+            );
+            let mut thread = metadata(id, s, ephemeral);
+            if p["includeTurns"] == true {
+                thread["turns"] = json!(s.turns);
+            }
+            Ok(json!({"thread":thread,"readState":(!ephemeral).then(||read_state(id,s))}))
+        }
+        "thread/turns/list" => turns(id, s, p),
+        "thread/items/list" | "thread/items/read" => page(id, s, method, p),
+        "thread/images/read" => image(s, p),
+        "thread/metadata/list" => records::list(id, s, p),
+        "thread/timeline/list" => timeline(id, s, p),
+        "thread/searchOccurrences" => search::occurrences(id, s, p),
+        _ => anyhow::bail!("unknown read method"),
+    }
+}
+
 fn page(id: ThreadId, s: &Snapshot, method: &str, p: &Value) -> Result<Value> {
     let turns = method == "thread/turns/list";
     let target = if turns || p["turnId"].is_null() {
@@ -228,14 +416,16 @@ fn page(id: ThreadId, s: &Snapshot, method: &str, p: &Value) -> Result<Value> {
     };
     let scope = target.unwrap_or(if turns { "turns" } else { "items" });
     ensure!(
-        p["deferImages"].is_null() || p["deferImages"] == false,
-        "unsupported image deferral"
+        p["deferImages"].is_null() || p["deferImages"].is_boolean(),
+        "invalid deferImages"
     );
+    let defer = &p["deferOutput"];
     ensure!(
-        p["deferOutput"].is_null()
-            || p["deferOutput"]
+        defer.is_null()
+            || defer
                 .as_object()
-                .is_some_and(|m| m.values().all(|v| v == false)),
+                .is_some_and(|fields| fields.iter().all(|(k, v)| v.is_boolean()
+                    && (*v == false || (k == "mcpToolCall" && target.is_some())))),
         "unsupported output deferral"
     );
     let mut rows = Vec::new();
@@ -260,7 +450,7 @@ fn page(id: ThreadId, s: &Snapshot, method: &str, p: &Value) -> Result<Value> {
         let data: Vec<_> = rows
             .iter()
             .filter(|row| row.item_id().is_some_and(|v| ids.contains(v)))
-            .map(|row| row.render("full"))
+            .map(|row| row.render("full", p))
             .collect();
         return Ok(json!({"data":data}));
     }
@@ -309,9 +499,9 @@ fn page(id: ThreadId, s: &Snapshot, method: &str, p: &Value) -> Result<Value> {
     let selected = &rows[start..end];
     let next = (end < rows.len()).then(|| rows[end - 1].cursor(id, scope, false));
     let backwards = selected.first().map(|row| row.cursor(id, scope, true));
-    let data: Vec<_> = selected.iter().map(|row| row.render(view)).collect();
+    let data: Vec<_> = selected.iter().map(|row| row.render(view, p)).collect();
     let mut page = json!({"data":data,"nextCursor":next,"backwardsCursor":backwards});
-    if turns && view == "notLoaded" {
+    if turns {
         page["itemsRevision"] = json!(revision(id, s));
     }
     Ok(page)

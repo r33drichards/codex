@@ -90,6 +90,8 @@ enum Frame {
 pub(crate) enum Conn {
     Ws(WebSocket),
     Thread {
+        thread_id: codex_protocol::ThreadId,
+        unsubscribe: Option<Value>,
         incoming: mpsc::Receiver<String>,
         outgoing: mpsc::Sender<crate::multiplex::Output>,
     },
@@ -122,10 +124,15 @@ impl Conn {
 
     pub(crate) async fn send_text(&mut self, text: String) -> Result<()> {
         match self {
-            Conn::Thread { outgoing, .. } => outgoing
-                .send(crate::multiplex::Output::Message(serde_json::from_str(
-                    &text,
-                )?))
+            Conn::Thread {
+                thread_id,
+                outgoing,
+                ..
+            } => outgoing
+                .send(crate::multiplex::Output::Message(
+                    *thread_id,
+                    serde_json::from_str(&text)?,
+                ))
                 .await
                 .map_err(|_| anyhow::anyhow!("connection closed")),
             Conn::Ws(ws) => {

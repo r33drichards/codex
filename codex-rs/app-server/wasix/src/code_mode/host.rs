@@ -6,7 +6,7 @@ use codex_code_mode_protocol::{
     NotificationFuture, ToolDefinition, ToolInvocationFuture,
 };
 use codex_core::NestedTools;
-use mcp_js_runtime::{ExecutionContext, ExecutionHost};
+use mcp_js_runtime::{ExecutionContext, ExecutionHost, Runtime};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, OnceLock},
@@ -71,16 +71,19 @@ impl CodeModeSessionDelegate for Delegate {
     fn cell_closed(&self, _: &CellId) {}
 }
 
-// Keep only cancellation signals in the session. A strong reference to the
+// Keep worker signals and unread output in the session. A reference to the
 // host would retain the worker permit after a cell has finished.
 #[derive(Clone, Default)]
 pub(super) struct Worker {
     pub stop: CancellationToken,
     pub closed: CancellationToken,
+    pub exited: CancellationToken,
+    pub buffered: std::collections::VecDeque<Vec<mcp_js_runtime::Event>>,
 }
 
 pub(super) struct Host {
     pub worker: Worker,
+    runtime: Runtime,
     pipes: Option<Arc<Mutex<PipeRegistry>>>,
     draft: Arc<Draft>,
     large_seed: Option<String>,
@@ -94,6 +97,7 @@ pub(super) struct Host {
 }
 impl Host {
     pub(super) fn new(
+        runtime: Runtime,
         tools: Vec<ToolDefinition>,
         delegate: Arc<dyn CodeModeSessionDelegate>,
         draft: Arc<Draft>,
@@ -105,6 +109,7 @@ impl Host {
             .map_err(|_| "QuickJS workers are busy")?;
         Ok(Self {
             worker: Worker::default(),
+            runtime,
             pipes,
             draft,
             large_seed,
@@ -218,6 +223,17 @@ impl ExecutionHost for Host {
             .map(CodeModeToolResult::into_json)
     }
     fn notify(&self, message: &str, ctx: &ExecutionContext) -> bool {
+        if message == "exit:" {
+            // Ask the engine to interrupt the cell even when guest code
+            // catches the JS exception. Preserve all preceding output.
+            self.worker.exited.cancel();
+            let _ = self.runtime.cancel_execution(&ctx.execution_id);
+            return true;
+        }
+        if message == "yield:" || message.starts_with("media:") {
+            // Let the engine buffer this notification in emission order.
+            return false;
+        }
         // Consume private state events even on rejection. Returning false
         // would replay guest data as a public notification on the next wait.
         let Some(message) = message.strip_prefix("notify:") else {

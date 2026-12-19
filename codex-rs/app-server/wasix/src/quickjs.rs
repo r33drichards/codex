@@ -7,14 +7,13 @@ use codex_core::{NestedTools, RemoteTools};
 use mcp_js_runtime::{Config, Runtime, ToolHost};
 use serde_json::{Value, json};
 use std::{
-    env,
     sync::{Arc, OnceLock, mpsc as sync},
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
 pub const TOOL: &str = "run_js";
-const MAX_CODE_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_CODE_BYTES: usize = 32 * 1024;
 const GUEST_SECONDS: u64 = 5;
 pub(crate) const POLICY: &str = r#"
 package mcp.wasi
@@ -34,24 +33,16 @@ static PIPE: OnceLock<bool> = OnceLock::new();
 pub(crate) static WORKERS: Semaphore = Semaphore::const_new(2);
 
 pub fn init() -> Result<()> {
-    let flag = |key: &str, default: bool| -> Result<bool> {
-        Ok(match env::var(key) {
-            Err(env::VarError::NotPresent) => default,
-            Ok(s) if s == "1" => true,
-            Ok(s) if s == "0" => false,
-            _ => bail!("{key} must be 0 or 1"),
-        })
-    };
-    let enabled = flag("CODEX_QUICKJS", true)?;
+    let enabled = crate::flag("CODEX_QUICKJS", true)?;
     CELLS
-        .set(enabled && flag("CODEX_CODE_MODE", true)?)
+        .set(enabled && crate::flag("CODEX_CODE_MODE", true)?)
         .map_err(|_| anyhow::anyhow!("Code Mode already configured"))?;
     SKILL_SCRIPTS
-        .set(enabled && flag("CODEX_SKILL_SCRIPTS", false)?)
+        .set(enabled && crate::flag("CODEX_SKILL_SCRIPTS", true)?)
         .map_err(|_| anyhow::anyhow!("Skill scripts already configured"))?;
     // The self-pipe gives guest code the full app-server API, as trusted as
     // an authenticated client. It stays off unless the operator opts in.
-    PIPE.set(enabled && flag("CODEX_QUICKJS_PIPE", false)?)
+    PIPE.set(enabled && crate::flag("CODEX_QUICKJS_PIPE", false)?)
         .map_err(|_| anyhow::anyhow!("QuickJS pipe already configured"))?;
     ENABLED
         .set(enabled)

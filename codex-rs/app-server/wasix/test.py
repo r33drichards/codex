@@ -20,6 +20,14 @@ from websockets.sync.client import connect
 
 SCHEMA = Path(__file__).resolve().parents[2] / "app-server-protocol/schema/json"
 MODEL_TOOL = "mcp__remote__echo"
+AGENT_TOOLS = ["spawn_agent", "wait_agent", "send_input", "close_agent"]
+DURABLE_AGENT_TOOLS = [*AGENT_TOOLS, "list_agents", "resume_agent"]
+THREAD_NOTICES = {
+    "thread/started", "thread/status/changed", "thread/closed",
+    "thread/archived", "thread/unarchived", "thread/deleted",
+    "thread/reverted", "thread/name/updated", "thread/readState/changed",
+    "thread/attachment/updated",
+}
 TEST_TOKEN = None  # Populated when the first host starts its loopback issuer.
 NOTIFICATIONS = {
     "turn/started": "TurnStartedNotification",
@@ -212,7 +220,9 @@ def check_requests(server):
         assert request["model"] == "fixture"
         assert request["stream"] is True and request["instructions"].strip()
         assert request["store"] is False
-        assert [tool["name"] for tool in request["tools"]] == [MODEL_TOOL, "run_js", "exec", "wait"]
+        assert [tool["name"] for tool in request["tools"]] == [
+            MODEL_TOOL, *AGENT_TOOLS, "run_js", "exec", "wait"
+        ]
 
     def outputs(step):
         return [
@@ -254,16 +264,17 @@ def check_requests(server):
 
 
 class Session:
-    def __init__(self, ws):
+    def __init__(self, ws, *, notifications=()):
         self.ws = ws
+        self.notifications = notifications
         self.request_id = 0
 
     def send(self, method, params):
         if method == "initialize":
-            # The fixture exercises turn and item streams in isolation.
+            # Subscribe only to the lifecycle notices this test will validate.
             caps = dict(params.get("capabilities") or {})
             opted_out = set(caps.get("optOutNotificationMethods") or [])
-            opted_out.update(("thread/started", "thread/status/changed", "thread/closed"))
+            opted_out.update(THREAD_NOTICES.difference(self.notifications))
             caps["optOutNotificationMethods"] = sorted(opted_out)
             params = dict(params, capabilities=caps)
             validator("InitializeParams").validate(params)
@@ -481,7 +492,6 @@ def host(
         env["CODEX_HEARTBEAT_TOKEN"] = heartbeat_token
     if extensions is not None:
         args.extend(["--volume", f"{extensions}:/extensions"])
-        env["CODEX_EXTENSIONS_DIR"] = "/extensions"
     for key in remove_env:
         env.pop(key, None)
     env.update(extra_env or {})

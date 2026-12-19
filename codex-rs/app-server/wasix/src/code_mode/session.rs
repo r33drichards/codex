@@ -40,13 +40,44 @@ impl Provider {
         }
     }
 
-    pub(super) fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
+    pub(super) fn resume(&self) -> Option<Arc<dyn CodeModeSession>> {
         let adapter = self
-            .adapter
+            .state
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        *self.adapter.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&adapter);
+        Some(adapter)
+    }
+
+    fn adapter(&self) -> anyhow::Result<Arc<Adapter>> {
+        self.adapter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("Code Mode session unavailable"))?;
+            .ok_or_else(|| anyhow::anyhow!("Code Mode session unavailable"))
+    }
+
+    pub(super) fn stage(&self) -> anyhow::Result<()> {
+        let adapter = self.adapter()?;
+        // Store a point-in-time snapshot. Later writes belong to the next
+        // successful turn, never to the revision currently being committed.
+        self.state
+            .stage(adapter.draft.snapshot().map_err(anyhow::Error::msg)?);
+        if !adapter
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            *self.state.parked.lock().unwrap_or_else(|e| e.into_inner()) = Some(adapter);
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
+        let adapter = self.adapter()?;
         let active = adapter.active.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(active.is_empty(), "Code Mode observations pending");
         adapter.draft.snapshot().map_err(anyhow::Error::msg)
@@ -79,7 +110,7 @@ allow if {{ input.capability == "cancel_execution" }}"#,
                 runtime,
                 draft,
                 active: Arc::default(),
-                state: self.state.clone(),
+                history: AsyncMutex::default(),
                 pipes: self.pipes.clone(),
             });
             *self.adapter.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&adapter);
@@ -92,11 +123,30 @@ allow if {{ input.capability == "cancel_execution" }}"#,
 // entry through that wait so a crash cannot discard buffered output.
 type ActiveCells = Arc<Mutex<HashMap<CellId, Worker>>>;
 
-struct Adapter {
+// mcp-js-runtime's history.rs evicts the oldest *completed* execution
+// when a 65th is submitted, even when wait has not collected its output.
+// Reset the window only after all previous observations have been consumed.
+#[derive(Default)]
+struct HistoryWindow(usize);
+
+impl HistoryWindow {
+    fn reserve(&mut self, pending: usize) -> Result<(), String> {
+        if pending == 0 {
+            self.0 = 0;
+        }
+        if pending >= 8 || self.0 >= 64 {
+            return Err("Collect pending cells with wait before starting another".into());
+        }
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+pub(crate) struct Adapter {
     runtime: Runtime,
+    history: AsyncMutex<HistoryWindow>,
     draft: Arc<Draft>,
     active: ActiveCells,
-    state: Arc<CodeModeState>,
     pipes: Option<SelfPipe>,
 }
 
@@ -148,6 +198,7 @@ impl CodeModeSession for Adapter {
                 .clone()
                 .map(|factory| Arc::new(AsyncMutex::new(PipeRegistry::new(factory))));
             let host = Arc::new(Host::new(
+                self.runtime.clone(),
                 request.enabled_tools,
                 delegate,
                 self.draft.clone(),
@@ -162,6 +213,10 @@ impl CodeModeSession for Adapter {
                 execution_timeout_secs: Some(30),
                 ..Default::default()
             };
+            // Serialize admission through registration so another submission
+            // cannot reset the window while a reserved ID is still in flight.
+            let mut history = self.history.lock().await;
+            history.reserve(self.active.lock().unwrap_or_else(|e| e.into_inner()).len())?;
             let id = CellId::new(
                 self.runtime
                     .submit_execution_async(input)
@@ -175,6 +230,7 @@ impl CodeModeSession for Adapter {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id.clone(), worker);
+            drop(history);
             let ms = request.yield_time_ms.unwrap_or(DEFAULT_EXEC_YIELD_TIME_MS);
             let runtime = self.runtime.clone();
             Ok(StartedCell::from_future(id.clone(), async move {
@@ -203,6 +259,9 @@ impl CodeModeSession for Adapter {
     ) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
         Box::pin(async move {
             let id = request.cell_id;
+            if let Some(outcome) = buffered(&self.active, &id, true) {
+                return Ok(outcome);
+            }
             let worker = self.worker(&id);
             // Signal QuickJS before waking a blocked MCP callback. Cancellation
             // leaves a final observation for the waiter, even for a live cell.
@@ -233,7 +292,7 @@ impl CodeModeSession for Adapter {
             })
             .await
             .map_err(|_| "Code Mode observer stopped")??;
-            Ok(collect(&self.active, id, observation))
+            Ok(collect(&self.active, id, observation, true))
         })
     }
 
@@ -242,7 +301,6 @@ impl CodeModeSession for Adapter {
             for worker in self.stop()? {
                 drain(worker).await?;
             }
-            self.state.stage(self.draft.snapshot()?);
             Ok(())
         })
     }
@@ -275,6 +333,9 @@ async fn observe(
     preempt: Option<CancellationToken>,
     active: ActiveCells,
 ) -> Result<WaitOutcome, String> {
+    if let Some(outcome) = buffered(&active, &id, false) {
+        return Ok(outcome);
+    }
     let observer = runtime.clone();
     let key = id.clone();
     let mut task = tokio::task::spawn_blocking(move || {
@@ -306,17 +367,87 @@ async fn observe(
             drain(worker).await?;
         }
     }
-    Ok(collect(&active, id, observed))
+    Ok(collect(&active, id, observed, false))
 }
 
-fn collect(active: &ActiveCells, id: CellId, observation: Observation) -> WaitOutcome {
-    if !matches!(
-        observation.status,
-        ExecutionStatus::Yielded | ExecutionStatus::Unknown
-    ) {
-        active.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+fn buffered(active: &ActiveCells, id: &CellId, terminate: bool) -> Option<WaitOutcome> {
+    let mut cells = active.lock().unwrap_or_else(|e| e.into_inner());
+    let queue = &mut cells.get_mut(id)?.buffered;
+    let mut output = queue.pop_front()?;
+    if terminate {
+        output.extend(queue.drain(..).flatten());
+    }
+    let status = if queue.is_empty() {
+        cells.remove(id);
+        ExecutionStatus::Completed
+    } else {
+        ExecutionStatus::Yielded
+    };
+    drop(cells);
+    Some(convert(
+        id.clone(),
+        Observation {
+            status,
+            output,
+            error: None,
+        },
+    ))
+}
+
+fn collect(
+    active: &ActiveCells,
+    id: CellId,
+    mut observation: Observation,
+    terminate: bool,
+) -> WaitOutcome {
+    if observation.status != ExecutionStatus::Yielded {
+        let mut cells = active.lock().unwrap_or_else(|e| e.into_inner());
+        if observation.status == ExecutionStatus::Terminated
+            && let Some(worker) = cells.get_mut(&id)
+            && worker.exited.is_cancelled()
+        {
+            observation.status = ExecutionStatus::Completed;
+            // The engine's cancel operation flattens any unread yields.
+            // Restore those boundaries for exit(), except on explicit terminate.
+            if !terminate {
+                let mut prefix = Vec::new();
+                for event in observation.output {
+                    if matches!(&event, Event::Notify(tag) if tag == "yield:") {
+                        worker.buffered.push_back(Vec::new());
+                    } else {
+                        worker
+                            .buffered
+                            .back_mut()
+                            .unwrap_or(&mut prefix)
+                            .push(event);
+                    }
+                }
+                observation.output = prefix;
+                if !worker.buffered.is_empty() {
+                    observation.status = ExecutionStatus::Yielded;
+                }
+            }
+        }
+        if observation.status != ExecutionStatus::Yielded {
+            cells.remove(&id);
+        }
     }
     convert(id, observation)
+}
+
+// Only accept inline media. A data URL cannot refer to a provider file or
+// request network access, even if the guest tampers with JS built-ins.
+fn media(payload: &str) -> Option<FunctionCallOutputContentItem> {
+    use FunctionCallOutputContentItem::*;
+    let item = serde_json::from_str(payload).ok()?;
+    let (url, image) = match &item {
+        InputImage { image_url, .. } => (image_url, true),
+        InputAudio { audio_url } => (audio_url, false),
+        InputText { .. } => return None,
+    };
+    let mut budget = 256 * 1024;
+    crate::input::check_inline(url, image, &mut budget).ok()?;
+    Some(item)
 }
 
 fn convert(cell_id: CellId, observation: Observation) -> WaitOutcome {
@@ -328,7 +459,16 @@ fn convert(cell_id: CellId, observation: Observation) -> WaitOutcome {
             // A cancellation racing with a write must never reveal the draft.
             let text = match event {
                 Event::Text(text) => text,
-                Event::Notify(text) => text.strip_prefix("notify:")?.to_owned(),
+                Event::Notify(text) => {
+                    if let Some(payload) = text.strip_prefix("media:") {
+                        if let Some(item) = media(payload) {
+                            return Some(item);
+                        }
+                        "Invalid inline media omitted".to_owned()
+                    } else {
+                        text.strip_prefix("notify:")?.to_owned()
+                    }
+                }
             };
             Some(FunctionCallOutputContentItem::InputText { text })
         })
@@ -372,8 +512,60 @@ mod tests {
     use super::*;
     use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
 
+    // A production cell fails immediately when both process-wide slots
+    // are occupied. Serialize the runtime tests to avoid testing each
+    // other's scheduling instead of the session lifecycle.
+    static RUNTIME_TEST: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    #[test]
+    fn exit_preserves_unread_yields_and_the_final_observation() {
+        let active = ActiveCells::default();
+        let id = CellId::new("exit".into());
+        let worker = Worker::default();
+        worker.exited.cancel();
+        active.lock().unwrap().insert(id.clone(), worker);
+        let result = collect(
+            &active,
+            id.clone(),
+            Observation {
+                status: ExecutionStatus::Terminated,
+                output: vec![
+                    Event::Text("first".into()),
+                    Event::Notify("yield:".into()),
+                    Event::Notify("yield:".into()),
+                    Event::Text("last".into()),
+                ],
+                error: None,
+            },
+            false,
+        );
+        assert!(
+            matches!(result, WaitOutcome::LiveCell(RuntimeResponse::Yielded { content_items, .. }) if content_items.len()==1)
+        );
+        assert!(
+            matches!(buffered(&active,&id,false), Some(WaitOutcome::LiveCell(RuntimeResponse::Yielded { content_items, .. })) if content_items.is_empty())
+        );
+        assert!(
+            matches!(buffered(&active,&id,false), Some(WaitOutcome::LiveCell(RuntimeResponse::Result { content_items, error_text: None, .. })) if content_items.len()==1)
+        );
+        assert!(active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn protect_uncollected_results_from_runtime_history_eviction() {
+        let mut window = HistoryWindow::default();
+        window.reserve(0).unwrap();
+        for _ in 1..64 {
+            window.reserve(1).unwrap();
+        }
+        assert!(window.reserve(1).is_err());
+        assert!(window.reserve(0).is_ok());
+        assert!(window.reserve(8).is_err());
+    }
+
     #[tokio::test]
     async fn checkpoint_requires_collecting_even_a_finished_cell() -> Result<(), String> {
+        let _guard = RUNTIME_TEST.lock().await;
         let mut mode = crate::code_mode::CodeMode::new(Arc::new(CodeModeState::default()), None);
         assert_eq!(mode.checkpoint().unwrap(), None);
         let session = mode.provider.create_session().await?;
@@ -418,6 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn preempt_keeps_the_cell_alive_and_termination_closes_it_once() -> Result<(), String> {
+        let _guard = RUNTIME_TEST.lock().await;
         let state = Arc::new(CodeModeState::default());
         let provider = Provider::new(state.clone(), None);
         let session = provider.create_session().await?;
@@ -470,6 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipe_global_round_trips_frames_in_a_cell() -> Result<(), String> {
+        let _guard = RUNTIME_TEST.lock().await;
         let state = Arc::new(CodeModeState::default());
         let provider = Provider::new(state, Some(crate::pipe::echo_pipe()));
         let session = provider.create_session().await?;

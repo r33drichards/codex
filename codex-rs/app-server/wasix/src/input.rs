@@ -175,7 +175,7 @@ fn check_https(raw: &str) -> Result<()> {
 
 // Check the envelope, decoded size and format signature without running
 // untrusted media through a decoder. The provider handles full decoding.
-fn check_inline(raw: &str, image: bool, remaining: &mut usize) -> Result<()> {
+pub(crate) fn check_inline(raw: &str, image: bool, remaining: &mut usize) -> Result<()> {
     let (prefix, data) = raw.split_once(',').context(INVALID)?;
     ensure!(data.len() <= remaining.div_ceil(3) * 4, INVALID);
     let bytes = STANDARD

@@ -1,9 +1,10 @@
 # Skills and plugins on WASIX
 
-Mount an operator-managed directory and set `CODEX_EXTENSIONS_DIR` to its
-absolute path inside WASIX. Use a trusted, read-only mount separate from
-thread and account storage. By default the server reads it once at startup.
-Leave the variable unset for an empty catalog.
+Mount a trusted, read-only directory at `/extensions` inside WASIX.
+Keep it separate from thread and account storage. The server scans the
+mount once at startup by default. If it is absent, the catalog starts
+empty. To use another directory, set `CODEX_EXTENSIONS_DIR` to its
+absolute path. An invalid explicit path prevents startup.
 
 An example mount at `/extensions` contains the following files.
 
@@ -145,7 +146,9 @@ keyed by stable names and IDs and apply again if a bundle is reintroduced.
 
 ## Scripts, remote tools and hooks
 
-See [Executable skill scripts](SCRIPTS.md) for the optional QuickJS runner.
+The [QuickJS script runner](SCRIPTS.md) enables mounted JavaScript and
+TypeScript scripts by default. Set `CODEX_SKILL_SCRIPTS=0` for a catalog
+without executable skill scripts.
 Set `CODEX_PLUGIN_MCP=1` to load [plugin-managed remote MCP servers](MULTI_MCP.md#plugin-managed-servers)
 from `.mcp.json`. Call `config/mcpServer/reload` on open connections after
 installing or updating a plugin that contributes servers.

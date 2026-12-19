@@ -13,7 +13,10 @@ PIPE_SCRIPT = """
     const ws = await codex.open();
     const rpc = async (id, method, params) => {
         await ws.send(JSON.stringify({id, method, params}));
-        return JSON.parse(await ws.recv(4000));
+        while (true) {
+            const frame = JSON.parse(await ws.recv(4000));
+            if (frame.id === id) return frame;
+        }
     };
     const init = await rpc(1, "initialize", {capabilities: {optOutNotificationMethods: ["thread/started"]}});
     const started = await rpc(2, "thread/start", {});

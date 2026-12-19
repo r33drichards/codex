@@ -1,8 +1,10 @@
 # Executable skills on WASIX
 
-Set `CODEX_SKILL_SCRIPTS=1` to discover JavaScript and TypeScript in the
-`scripts/` directory beside each mounted [SKILL.md](EXTENSIONS.md).
-`CODEX_QUICKJS=0` disables this feature. Use a trusted extension mount.
+WASIX discovers JavaScript and TypeScript by default in the `scripts/`
+directory beside each mounted [SKILL.md](EXTENSIONS.md). Mount trusted
+skills under `/extensions`. Set `CODEX_SKILL_SCRIPTS=0` to disable
+scripts while keeping the instructions available. `CODEX_QUICKJS=0`
+disables all QuickJS execution, including skill scripts.
 An enabled script can call the same [remote MCP tools](MULTI_MCP.md)
 available to QuickJS, including tools with side effects.
 
@@ -24,9 +26,11 @@ It takes `name`, `script` and an `arguments` object. The server verifies the
 skill and filename against the active catalog on each call.
 Plugin skills use their full name such as `docs:guide`. The model can
 run explicit-only scripts when the client selects the corresponding skill
-by name and path in a `skill` item in the initial `turn/start` input.
-That permission lasts only for the turn. An authenticated client can
-also select them directly.
+by name and path in a `skill` item sent with `turn/start` or `turn/steer`.
+That permission lasts only for the turn. Recovery restores selections made
+before the checkpoint. A change to the enabled scripts or their code
+blocks automatic recovery of unfinished persistent turns.
+An authenticated client can also select scripts directly.
 
 ## Client requests
 
@@ -47,6 +51,10 @@ model turn and does not append to thread history. It uses the same MCP
 authorization as `mcpServer/tool/call`, including configured approvals.
 Model calls emit `dynamicToolCall` items and nested MCP events with
 the usual turn hooks.
+
+Scripts receive the JSON object as `skillArgs`. The alias `skillInput`
+refers to the same object. Requests may use `input` in place of
+`arguments`. Supplying both fields is an error.
 
 ## Limits
 

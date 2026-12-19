@@ -1,14 +1,16 @@
-//! One bounded tool set per parent turn. Child turns get the MCP catalog only.
+//! One bounded tool set per parent turn. Children get MCP and bounded delegation.
 use crate::{
     agents::Agents, code_mode::CodeMode, extensions, extensions::scripts, mcp::Mcp,
     model::Provider, pipe::SelfPipe, quickjs, recovery::Execution, thread::Thread,
 };
 use anyhow::{Result, ensure};
-use codex_core::{NestedTools, RemoteTools, TurnInput, TurnProgress};
+use codex_core::{NestedTools, RemoteTools, TurnProgress};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
-type FollowUps<'a> = Box<dyn FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> + Send + 'a>;
+type FollowUps<'a> = Box<
+    dyn FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> + Send + 'a,
+>;
 
 pub struct Tools<'a> {
     follow_ups: Option<FollowUps<'a>>,
@@ -34,7 +36,7 @@ impl<'a> Tools<'a> {
         let guard = run.guard(thread);
         let mut remote = remote.clone();
         remote.set_guard(guard.clone());
-        let mut agents = Agents::new(provider, thread, model, guard);
+        let mut agents = Agents::new(provider, thread, model, guard, &remote);
         if run.submissions() > 0 {
             agents.restore_submissions(run.submissions())?;
         }
@@ -62,17 +64,19 @@ impl<'a> Tools<'a> {
 
     pub(crate) fn set_follow_ups(
         &mut self,
-        source: impl FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> + Send + 'a,
+        source: impl FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>>
+        + Send
+        + 'a,
     ) {
         self.follow_ups = Some(Box::new(source));
-    }
-
-    pub(crate) fn select_skills(&mut self, input: &TurnInput) {
-        self.selected_skills = scripts::Selection::from_input(&input.public);
     }
 }
 
 impl RemoteTools for Tools<'_> {
+    fn select_skills(&mut self, input: &[Value]) -> bool {
+        self.selected_skills.extend(input)
+    }
+
     fn resume_progress(&self) -> Option<TurnProgress> {
         self.run.progress()
     }
@@ -97,7 +101,10 @@ impl RemoteTools for Tools<'_> {
         self.run.before_effects()
     }
 
-    fn take_follow_ups(&mut self, consumed: &[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> {
+    fn take_follow_ups(
+        &mut self,
+        consumed: &[String],
+    ) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> {
         match &mut self.follow_ups {
             Some(source) => source(consumed),
             None => Ok(Vec::new()),

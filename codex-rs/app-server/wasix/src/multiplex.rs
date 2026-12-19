@@ -5,18 +5,20 @@ use crate::{
     Provider, error,
     mcp::{Mcp, elicitation::Broker},
     pipe::Conn,
+    queue::Queue,
     send,
     storage::Store,
     thread::Thread,
 };
 use anyhow::{Context, Result, ensure};
+use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::{mpsc, watch};
 
 const MAX_THREADS: usize = 16;
 pub enum Output {
-    Message(Value),
+    Message(ThreadId, Value),
     Close(u16, String),
     End(String, Option<Value>),
 }
@@ -32,11 +34,18 @@ struct Subscription {
     pending: Option<Value>,
 }
 
+struct Inbox {
+    sender: mpsc::Sender<String>,
+    queue: Option<Queue>,
+    // Do not enqueue requests behind an operation that can end the worker.
+    // A failed archive or delete reopens the inbox when its reply arrives.
+    closing: Option<Value>,
+}
+
 pub struct Hub {
-    threads: BTreeMap<String, mpsc::Sender<String>>,
+    threads: BTreeMap<String, Inbox>,
     subscriptions: HashMap<String, Subscription>,
     active: HashSet<String>,
-    ephemeral: HashSet<String>,
     excluded: HashSet<String>,
     tx: mpsc::Sender<Output>,
     rx: mpsc::Receiver<Output>,
@@ -50,7 +59,6 @@ impl Hub {
             threads: BTreeMap::new(),
             subscriptions: HashMap::new(),
             active: HashSet::new(),
-            ephemeral: HashSet::new(),
             excluded: HashSet::new(),
             tx,
             rx,
@@ -91,12 +99,21 @@ impl Hub {
         }
     }
 
-    pub fn room(&self, method: &str, p: &Value) -> bool {
+    pub fn room(&self) -> bool {
         self.threads.len() < MAX_THREADS
-            && !(method == "thread/resume"
-                && p["threadId"]
-                    .as_str()
-                    .is_some_and(|id| self.threads.contains_key(id)))
+    }
+
+    pub fn queue_request(&mut self, method: &str, p: &Value, id: &Value) -> Vec<Value> {
+        let target = p["threadId"].as_str().unwrap_or_default();
+        let Some(Inbox {
+            sender,
+            queue: Some(queue),
+            closing: None,
+        }) = self.threads.get_mut(target)
+        else {
+            return vec![error(id, -32602, "Open the durable thread first")];
+        };
+        queue.request(method, p, id, self.active.contains(target), sender)
     }
 
     pub fn attach(
@@ -109,18 +126,25 @@ impl Hub {
         experimental: bool,
     ) {
         let id = thread.core.id.to_string();
-        if !thread.is_durable() {
-            self.ephemeral.insert(id.clone());
-        }
+        let queue = thread.is_durable().then(|| Queue::new(thread.core.id));
         let hooks = thread.core.hooks.clone();
         let updates = self
             .updates
             .get_or_insert_with(|| watch::channel(m.clone()).0)
             .subscribe();
         let (tx, incoming) = mpsc::channel(8);
-        self.threads.insert(id.clone(), tx);
+        self.threads.insert(
+            id.clone(),
+            Inbox {
+                sender: tx,
+                queue,
+                closing: None,
+            },
+        );
         let outgoing = self.tx.clone();
         let conn = Conn::Thread {
+            thread_id: thread.core.id,
+            unsubscribe: None,
             incoming,
             outgoing: outgoing.clone(),
         };
@@ -172,7 +196,11 @@ impl Hub {
             ensure!(uuid::Uuid::parse_str(cursor)?.to_string() == cursor);
             cursor
         };
-        let mut ids = self.threads.keys().filter(|id| id.as_str() > after);
+        let mut ids = self
+            .threads
+            .iter()
+            .filter(|(id, inbox)| inbox.closing.is_none() && id.as_str() > after)
+            .map(|(id, _)| id);
         let page: Vec<_> = ids.by_ref().take(limit).collect();
         let next = ids.next().and_then(|_| page.last());
         Ok(json!({"data":page,"nextCursor":next}))
@@ -209,10 +237,12 @@ impl Hub {
         let mut target = p["threadId"].as_str();
         let sub = p["subscriptionId"].as_str().unwrap_or_default();
         match method {
-            "thread/start" | "thread/resume" | "thread/fork" => return Ok(false),
+            "thread/start" | "thread/fork" => return Ok(false),
             // Durable reads use the last committed revision, even during a turn.
-            "thread/read" | "thread/turns/list" | "thread/items/read" | "thread/items/list"
-                if !target.is_some_and(|id| self.ephemeral.contains(id)) =>
+            _ if (crate::management::is_read(method) || method == "thread/attachment/list")
+                && !target
+                    .and_then(|id| self.threads.get(id))
+                    .is_some_and(|inbox| inbox.queue.is_none()) =>
             {
                 return Ok(false);
             }
@@ -228,7 +258,9 @@ impl Hub {
             }
             _ => return Ok(false),
         }
-        let Some((tid, sender)) = target.and_then(|t| self.threads.get_key_value(t)) else {
+        let Some((tid, inbox)) =
+            target.and_then(|t| self.threads.get_mut(t).map(|inbox| (t, inbox)))
+        else {
             if method == "thread/unsubscribe" {
                 let reply = if target.is_some_and(|t| uuid::Uuid::parse_str(t).is_ok()) {
                     json!({"id":id,"result":{"status":"notLoaded"}})
@@ -248,13 +280,18 @@ impl Hub {
                 || id.as_str().is_some_and(|s| s.len() > 256))
         {
             send(ws, error(id, -32602, "Invalid or duplicate subscription")).await?;
-        } else if sender.try_send(text.to_owned()).is_err() {
+        } else if inbox.closing.is_some() || inbox.sender.try_send(text.to_owned()).is_err() {
             send(ws, error(id, -32000, "Thread busy or closing")).await?;
+        } else if matches!(
+            method,
+            "thread/unsubscribe" | "thread/archive" | "thread/delete"
+        ) {
+            inbox.closing = Some(id.clone());
         } else if method == "mcpServer/event/stream/start" {
             self.subscriptions.insert(
                 sub.to_owned(),
                 Subscription {
-                    owner: tid.clone(),
+                    owner: tid.to_owned(),
                     pending: Some(id.clone()),
                 },
             );
@@ -272,7 +309,6 @@ impl Hub {
             Output::End(id, unsubscribe) => {
                 self.threads.remove(&id);
                 self.active.remove(&id);
-                self.ephemeral.remove(&id);
                 self.subscriptions.retain(|_, s| s.owner != id);
                 // A client may immediately resume after receiving this reply.
                 if let Some(request) = unsubscribe {
@@ -288,10 +324,22 @@ impl Hub {
                 ws.close(code, &reason).await?;
                 return Ok(false);
             }
-            Output::Message(message) => {
+            Output::Message(source, message) => {
+                let source = source.to_string();
+                let changed = self
+                    .threads
+                    .get_mut(&source)
+                    .and_then(|inbox| inbox.queue.as_mut())
+                    .and_then(|queue| queue.observe(&message));
                 if let Some(id) = message.get("id") {
+                    if message.get("error").is_some()
+                        && let Some(inbox) = self.threads.get_mut(&source)
+                        && inbox.closing.as_ref() == Some(id)
+                    {
+                        inbox.closing = None;
+                    }
                     self.subscriptions.retain(|_, s| {
-                        if s.pending.as_ref() != Some(id) {
+                        if s.owner != source || s.pending.as_ref() != Some(id) {
                             return true;
                         }
                         s.pending = None;
@@ -310,7 +358,16 @@ impl Hub {
                     _ => None,
                 };
                 let thread = message["params"]["threadId"].clone();
-                self.notice(ws, message).await?;
+                let completed = message["params"]["turn"]["status"]
+                    .as_str()
+                    .map(str::to_owned);
+                // Internal queue requests have no client waiting for a reply.
+                if message.get("id") != Some(&Value::Null) {
+                    self.notice(ws, message).await?;
+                }
+                if let Some(notice) = changed {
+                    self.notice(ws, notice).await?;
+                }
                 if let (Some(status), Some(id)) = (status, thread.as_str()) {
                     if status["type"] == "active" {
                         self.active.insert(id.to_owned());
@@ -318,6 +375,17 @@ impl Hub {
                         self.active.remove(id);
                     }
                     self.notice(ws,json!({"method":"thread/status/changed","params":{"threadId":thread,"status":status}})).await?;
+                    if status["type"] == "idle"
+                        && let Some(Inbox {
+                            sender,
+                            queue: Some(queue),
+                            closing: None,
+                        }) = self.threads.get_mut(&source)
+                        && let Some(warning) =
+                            queue.completed(completed.as_deref().unwrap_or_default(), sender)
+                    {
+                        self.notice(ws, warning).await?;
+                    }
                 }
             }
         }

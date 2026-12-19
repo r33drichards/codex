@@ -110,18 +110,9 @@ impl List {
                 quickjs::cells_enabled(),
                 true,
             ),
-            (
-                "multi_agent",
-                "deprecated",
-                env::var("CODEX_SUBAGENTS").as_deref() == Ok("1"),
-                false,
-            ),
-            (
-                "plugins",
-                "stable",
-                env::var_os("CODEX_EXTENSIONS_DIR").is_some(),
-                false,
-            ),
+            ("multi_agent", "deprecated", crate::agents::enabled(), true),
+            ("plugins", "stable", extensions::mounted(), false),
+            ("apps", "stable", false, false),
         ];
         let compact = self.compact == Some(true);
         let items = flags
@@ -147,6 +138,40 @@ impl List {
         }
         Ok(result)
     }
+}
+
+// The WASIX deployment can mount plugins and connect to MCP servers.
+// Neither is an installation in the hosted ChatGPT connector catalog.
+fn apps(params: &Value, installed: bool) -> Result<Value> {
+    let list = List::parse(params)?;
+    if let Some(id) = &list.thread_id {
+        codex_protocol::ThreadId::from_string(id)?;
+    }
+    let flag = if installed {
+        "forceRefresh"
+    } else {
+        "forceRefetch"
+    };
+    ensure!(
+        params.get(flag).is_none_or(Value::is_boolean),
+        "invalid refresh flag"
+    );
+    if installed {
+        Ok(json!({"apps":[]}))
+    } else {
+        list.page(vec![])
+    }
+}
+
+fn permission_profiles(params: &Value) -> Result<Value> {
+    ensure!(
+        params["cwd"].is_null() || params["cwd"].is_string(),
+        "invalid cwd"
+    );
+    List::parse(params)?.page(vec![json!({
+        "id":":read-only", "allowed":true,
+        "description":"No shell or local file tools. Remote tools use their own permissions."
+    })])
 }
 
 fn provider_list() -> Value {
@@ -269,7 +294,7 @@ fn config_read(params: &Value, provider: &Provider) -> Result<Value> {
             json!({EFFORT:effort}),
         );
     }
-    if env::var_os("CODEX_EXTENSIONS_DIR").is_some() {
+    if extensions::mounted() {
         layer(
             json!({"type":"user","profile":null,"file":state_file("codex-extensions-v1.json")}),
             json!({"plugins":extensions::plugin_config()}),
@@ -368,6 +393,9 @@ pub(crate) fn handle(
     let result = match method {
         "model/list" => List::parse(params).and_then(|list| list.models(provider)),
         "experimentalFeature/list" => List::parse(params).and_then(|list| list.features()),
+        "permissionProfile/list" => permission_profiles(params),
+        "app/list" => apps(params, false),
+        "app/installed" => apps(params, true),
         "modelProvider/list" => Ok(provider_list()),
         "modelProvider/capabilities/read" => Ok(json!({"webSearch":false,"imageGeneration":false})),
         "account/read" if provider.account.is_none() => {
@@ -396,4 +424,24 @@ pub(crate) fn handle(
             "Invalid discovery parameters, unavailable setting or stale version",
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_filters_precede_pagination() -> Result<()> {
+        let mut query = json!({"names":["plugins","missing","apps"], "compact":true, "limit":0});
+        let first = List::parse(&query)?.features()?;
+        assert_eq!(first["data"], json!([]));
+        assert_eq!(first["states"][0][0], "plugins");
+        query["cursor"] = first["nextCursor"].clone();
+        let second = List::parse(&query)?.features()?;
+        assert_eq!(second["states"], json!([["apps", "stable", false, false]]));
+        assert!(second["nextCursor"].is_null());
+        query["cursor"] = json!("3");
+        assert!(List::parse(&query)?.features().is_err());
+        Ok(())
+    }
 }

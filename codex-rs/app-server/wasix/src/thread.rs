@@ -36,6 +36,8 @@ pub(crate) fn requested_effort(params: &Value) -> Result<Option<Effort>> {
 pub struct Thread {
     pub core: CodexThread,
     pub(crate) opened_at: u64,
+    pub(crate) transcript: Arc<Mutex<Snapshot>>,
+    transcript_bytes: usize,
     pub(crate) effort: Option<Effort>,
     /// Per-thread model override (Muse, settings v2); `None` selects
     /// the deployment default in `default_model`.
@@ -49,14 +51,16 @@ pub struct Thread {
     code_mode: Option<Arc<Value>>,
     restored_code_mode: Option<Arc<Value>>,
     active_code_mode: Mutex<Option<Arc<CodeModeState>>>,
+    parked_code_mode: crate::code_mode::ParkedSession,
 }
 
-// One handle per parent turn. Only the adapter's explicit JSON snapshot
-// crosses turn boundaries.
+// One handle per parent turn. Move the runtime between successful turns
+// on the same thread without ever persisting an execution or its delegate.
 #[derive(Default)]
 pub(crate) struct CodeModeState {
     prior: Option<Arc<Value>>,
     pending: Mutex<Option<Value>>,
+    pub(crate) parked: crate::code_mode::ParkedSession,
 }
 
 impl CodeModeState {
@@ -164,6 +168,12 @@ impl Thread {
                 .restored_code_mode
                 .clone()
                 .or_else(|| self.code_mode.clone()),
+            parked: Mutex::new(
+                self.parked_code_mode
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            ),
             ..CodeModeState::default()
         });
         // Replacing this handle discards any interrupted turn. A detached
@@ -175,15 +185,160 @@ impl Thread {
         state
     }
 
+    // A veto can arrive after tools have staged their state. Do not leave
+    // their live workers running on an idle connection after a failed turn.
+    pub(crate) fn discard_staged_code_mode(&mut self) {
+        self.active_code_mode = Mutex::default();
+    }
+
     pub fn is_durable(&self) -> bool {
         self.store.is_some()
     }
 
     pub fn check_writable(&self) -> Result<()> {
+        if self.store.is_none() {
+            ensure!(
+                self.revision < crate::storage::MAX_TURNS
+                    && self.transcript_bytes < crate::storage::MAX_BYTES,
+                "ephemeral transcript full"
+            );
+        }
         if let Some(store) = &self.store {
             store.check_writable(self.core.id, self.revision, self.core.history_len())?;
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_resume(params: &Value, available: &[String]) -> Result<()> {
+        // Accept explicit native defaults, but never a rollout path, replacement
+        // history or a client-selected deployment.
+        for (key, value) in params.as_object().context("missing parameters")? {
+            if value.is_null() {
+                continue;
+            }
+            ensure!(
+                match key.as_str() {
+                    "threadId" => value.is_string(),
+                    "excludeTurns" => value.is_boolean(),
+                    "initialTurnsPage" => value.is_object(),
+                    // The committed selection and its pending overlay own the
+                    // choice on resume. Accept known client defaults only.
+                    "model" => value
+                        .as_str()
+                        .is_some_and(|m| available.iter().any(|a| a == m)),
+                    "modelProvider" => value == "openai",
+                    "cwd" => value == "/",
+                    "approvalPolicy" => value == Self::approval_policy(),
+                    "approvalsReviewer" => value == "user",
+                    "sandbox" => value == "read-only",
+                    "config" => value.as_object().is_some_and(|m| m.is_empty()),
+                    _ => false,
+                },
+                "unsupported resume override"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn response(
+        id: ThreadId,
+        snapshot: &Snapshot,
+        ephemeral: bool,
+        params: &Value,
+        model: &str,
+        effort: Option<Effort>,
+    ) -> Result<Value> {
+        let mut metadata = crate::management::metadata(id, snapshot, ephemeral);
+        metadata["model"] = json!(model);
+        metadata["reasoningEffort"] = json!(effort);
+        if params["excludeTurns"] != true && !snapshot.paginated {
+            metadata["turns"] = Value::Array(snapshot.turns.clone());
+        }
+        let mut reply = json!({
+            "model":model,"modelProvider":"openai","cwd":"/","approvalPolicy":Self::approval_policy(),
+            "approvalsReviewer":"user","sandbox":{"type":"readOnly"},"thread":metadata,
+            "disabledPluginIds":[],"instructionSources":[],"serviceTier":null
+        });
+        if params["threadId"].is_string() {
+            let cursors = crate::history::heads(id, snapshot);
+            for key in [
+                "turnsBackwardsCursor",
+                "itemsBackwardsCursor",
+                "itemsRevision",
+            ] {
+                reply[key] = cursors[key].clone();
+            }
+        }
+        if !params["initialTurnsPage"].is_null() {
+            reply["initialTurnsPage"] =
+                crate::history::turns(id, snapshot, &params["initialTurnsPage"])?;
+        }
+        if let Some(effort) = effort {
+            reply["reasoningEffort"] = json!(effort);
+        }
+        Ok(reply)
+    }
+
+    fn approval_policy() -> &'static str {
+        if std::env::var("CODEX_MCP_APPROVALS").as_deref() == Ok("1") {
+            "on-request"
+        } else {
+            "never"
+        }
+    }
+
+    /// Return the current view of an already loaded idle thread. Preserve
+    /// live cells and child handles unless another writer changed the history.
+    pub(crate) async fn resume_response(&mut self, params: &Value) -> Result<Value> {
+        let id = self.core.id;
+        ensure!(params["threadId"] == id.to_string(), "invalid thread ID");
+        let available = crate::model::parse_available(
+            &self.default_model,
+            std::env::var("CODEX_AVAILABLE_MODELS").ok().as_deref(),
+        );
+        Self::validate_resume(params, &available)?;
+        let Some(store) = self.store.clone() else {
+            let snapshot = self
+                .transcript
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            return Self::response(
+                id,
+                &snapshot,
+                true,
+                params,
+                self.effective_model(),
+                self.effort,
+            );
+        };
+        let snapshot = tokio::task::spawn_blocking(move || store.load(id)).await??;
+        ensure!(!snapshot.archived, "thread archived");
+        if self.revision == snapshot.revision {
+            self.refresh_pending_settings();
+            return Self::response(
+                id,
+                &snapshot,
+                false,
+                params,
+                self.effective_model(),
+                self.effort,
+            );
+        }
+        // Validate page cursors before replacing the in-memory thread.
+        let mut response = Self::response(
+            id,
+            &snapshot,
+            false,
+            params,
+            snapshot.model.as_deref().unwrap_or(&self.default_model),
+            snapshot.effort,
+        )?;
+        self.restore(snapshot);
+        response["model"] = json!(self.effective_model());
+        response["thread"]["model"] = json!(self.effective_model());
+        response["thread"]["reasoningEffort"] = json!(self.effort);
+        response["reasoningEffort"] = json!(self.effort);
+        Ok(response)
     }
 
     pub async fn open(
@@ -193,43 +348,10 @@ impl Thread {
         provider: &crate::model::Provider,
         hooks: Hooks,
     ) -> Result<(Self, Value)> {
-        let model = provider.model.as_str();
         let available = provider.available_models();
-        let default_effort = Effort::configured()?;
-        let approval = if std::env::var("CODEX_MCP_APPROVALS").as_deref() == Ok("1") {
-            "on-request"
-        } else {
-            "never"
-        };
-        let (id, store, mut snapshot) = if resume {
+        let (id, store, snapshot) = if resume {
             let store = storage.context("persistence disabled")?;
-            // Never take a rollout path, model configuration or replacement history from a client.
-            let fields = params.as_object().context("missing parameters")?;
-            ensure!(
-                fields.iter().all(|(k, v)| v.is_null()
-                    || matches!(k.as_str(), "threadId" | "excludeTurns")
-                    || match k.as_str() {
-                        // Muse: an available model is accepted but
-                        // ignored on resume; the committed selection plus
-                        // pending overlay stays the source of truth.
-                        // Unknown models are rejected.
-                        "model" => v
-                            .as_str()
-                            .is_some_and(|m| available.iter().any(|a| a == m)),
-                        "modelProvider" => v == "openai",
-                        "cwd" => v == "/",
-                        "approvalPolicy" => v == approval,
-                        "approvalsReviewer" => v == "user",
-                        "sandbox" => v == "read-only",
-                        "config" => v.as_object().is_some_and(|m| m.is_empty()),
-                        _ => false,
-                    }),
-                "unsupported resume override"
-            );
-            ensure!(
-                params["excludeTurns"].is_null() || params["excludeTurns"].is_boolean(),
-                "invalid excludeTurns"
-            );
+            Self::validate_resume(params, &available)?;
             let raw = params["threadId"].as_str().context("missing thread ID")?;
             let id = ThreadId::from_string(raw)?;
             ensure!(id.to_string() == raw, "noncanonical ID");
@@ -239,7 +361,7 @@ impl Thread {
             (id, Some(store), snapshot)
         } else {
             let id = ThreadId::new();
-            let effort = requested_effort(params)?.or(default_effort);
+            let effort = requested_effort(params)?.or(Effort::configured()?);
             // Muse: thread/start may select an available model; it is
             // stored in the header so empty durable threads keep it.
             let selected = match &params["model"] {
@@ -257,21 +379,46 @@ impl Thread {
                 params["ephemeral"].is_null() || params["ephemeral"].is_boolean(),
                 "invalid ephemeral"
             );
+            ensure!(
+                params["historyMode"].is_null()
+                    || matches!(params["historyMode"].as_str(), Some("legacy" | "paginated")),
+                "invalid history mode"
+            );
+            ensure!(
+                params["initialTurnsPage"].is_null(),
+                "use initialTurnsPage on resume"
+            );
+            let paginated = params["historyMode"] == "paginated";
             let store = storage.filter(|_| params["ephemeral"] != true);
             if let Some(store) = store {
-                store.create_with_settings(id, effort, selected.clone())?;
+                store.create_with_mode(id, effort, selected.clone(), paginated)?;
             }
             (
                 id,
                 store,
                 Snapshot {
-                    created_at: Some(millis() / 1000),
                     effort,
                     model: selected,
+                    paginated,
+                    created_at: Some(millis() / 1000),
                     ..Snapshot::default()
                 },
             )
         };
+        Self::from_snapshot(id, snapshot, store, params, provider, hooks, resume).await
+    }
+
+    pub(crate) async fn from_snapshot(
+        id: ThreadId,
+        mut snapshot: Snapshot,
+        store: Option<&Store>,
+        params: &Value,
+        provider: &crate::model::Provider,
+        hooks: Hooks,
+        resume: bool,
+    ) -> Result<(Self, Value)> {
+        let model = provider.model.as_str();
+        let default_effort = Effort::configured()?;
         let mut effort = snapshot.effort.or(default_effort);
         let mut selected_model = snapshot.model.clone();
         let mut pending_generation = snapshot.settings_generation;
@@ -293,47 +440,50 @@ impl Thread {
             pending_generation = generation;
         }
         let effective_model = selected_model.as_deref().unwrap_or(model).to_owned();
+        let reply = Self::response(
+            id,
+            &snapshot,
+            store.is_none(),
+            params,
+            &effective_model,
+            effort,
+        )?;
         hooks
             .lifecycle
             .session(id, &effective_model)
             .start(resume)
             .await?;
-        let mut metadata = crate::management::metadata(id, &snapshot, store.is_none());
-        let mut heads = crate::history::heads(id, &snapshot);
-        metadata["model"] = json!(effective_model);
-        if params["excludeTurns"] != true {
-            metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
-        }
-        let mut reply = json!({
-            "thread":metadata,
-            "model":effective_model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":approval,
-            "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
-        });
-        if resume {
-            reply["turnsBackwardsCursor"] = heads["turnsBackwardsCursor"].take();
-            reply["itemsBackwardsCursor"] = heads["itemsBackwardsCursor"].take();
-            reply["itemsRevision"] = heads["itemsRevision"].take();
-        }
-        if let Some(effort) = effort {
-            reply["reasoningEffort"] = json!(effort);
-        }
-        let mut core = CodexThread::new(id, snapshot.history, hooks);
+        let opened_at = snapshot.created_at.unwrap_or_else(|| millis() / 1000);
+        let settings_generation = snapshot.settings_generation;
+        let mut core = CodexThread::new(id, std::mem::take(&mut snapshot.history), hooks);
         core.set_operator_instructions(crate::plugin_hooks::instructions());
+        let revision = snapshot.revision;
+        let code_mode = snapshot.code_mode.take().map(Arc::new);
+        // Only ephemeral threads need to retain the public transcript in memory.
+        let transcript = if store.is_some() {
+            Snapshot::default()
+        } else {
+            snapshot
+        };
+        let transcript_bytes = transcript.turns.iter().map(|t| t.to_string().len()).sum();
         Ok((
             Self {
                 core,
-                opened_at: snapshot.created_at.unwrap_or_else(|| millis() / 1000),
-                effort,
+                opened_at,
                 model: selected_model,
                 default_model: model.to_owned(),
-                settings_generation: snapshot.settings_generation,
+                settings_generation,
                 pending_generation,
+                transcript_bytes,
+                transcript: Arc::new(Mutex::new(transcript)),
+                effort,
                 children: Default::default(),
                 store: store.cloned(),
-                revision: snapshot.revision,
-                code_mode: snapshot.code_mode.map(Arc::new),
+                revision,
+                code_mode,
                 restored_code_mode: None,
                 active_code_mode: Mutex::default(),
+                parked_code_mode: Mutex::default(),
             },
             reply,
         ))
@@ -348,6 +498,8 @@ impl Thread {
     ) -> Self {
         let mut thread = Self {
             opened_at: millis() / 1000,
+            transcript: Default::default(),
+            transcript_bytes: 0,
             core: CodexThread::new(id, vec![], hooks),
             effort: None,
             model: None,
@@ -359,6 +511,7 @@ impl Thread {
             revision: 0,
             code_mode: None,
             active_code_mode: Mutex::default(),
+            parked_code_mode: Mutex::default(),
             children: Default::default(),
         };
         thread.restore(snapshot);
@@ -385,6 +538,7 @@ impl Thread {
         self.revision = s.revision;
         self.code_mode = s.code_mode.map(Arc::new);
         self.active_code_mode = Mutex::default();
+        self.parked_code_mode = Mutex::default();
     }
 
     /// Pick up a pending-settings overlay published while this thread
@@ -406,59 +560,91 @@ impl Thread {
         let id = self.core.id;
         let revision = self.revision;
         let store = self.store.as_ref();
+        let transcript_bytes = self.transcript_bytes;
         self.core
             .compact(model, |items| {
                 completed["completedAt"] = json!(millis() / 1000);
                 completed["status"] = json!("completed");
                 if let Some(store) = store {
                     store.append(id, revision, items, completed)?;
+                } else {
+                    ensure!(
+                        transcript_bytes + completed.to_string().len() <= crate::storage::MAX_BYTES,
+                        "ephemeral transcript full"
+                    );
                 }
                 Ok(())
             })
             .await?;
         self.revision += 1;
+        if store.is_none() {
+            self.record(completed.clone());
+        }
         Ok(())
     }
 
-    pub async fn commit(&mut self, mut staged: StagedTurn, completed: &Value) -> Result<()> {
-        let next = self
+    fn record(&mut self, turn: Value) {
+        let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
+        self.transcript_bytes += turn.to_string().len();
+        transcript.turns.push(turn);
+        transcript.revision = self.revision;
+        transcript.effort = self.effort;
+        transcript.model = Some(self.effective_model().to_owned());
+        transcript.settings_generation = self.settings_generation;
+        transcript
+            .retained
+            .push((self.revision, self.core.history_len()));
+    }
+
+    pub async fn commit(&mut self, staged: StagedTurn, completed: &Value) -> Result<()> {
+        self.commit_with_client_id(staged, completed, None).await
+    }
+
+    pub async fn commit_with_client_id(
+        &mut self,
+        mut staged: StagedTurn,
+        completed: &Value,
+        client_id: Option<&str>,
+    ) -> Result<()> {
+        let active = self
             .active_code_mode
             .get_mut()
             .unwrap_or_else(|err| err.into_inner())
-            .take()
+            .take();
+        let next = active
+            .as_ref()
             .and_then(|state| state.changed())
             // No newer snapshot is needed if the resumed turn already has
             // every tool result and only finishes its assistant response.
             .or(self.restored_code_mode.take());
-        if let Some(store) = &self.store {
+        // Preserve validated multimodal input in the public transcript.
+        // Host-originated events may deliberately omit the user item.
+        let content = staged.public_input.take().unwrap_or_else(|| {
+            staged
+                .input_messages()
+                .iter()
+                .map(|text| json!({"type":"text","text":text,"text_elements":[]}))
+                .collect()
+        });
+        let mut turn = completed.clone();
+        if !content.is_empty() {
+            let user = json!({"id":format!("user-{}", turn["id"].as_str().context("missing turn ID")?),
+                    "type":"userMessage","clientId":client_id,"content":content});
+            turn["items"]
+                .as_array_mut()
+                .context("missing items")?
+                .insert(0, user);
+        }
+        let public = if let Some(store) = &self.store {
             let snapshot = next.clone();
             let store = store.clone();
             let effort = self.effort;
             // Muse: commit the effective model explicitly (a reset
             // therefore records the configured default string).
-            let model = Some(self.effective_model().to_owned())
-                .filter(|model| !model.is_empty());
+            let model = Some(self.effective_model().to_owned()).filter(|model| !model.is_empty());
             let settings_generation = self.pending_generation;
             let revision = self.revision;
             let offset = self.core.history_len();
-            // Preserve validated multimodal input in the public transcript.
-            // Host-originated events may deliberately omit the user item.
-            let content = staged.public_input.take().unwrap_or_else(|| {
-                staged
-                    .input_messages()
-                    .iter()
-                    .map(|text| json!({"type":"text","text":text,"text_elements":[]}))
-                    .collect()
-            });
-            let mut turn = completed.clone();
-            if !content.is_empty() {
-                let user = json!({"id":format!("user-{}", turn["id"].as_str().context("missing turn ID")?),
-                    "type":"userMessage","clientId":null,"content":content});
-                turn["items"]
-                    .as_array_mut()
-                    .context("missing items")?
-                    .insert(0, user);
-            }
             staged.hooks.history.push(HistoryHook {
                 name: "wasmer-volume".into(),
                 func: Arc::new(move |payload, history| {
@@ -485,10 +671,17 @@ impl Thread {
                     })
                 }),
             });
-        } else if let Some(snapshot) = next.as_deref() {
-            // Apply the same round-trip check to ephemeral threads.
-            crate::storage::encode_snapshot(snapshot)?;
-        }
+            None
+        } else {
+            if let Some(snapshot) = next.as_deref() {
+                crate::storage::encode_snapshot(snapshot)?;
+            }
+            ensure!(
+                self.transcript_bytes + turn.to_string().len() <= crate::storage::MAX_BYTES,
+                "ephemeral transcript full"
+            );
+            Some(turn)
+        };
         self.core.commit(staged).await?;
         self.settings_generation = self.pending_generation;
         // A settings update that arrived mid-turn stays pending for the
@@ -500,10 +693,22 @@ impl Thread {
         {
             self.pending_generation = generation;
         }
+        if let Some(state) = active {
+            self.parked_code_mode = Mutex::new(
+                state
+                    .parked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            );
+        }
         if let Some(next) = next {
             self.code_mode = Some(next);
         }
         self.revision += 1;
+        if let Some(turn) = public {
+            self.record(turn);
+        }
         Ok(())
     }
 }
@@ -549,6 +754,9 @@ mod tests {
             code_mode: None,
             restored_code_mode: None,
             active_code_mode: Mutex::default(),
+            parked_code_mode: Mutex::default(),
+            transcript: Default::default(),
+            transcript_bytes: 0,
         };
         let aborted = thread.begin_code_mode();
         aborted.stage(json!({"lost":true}));
@@ -572,6 +780,54 @@ mod tests {
         assert!(next.changed().is_none());
         next.stage(json!({}));
         assert_eq!(next.changed().as_deref(), Some(&json!({})));
+    }
+
+    #[test]
+    fn loaded_resume_refreshes_stale_history_and_pending_settings() -> Result<()> {
+        use crate::storage::tests::{completed, messages, with_store};
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        with_store(|store, id| {
+            store.create_with_mode(id, None, Some("initial".into()), true)?;
+            let mut thread = Thread::child(
+                id,
+                Some(store.clone()),
+                store.load(id)?,
+                "default",
+                Hooks::default(),
+            );
+            store.append(id, 0, &messages()?, &completed(1))?;
+            let generation = store.publish_pending_settings(
+                id,
+                &crate::settings::Patch {
+                    model: Some(Some("other".into())),
+                    effort: Some(Some(Effort::High)),
+                },
+            )?;
+            let params = json!({"threadId":id,"initialTurnsPage":{"limit":1}});
+            let reply = runtime.block_on(thread.resume_response(&params))?;
+            assert_eq!(reply["model"], "other");
+            assert_eq!(reply["thread"]["reasoningEffort"], "high");
+            assert_eq!(reply["thread"]["turns"], json!([]));
+            assert_eq!(
+                reply["initialTurnsPage"]["data"][0]["id"],
+                completed(1)["id"]
+            );
+            assert_eq!(thread.revision, 1);
+            assert_eq!(thread.core.history_len(), 2);
+            assert_eq!(thread.pending_generation, generation);
+
+            store.publish_pending_settings(
+                id,
+                &crate::settings::Patch {
+                    model: Some(None),
+                    effort: None,
+                },
+            )?;
+            let reply = runtime.block_on(thread.resume_response(&params))?;
+            assert_eq!(reply["model"], "default");
+            assert_eq!(thread.core.history_len(), 2);
+            Ok(())
+        })
     }
 
     #[test]

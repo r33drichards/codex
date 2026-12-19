@@ -178,21 +178,68 @@ volume and pin `OIDC_SUBJECT` for a single owner.
 
 | Method | Parameters and behavior |
 | --- | --- |
-| `thread/list` | Returns metadata with empty turns. Optional `searchTerm` filters the first 120 characters of the opening prompt. |
+| `thread/list` | Returns thread metadata and read receipts. Filter by `includedThreadIds`, `excludedThreadIds`, `sourceKinds`, `modelProviders` or `cwd`. The optional `searchTerm` matches the name or opening prompt preview. |
+| `thread/read` | Send `threadId` to read metadata without opening a session. Set `includeTurns` to retrieve all committed public turns. See [history pages](HISTORY.md). |
+| `thread/name/set` | Set a nonempty `name`. Emits `thread/name/updated`. |
+| `thread/metadata/update` | Patch `gitInfo` fields `sha`, `branch` and `originUrl`. Omit fields to keep their value or send null to clear them. WASIX has no project registry. |
+| `thread/readState/update` | Send `operation` as `{"type":"read"}` or `{"type":"unread"}` with `expectedRevision` from the last read receipt. Stale revisions fail. The receipt is shared by the deployment, like its history. |
 | `thread/search` | Requires `searchTerm`. Case-insensitive substring search over public text returns a thread and snippet per match. |
-| `thread/fork` | Send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens the independent durable copy. Schedules, child stores and live subscriptions are separate. |
+| `thread/fork` | Send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens an independent copy of a stored thread. Set `ephemeral: true` to keep the branch only in memory. Paginated ephemeral forks require `excludeTurns: true`. Schedules, child stores and live subscriptions are separate. |
 | `thread/archive` | Send `threadId` to hide a thread and disallow resume. Archiving the current thread detaches it. Disable schedules before archiving. |
 | `thread/unarchive` | Send `threadId` to restore visibility. Resume separately. |
-| `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Use [thread/read](HISTORY.md) to retrieve the retained transcript. |
+| `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Retrieve the retained transcript with `thread/read` or `thread/turns/list`. |
 | `thread/rollback` | Send `threadId` and a positive `numTurns` to remove that many trailing records, including compactions. Returns the retained transcript. |
+| `thread/delete` | Permanently remove the durable thread, its child stores, pending settings, schedule and recovery journal. Independent forks and external effects remain. The server rejects nonempty `savedSideChatIds`. |
 
 List and search scan the volume. Both accept `archived` (default false),
-`sortKey` (`created_at` or `updated_at`), `sortDirection` (`desc` or `asc`),
+`sortKey` (`created_at`, `updated_at` or `recency_at`), `sortDirection` (`desc` or `asc`),
 `limit` (1–100, default 25) and the previous page's `nextCursor` as `cursor`.
 Keep the filters unchanged between pages.
 
-Archive, unarchive and rollback append immutable control records. They
+Experimental clients can use `thread/search/stream` with the same parameters.
+`thread/search/partial` carries the original request ID and best-effort
+matches in discovery order. Use the final response for sorted results and
+pagination. Up to four searches can run per socket. Send `requestId` with
+`thread/search/cancel` or `thread/search/stream/cancel` to cancel the matching
+request. A completed search wins a race with cancellation.
+
+Metadata, receipt, archive, unarchive and rollback changes append immutable control records. They
 consume the same revision and byte budget as turns. Rollback restores model
 history and Code Mode state without reclaiming space, deleting child
 histories, undoing external writes or forgetting webhook receipts. Older
 binaries cannot interpret these records. Back up the volume before upgrading.
+
+## Thread attachments
+
+Use `thread/attachment/add` to associate a small JSON record with a durable
+thread. For example, a client can save a reference to a document it owns.
+
+```json
+{
+  "threadId": "<thread ID>",
+  "attachmentType": "document",
+  "identityKey": "report-14",
+  "payload": {"title": "Weekly figures"}
+}
+```
+
+A second add with the same type and key returns the original attachment
+with `outcome: "existing"` and leaves its payload unchanged. To remove it,
+send `thread/attachment/remove` with the same fields except `payload`.
+The connection receives `thread/attachment/updated` after the response
+only when the operation created or deleted a record.
+
+Use `thread/attachment/list` with `threadId` to page through a thread's
+attachments. Use `thread/attachmentOwner/list` with `attachmentType` and
+`identityKey` to find all matching threads on the volume, including empty
+threads. Set `archived` to filter owners or omit it to include both active
+and archived owners. Both methods accept `limit` (default 25, maximum 100)
+and return `nextCursor` for the next request's `cursor`.
+
+Types and keys must each contain non-whitespace text and fit in 256 bytes.
+Each thread can have up to 100 current attachments. Each JSON payload can
+use up to 64 KiB. The store records changes against the thread's shared
+revision and byte budgets, keeping payloads separate from model input.
+Rollback keeps current attachments, and a durable fork receives independent copies
+with new IDs. Removing an attachment leaves earlier immutable records
+on the volume, where authenticated `db/query` callers can still read them.

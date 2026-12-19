@@ -17,6 +17,7 @@ mod multiplex;
 mod oidc;
 mod pipe;
 mod plugin_hooks;
+mod queue;
 mod quickjs;
 mod reasoning;
 mod recovery;
@@ -48,6 +49,15 @@ use std::{
     env,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+fn flag(name: &str, default: bool) -> Result<bool> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(value) if value == "1" => Ok(true),
+        Ok(value) if value == "0" => Ok(false),
+        _ => anyhow::bail!("{name} must be 0 or 1"),
+    }
+}
 
 fn millis() -> u64 {
     SystemTime::now()
@@ -87,6 +97,7 @@ async fn main() -> Result<()> {
         eprintln!("panic at {location}: {payload}");
     }));
     reasoning::Effort::configured()?;
+    agents::init()?;
     quickjs::init()?;
     extensions::init()?;
     Mcp::validate_config()?;
@@ -182,9 +193,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn send(ws: &mut Conn, v: V) -> Result<()> {
-    if let Conn::Thread { outgoing, .. } = ws {
+    if let Conn::Thread {
+        thread_id,
+        outgoing,
+        ..
+    } = ws
+    {
         return outgoing
-            .send(multiplex::Output::Message(v))
+            .send(multiplex::Output::Message(*thread_id, v))
             .await
             .map_err(|_| anyhow::anyhow!("connection closed"));
     }
@@ -221,6 +237,7 @@ async fn serve_requests(
     mut worker: Option<&mut multiplex::Worker>,
 ) -> Result<()> {
     let mut hub = multiplex::Hub::new();
+    let mut searches = management::Scans::new();
     let mut login = account::LoginFlow::default();
     let mut oauth = None;
     let mut remote = worker.as_ref().map(|w| w.updates.borrow().clone());
@@ -237,6 +254,16 @@ async fn serve_requests(
     }
     let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
     loop {
+        // An unsubscribe received during a turn first interrupts that turn.
+        if let Conn::Thread { unsubscribe, .. } = &mut ws
+            && let Some(id) = unsubscribe.take()
+        {
+            for msg in streams.clear() {
+                send(&mut ws, msg).await?;
+            }
+            worker.as_mut().unwrap().unsubscribe = Some(id);
+            break;
+        }
         let frame = tokio::select! {
             biased;
             changed=async { worker.as_mut().unwrap().updates.changed().await }, if worker.is_some() => {
@@ -248,6 +275,16 @@ async fn serve_requests(
                 }
                 if provider.account.is_none() || subscription_login.is_some() { streams.automatic(&m); }
                 remote=Some(m);
+                continue;
+            }
+            mut result = searches.next(), if worker.is_none() => {
+                let key = if result.get("id").is_some() { "result" } else { "params" };
+                if let Some(rows) = result.get_mut(key).and_then(|p| p.get_mut("data")).and_then(V::as_array_mut) {
+                    for row in rows {
+                        hub.set_status(&mut row["thread"]);
+                    }
+                }
+                hub.notice(&mut ws, result).await?;
                 continue;
             }
             output=hub.next(), if worker.is_none() => {
@@ -316,6 +353,11 @@ async fn serve_requests(
             continue;
         }
         let Some(id) = req.get("id") else { continue };
+        // A null ID is reserved for automatic queue admission inside the hub.
+        if worker.is_none() && !id.is_i64() && !id.is_string() {
+            send(&mut ws, error(&V::Null, -32600, "Invalid request ID")).await?;
+            continue;
+        }
         let params = &req["params"];
         let method = req["method"].as_str().unwrap_or("");
         if text.len() > 256 * 1024
@@ -385,25 +427,57 @@ async fn serve_requests(
                     }
                 }
                 Err(_) => {
-                    send(&mut ws, error(id, -32602, "Invalid or unsupported thread settings")).await?
+                    send(
+                        &mut ws,
+                        error(id, -32602, "Invalid or unsupported thread settings"),
+                    )
+                    .await?
                 }
             }
             continue;
         }
+        if method == "thread/search" || experimental && method == "thread/search/stream" {
+            let Some(store) = storage else {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            };
+            if let Some(failure) = searches.start(store, id, params, method.ends_with("/stream")) {
+                send(&mut ws, failure).await?;
+            }
+            continue;
+        }
+        if experimental
+            && matches!(
+                method,
+                "thread/search/cancel" | "thread/search/stream/cancel"
+            )
+        {
+            send(
+                &mut ws,
+                searches.cancel(id, &params["requestId"], method.contains("/stream/")),
+            )
+            .await?;
+            continue;
+        }
+        // Gate reads before routing, including reads while a turn owns the thread.
+        if method == "thread/items/read" && !experimental {
+            send(&mut ws, error(id, -32602, "Experimental API required")).await?;
+            continue;
+        }
         if worker.is_none() {
+            if experimental && queue::handles(method) {
+                for msg in hub.queue_request(method, params, id) {
+                    hub.notice(&mut ws, msg).await?;
+                }
+                continue;
+            }
             if hub.route(&mut ws, id, method, params, &text).await? {
                 continue;
             }
-            if matches!(method, "thread/start" | "thread/resume" | "thread/fork")
-                && !hub.room(method, params)
-            {
+            if matches!(method, "thread/start" | "thread/resume" | "thread/fork") && !hub.room() {
                 send(
                     &mut ws,
-                    error(
-                        id,
-                        -32600,
-                        "Thread already loaded or connection limit reached",
-                    ),
+                    error(id, -32000, "Thread connection limit reached"),
                 )
                 .await?;
                 continue;
@@ -417,9 +491,7 @@ async fn serve_requests(
             let available = provider.available_models();
             let outcome = match settings::parse(params, &available) {
                 Err(_) => Err(()),
-                Ok((target, patch))
-                    if thread.as_ref().is_some_and(|t| t.core.id == target) =>
-                {
+                Ok((target, patch)) if thread.as_ref().is_some_and(|t| t.core.id == target) => {
                     let active = thread.as_mut().unwrap();
                     if patch.is_empty() {
                         Ok((json!({}), None))
@@ -511,7 +583,7 @@ async fn serve_requests(
             continue;
         }
         if history::handles(method) {
-            match history::request(storage, thread.as_mut(), method, params, experimental).await {
+            match history::request(storage, thread.as_mut(), method, params).await {
                 Ok(mut reply) => {
                     if method == "thread/read" && worker.is_none() {
                         hub.set_status(&mut reply["thread"]);
@@ -542,16 +614,8 @@ async fn serve_requests(
         }
         let started = matches!(method, "thread/start" | "thread/fork");
         let fork_params;
-        let (method, params) = if matches!(
-            method,
-            "thread/list"
-                | "thread/search"
-                | "thread/archive"
-                | "thread/unarchive"
-                | "thread/fork"
-                | "thread/revert"
-                | "thread/rollback"
-        ) {
+        let mut ephemeral_fork = None;
+        let (method, params) = if management::handles(method) {
             let Some(store) = storage.cloned() else {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
                 continue;
@@ -562,34 +626,42 @@ async fn serve_requests(
             match tokio::task::spawn_blocking(move || management::request(&store, &op, &p, active))
                 .await?
             {
+                Ok(management::Change::EphemeralFork(snapshot)) => {
+                    ephemeral_fork = Some(snapshot);
+                    ("thread/start", params)
+                }
                 Ok(management::Change::Fork(new_id)) => {
                     fork_params =
                         json!({"threadId":new_id,"excludeTurns":params["excludeTurns"]==true});
                     ("thread/resume", &fork_params)
                 }
-                Ok(management::Change::Restore(target, snapshot, reply)) => {
-                    if let Some(t) = thread.as_mut().filter(|t| t.core.id == target) {
-                        t.restore(snapshot);
-                    }
-                    send(&mut ws, json!({"id":id,"result":reply})).await?;
-                    if let Some(msg) = history::notification(method, params) {
-                        hub.notice(&mut ws, msg).await?;
-                    }
-                    continue;
-                }
-                Ok(management::Change::Reply(mut reply)) => {
-                    if matches!(method, "thread/list" | "thread/search")
+                Ok(change) => {
+                    let mut reply = match change {
+                        management::Change::Restore(target, snapshot, reply) => {
+                            if let Some(t) = thread.as_mut().filter(|t| t.core.id == target) {
+                                t.restore(snapshot);
+                            }
+                            reply
+                        }
+                        management::Change::Updated(target, revision, reply) => {
+                            if let Some(t) = thread.as_mut().filter(|t| t.core.id == target) {
+                                t.revision = revision;
+                            }
+                            reply
+                        }
+                        management::Change::Reply(reply) => reply,
+                        management::Change::Fork(_) | management::Change::EphemeralFork(_) => {
+                            unreachable!()
+                        }
+                    };
+                    if method == "thread/list"
                         && let Some(rows) = reply["data"].as_array_mut()
                     {
                         for row in rows {
-                            hub.set_status(if method == "thread/search" {
-                                &mut row["thread"]
-                            } else {
-                                row
-                            });
+                            hub.set_status(row);
                         }
                     }
-                    if method == "thread/archive"
+                    if matches!(method, "thread/archive" | "thread/delete")
                         && thread
                             .as_ref()
                             .is_some_and(|t| params["threadId"] == t.core.id.to_string())
@@ -605,8 +677,9 @@ async fn serve_requests(
                                 .await?;
                         }
                     }
+                    let notice = management::notification(method, params, &mut reply);
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
-                    if let Some(msg) = history::notification(method, params) {
+                    if let Some(msg) = notice {
                         hub.notice(&mut ws, msg).await?;
                     }
                     if worker.is_some() && thread.is_none() {
@@ -714,6 +787,15 @@ async fn serve_requests(
                 }
                 continue;
             }
+            "thread/resume" if let Some(active) = thread.as_mut() => {
+                match active.resume_response(params).await {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        send(&mut ws, error(id, -32602, "Invalid resume request")).await?;
+                        continue;
+                    }
+                }
+            }
             "thread/resume" if storage.is_none() => {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
                 continue;
@@ -736,9 +818,21 @@ async fn serve_requests(
                     send(&mut ws, error(id, -32602, "Unknown model")).await?;
                     continue;
                 }
-                match thread::Thread::open(resume, params, storage, provider, hooks.clone())
+                let opened = if let Some(snapshot) = ephemeral_fork {
+                    thread::Thread::from_snapshot(
+                        codex_protocol::ThreadId::new(),
+                        snapshot,
+                        None,
+                        params,
+                        provider,
+                        hooks.clone(),
+                        false,
+                    )
                     .await
-                {
+                } else {
+                    thread::Thread::open(resume, params, storage, provider, hooks.clone()).await
+                };
+                match opened {
                     Ok((opened, response)) => {
                         hub.attach(
                             opened,
@@ -808,6 +902,10 @@ async fn serve_requests(
                         continue;
                     }
                 }
+            }
+            "turn/interrupt" | "turn/steer" => {
+                send(&mut ws, error(id, -32602, "Unknown active turn")).await?;
+                continue;
             }
             "turn/start"
             | "thread/compact/start"
@@ -922,8 +1020,8 @@ async fn serve_requests(
                     continue;
                 };
                 active.refresh_pending_settings();
-                let selected = explicit_model
-                    .unwrap_or_else(|| active.effective_model().to_owned());
+                let selected =
+                    explicit_model.unwrap_or_else(|| active.effective_model().to_owned());
                 let Ok(model) = provider.client_for(&selected).await else {
                     let message = if provider.account.is_some() {
                         "ChatGPT sign-in required or account unavailable"
@@ -945,6 +1043,10 @@ async fn serve_requests(
                     .await?;
                     continue;
                 };
+                let Ok(options) = turn::Options::parse(params) else {
+                    send(&mut ws, error(id, -32602, "Invalid turn options")).await?;
+                    continue;
+                };
                 let effort = effort.or(active.effort);
                 turn::run(
                     &mut ws,
@@ -953,6 +1055,7 @@ async fn serve_requests(
                     m,
                     provider,
                     turn::Trigger::Client {
+                        options,
                         effort,
                         input,
                         id: id.clone(),

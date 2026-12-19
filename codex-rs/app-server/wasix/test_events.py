@@ -6,6 +6,7 @@ import hmac
 import json
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -320,6 +321,8 @@ def automatic():
 
 def webhook_restart():
     secret = b"0123456789abcdef" * 2
+    replies = Queue()
+    local_tools = {*test.DURABLE_AGENT_TOOLS, "run_js", "exec", "wait"}
 
     class BusyThread(Events):
         def respond(self, step):
@@ -328,6 +331,24 @@ def webhook_restart():
                 self.server.release.wait(30)
                 return
             super().respond(step)
+            replies.put(step)
+
+    def wait_for_commit(url, tid, count):
+        # A busy thread triggers the worker's 30-second retry backoff. The
+        # model reply precedes the commit, so check the durable transcript.
+        assert replies.get(timeout=60) == count + 1
+        with session(url) as client:
+            params = {"threadId": tid, "includeTurns": True}
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                thread = client.rpc("thread/read", params, "ThreadReadResponse")["thread"]
+                turns = thread["turns"]
+                if len(turns) >= count:
+                    assert len(turns) == count and turns[-1]["status"] == "completed"
+                    assert turns[-1]["items"][-1]["text"] == f"event {count + 1}"
+                    return turns[-1]["id"]
+                time.sleep(0.1)
+        raise AssertionError("Webhook turn did not commit")
 
     def post(url, message, *, signed=True, sent_at=None):
         raw = json.dumps(message).encode()
@@ -348,19 +369,6 @@ def webhook_restart():
                 return response.status, response.read()
         except HTTPError as error:
             return error.code, error.read()
-
-    def wait_for_commit(url, tid, count):
-        # HTTP 204 acknowledges durable admission. The worker backs off for
-        # 30 seconds on its first collision with a Persistent turn.
-        deadline = time.monotonic() + 50
-        with session(url) as client:
-            while time.monotonic() < deadline:
-                read = client.rpc("thread/read", {"threadId": tid, "includeTurns": True},
-                                  "ThreadReadResponse")
-                if len(read["thread"]["turns"]) == count:
-                    return
-                time.sleep(0.5)
-        raise AssertionError("Webhook turn did not commit")
 
     with test.fixture() as server, TemporaryDirectory() as volume:
         server.RequestHandlerClass = BusyThread
@@ -388,8 +396,8 @@ def webhook_restart():
             wrong = {**event, "data": {**event["data"], "sender_id": "intruder"}}
             assert post(url, wrong)[0] == 403
             assert not server.samples
-            # A pending Persistent turn owns this thread. The delivery must
-            # remain retryable when that turn is explicitly interrupted.
+            # A busy thread cannot run the delivery yet. Both the original
+            # and its duplicate must be acknowledged before the interrupt.
             with session(url) as client:
                 client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
                 params = {"threadId": tid, "input": [{"type": "text", "text": "busy"}]}
@@ -398,19 +406,24 @@ def webhook_restart():
                 try:
                     assert server.stalled.wait(10)
                     assert post(url, event)[0] == 204
+                    assert post(url, {**event, "eventId": "in-flight-duplicate"})[0] == 204
+                    jobs = Path(volume, "codex-threads-v1", "webhook-jobs-v1")
+                    (job,) = jobs.glob("*/record")
+                    assert json.loads(job.read_bytes())["event"] == event
                     assert len(server.samples) == 1
                     ids = {"threadId": tid, "turnId": turn["id"]}
                     client.rpc("turn/interrupt", ids, "TurnInterruptResponse")
                     assert client.receive()["params"]["turn"]["status"] == "interrupted"
                 finally:
                     server.release.set()
-            assert post(url, event)[0] == 204
-            wait_for_commit(url, tid, 1)
+            # The worker retries without another producer delivery.
+            assert wait_for_commit(url, tid, 1) == job.parent.name
             assert len(server.samples) == 2
-            assert not any(t["name"].startswith("mcp__") for t in server.samples[-1]["tools"])
-            assert "run_js" in [t["name"] for t in server.samples[-1]["tools"]]
-            assert server.samples[-1]["reasoning"]["effort"] == "disabled"
-            assert "<persistent_mode>" in server.samples[-1]["instructions"]
+            request = server.samples[-1]
+            assert json.loads(request["input"][-1]["output"])["eventId"] == event["eventId"]
+            assert {tool["name"] for tool in request["tools"]} == local_tools
+            assert request["reasoning"]["effort"] == "disabled"
+            assert "<persistent_mode>" in request["instructions"]
         with test.host(server, volume, extra_env=env) as url:
             assert post(url, {**event, "eventId": "delivery-2"})[0] == 204
             assert len(server.samples) == 2
@@ -421,11 +434,45 @@ def webhook_restart():
         with test.host(server, volume, extra_env=opted_in) as url:
             second = {**event, "eventId": "delivery-3", "data": {**event["data"], "message_id": "msg2"}}
             assert post(url, second)[0] == 204
-            wait_for_commit(url, tid, 2)
+            assert wait_for_commit(url, tid, 2) != job.parent.name
             assert len(server.samples) == 3
-            tools = [t["name"] for t in server.samples[-1]["tools"]]
-            assert [t for t in tools if t.startswith("mcp__")] == ["mcp__remote__echo"]
+            assert {tool["name"] for tool in server.samples[-1]["tools"]} == local_tools | {
+                "mcp__remote__echo"
+            }
             assert not any(r["method"] == "tools/call" for r in server.mcp_requests)
+
+        # A local delegation on a webhook without remote tools must not
+        # reopen MCP connections from the deployment configuration.
+        from test_agents import call
+
+        child_tools = Queue()
+
+        class Delegating(Events):
+            def respond(self, step):
+                sample = self.server.samples[step - 1]
+                last = sample["input"][-1]
+                if last.get("role") == "user":
+                    child_tools.put({tool["name"] for tool in sample["tools"]})
+                    return super().respond(step)
+                if last.get("call_id") == "delegate":
+                    child = json.loads(last["output"])["agent_id"]
+                    item = call("collect", "wait_agent", targets=[child])
+                elif last.get("call_id") == "collect":
+                    super().respond(4)
+                    replies.put(4)
+                    return
+                else:
+                    item = call("delegate", "spawn_agent", message="Report available tools")
+                self.start()
+                payload = {"id": f"resp_{step}", "output": [dict(item, id=f"item_{step}")]}
+                self.wfile.write(json.dumps(payload).encode())
+
+        server.RequestHandlerClass = Delegating
+        with test.host(server, volume, extra_env=env) as url:
+            third = {**event, "eventId": "delivery-4", "data": {**event["data"], "message_id": "msg3"}}
+            assert post(url, third)[0] == 204
+            assert child_tools.get(timeout=10) == set(test.DURABLE_AGENT_TOOLS)
+            wait_for_commit(url, tid, 3)
 
 
 if __name__ == "__main__":

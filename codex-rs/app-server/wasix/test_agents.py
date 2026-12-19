@@ -3,7 +3,7 @@
 import json
 import os
 import time
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -21,11 +21,15 @@ def call(call_id, name, **args):
 
 
 class Agents(test.Mock):
+    parent_prompt = "parent-only"
+    expected_model = "fixture"
+
     def do_POST(self):
         if self.path != "/responses":
             return super().do_POST()
         assert self.headers["Authorization"] == "Bearer model-test"
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert request["model"] == self.expected_model, request["model"]
         names = {tool["name"] for tool in request["tools"]}
         history = request["input"]
         outputs = {
@@ -33,15 +37,19 @@ class Agents(test.Mock):
             for item in history
             if item.get("type") == "function_call_output"
         }
-        if "spawn_agent" in names:
-            assert {"wait_agent", "send_input", "close_agent", test.MODEL_TOOL} <= names
+        messages = [
+            item["content"][0]["text"] for item in history if item.get("role") == "user"
+        ]
+        delegation = {"spawn_agent", "wait_agent", "send_input", "close_agent", test.MODEL_TOOL}
+        if messages[0] == self.parent_prompt:
+            assert delegation <= names, names
             items = self.parent({key: json.loads(value) for key, value in outputs.items()})
         else:
-            assert names == {test.MODEL_TOOL}
-            assert "parent-only" not in json.dumps(history)
-            messages = [
-                item["content"][0]["text"] for item in history if item.get("role") == "user"
-            ]
+            if messages[0] == "leaf":
+                assert names == {test.MODEL_TOOL}
+            else:
+                assert delegation <= names <= delegation | {"resume_agent", "list_agents"}, names
+            assert self.parent_prompt not in json.dumps(history)
             items = self.worker(messages, history, outputs)
         result = {"id": str(uuid4()), "output": [dict(item, id=str(uuid4())) for item in items]}
         try:
@@ -110,28 +118,32 @@ class Agents(test.Mock):
 
 class Limits(Agents):
     def worker(self, messages, history, outputs):
-        self.server.ready.wait(timeout=5)
+        if not outputs:
+            self.server.ready.wait(timeout=5)
+            if messages == ["child 0"]:
+                # All eight slots are occupied. The child has a fresh submission
+                # quota, but must fail immediately instead of blocking on a slot.
+                return [call("overflow", "spawn_agent", message="child 9")]
+        else:
+            assert "error" in json.loads(outputs["overflow"])
+            self.server.stalled.set()
         assert self.server.release.wait(15)
         return [test.call("late", "canceled")]
 
     def parent(self, outputs):
         if not outputs:
-            return [call(str(i), "spawn_agent", message=f"child {i}") for i in range(5)]
-        ids = [outputs[str(i)]["agent_id"] for i in range(4)]
-        assert len(set(ids)) == 4 and "error" in outputs["4"]
+            return [call(str(i), "spawn_agent", message=f"child {i}") for i in range(9)]
+        ids = [outputs[str(i)]["agent_id"] for i in range(8)]
+        assert len(set(ids)) == 8 and "error" in outputs["8"]
         self.server.ready.wait(timeout=5)
-        self.server.stalled.set()
         return [call("blocked", "wait_agent", targets=ids)]
 
 
 def check_parent_interrupt():
     with test.fixture() as server, TemporaryFile() as trace:
         server.RequestHandlerClass = Limits
-        server.ready = Barrier(5)
-        with (
-            test.host(server, extra_env={"CODEX_SUBAGENTS": "1"}, hook_trace=trace) as url,
-            session(url) as client,
-        ):
+        server.ready = Barrier(9)
+        with test.host(server, hook_trace=trace) as url, session(url) as client:
             tid = start(client, expect_ephemeral=True)
             client.turn(tid, "parent-only", stall=server.stalled)
             # All workers must exit while the model is still blocking. The
@@ -139,8 +151,8 @@ def check_parent_interrupt():
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 events = os.pread(trace.fileno(), 65536, 0)
-                if events.count(b"hook SessionEnd") == 4:
-                    assert events.count(b"hook Interrupt") == 5
+                if events.count(b"hook SessionEnd") == 8:
+                    assert events.count(b"hook Interrupt") == 9
                     break
                 time.sleep(0.01)
             else:
@@ -148,14 +160,122 @@ def check_parent_interrupt():
             server.release.set()
 
 
+class Recursive(Agents):
+    expected_model = "fixture-tree"
+
+    @staticmethod
+    def resume(target, outputs, expected, answer):
+        if "again" not in outputs:
+            return [
+                call("list", "list_agents"),
+                call("resume", "resume_agent", target=target),
+                call("follow", "send_input", target=target, message="continue"),
+                call("again", "wait_agent", targets=[target]),
+            ]
+        assert outputs["list"]["agent_ids"] == [target]
+        assert outputs["again"]["status"] == {target: {"completed": expected}}
+        return [test.message(answer)]
+
+    def parent(self, outputs):
+        if not outputs:
+            return [call("child", "spawn_agent", message="branch")]
+        child = outputs["child"]["agent_id"]
+        if "wait" not in outputs:
+            return [call("wait", "wait_agent", targets=[child])]
+        assert outputs["wait"]["status"] == {child: {"completed": "branch result"}}
+        if "foreign" not in outputs:
+            return [call("foreign", "wait_agent", targets=[self.server.leaf])]
+        assert outputs["foreign"]["status"] == {self.server.leaf: "not_found"}
+        if self.server.release.is_set():
+            return self.resume(child, outputs, "branch resumed", "tree resumed")
+        return [test.message("tree complete")]
+
+    def worker(self, messages, history, outputs):
+        if messages[0] == "leaf":
+            assert "branch" not in json.dumps(history)
+            if not outputs:
+                return [
+                    call("denied", "spawn_agent", message="too deep"),
+                    test.call("echo", "leaf only"),
+                ]
+            assert "unavailable" in outputs["denied"]
+            assert "leaf only" in json.dumps(outputs["echo"])
+            if messages == ["leaf", "continue"]:
+                assert "leaf result" in json.dumps(history)
+                return [test.message("leaf resumed")]
+            return [test.message("leaf result")]
+        assert messages[0] == "branch"
+        if not outputs:
+            return [call("nested", "spawn_agent", message="leaf")]
+        leaf = json.loads(outputs["nested"])["agent_id"]
+        self.server.leaf = leaf
+        if "wait" not in outputs:
+            return [call("wait", "wait_agent", targets=[leaf])]
+        assert json.loads(outputs["wait"])["status"] == {leaf: {"completed": "leaf result"}}
+        if messages == ["branch", "continue"]:
+            results = {key: json.loads(value) for key, value in outputs.items()}
+            return self.resume(leaf, results, "leaf resumed", "branch resumed")
+        return [test.message("branch result")]
+
+
+def check_recursive():
+    # Exercise inherited thread model selection at both delegation levels.
+    env = {"CODEX_AVAILABLE_MODELS": Recursive.expected_model}
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        server.RequestHandlerClass = Recursive
+        with test.host(server, volume, extra_env=env) as url, session(url) as client:
+            tid = start(client, model=Recursive.expected_model)
+            turn = client.turn(tid, "parent-only", "tree complete")
+            assert "leaf" not in json.dumps(turn)
+            calls = [r["params"] for r in server.mcp_requests if r["method"] == "tools/call"]
+            assert len(calls) == 1 and calls[0]["arguments"] == {"text": "leaf only"}
+        server.release.set()
+        with test.host(server, volume, extra_env=env) as url, session(url) as client:
+            client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            client.turn(tid, "continue", "tree resumed")
+
+
+class OptOut(test.Mock):
+    def respond(self, step):
+        request = self.server.samples[-1]
+        names = {tool["name"] for tool in request["tools"]}
+        delegation = {"spawn_agent", "wait_agent", "send_input", "close_agent"}
+        assert not names.intersection({"resume_agent", "list_agents"})
+        if self.server.disabled == "CODEX_SUBAGENTS":
+            assert not names.intersection(delegation)
+            probe = call("denied", "spawn_agent", message="must not run")
+        else:
+            assert delegation <= names
+            probe = call("denied", "list_agents")
+        if step == 1:
+            item = probe
+        else:
+            assert step == 2
+            output = request["input"][-1]
+            assert output["call_id"] == "denied" and "unavailable" in output["output"]
+            item = test.message("disabled")
+        self.start()
+        self.wfile.write(
+            json.dumps({"id": str(uuid4()), "output": [dict(item, id=str(uuid4()))]}).encode()
+        )
+
+
+def check_opt_out():
+    for disabled in ("CODEX_SUBAGENTS", "CODEX_PERSISTENT_SUBAGENTS"):
+        with test.fixture() as server, TemporaryDirectory() as volume:
+            server.RequestHandlerClass = OptOut
+            server.disabled = disabled
+            with test.host(server, volume, extra_env={disabled: "0"}) as url, session(url) as client:
+                client.turn(start(client), "check disabled tool", "disabled")
+
+
 def main():
     check_parent_interrupt()
+    check_recursive()
+    check_opt_out()
     with test.fixture() as server:
         server.RequestHandlerClass = Agents
-        with (
-            test.host(server, extra_env={"CODEX_SUBAGENTS": "1"}) as url,
-            session(url) as client,
-        ):
+        with test.host(server) as url, session(url) as client:
             tid = start(client, expect_ephemeral=True)
             turn = client.turn(tid, "parent-only", "synthesized")
             items = {i["id"]: i for i in turn["items"] if i["type"] == "collabAgentToolCall"}

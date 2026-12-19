@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use codex_core::NestedTools;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub(crate) const TOOL: &str = "run_skill_script";
@@ -51,26 +52,45 @@ impl Scripts {
     }
 }
 
+/// Block automatic recovery if the active script inventory or code changed.
+pub fn script_digest(hash: &mut Sha256) {
+    let Ok(catalog) = catalog() else { return };
+    for (name, skill) in &catalog.skills {
+        if !skill.enabled() {
+            continue;
+        }
+        for (file, source) in &skill.scripts.0 {
+            // The scanner rejects NUL bytes. Both maps have stable key order.
+            hash.update(b"skill-script\0");
+            hash.update([skill.implicit as u8]);
+            for field in [name, file, source] {
+                hash.update(field);
+                hash.update([0]);
+            }
+        }
+    }
+}
+
 /// Each parent turn starts with an empty selection. Only validated skill
-/// items in its initial input grant explicit access, never model text,
+/// items in its initial input or steering grant explicit access, never model text,
 /// history, plugin mentions or events.
 #[derive(Default)]
 pub(crate) struct Selection(BTreeMap<String, String>);
 
 impl Selection {
-    pub(crate) fn from_input(items: &[Value]) -> Self {
-        Self(
-            items
-                .iter()
-                .filter(|item| item["type"] == "skill")
-                .filter_map(|item| {
-                    Some((
-                        item["name"].as_str()?.to_owned(),
-                        item["path"].as_str()?.to_owned(),
-                    ))
-                })
-                .collect(),
-        )
+    pub(crate) fn extend(&mut self, items: &[Value]) -> bool {
+        let mut changed = false;
+        for item in items {
+            if item["type"] == "skill"
+                && let Some(name) = item["name"].as_str()
+                && let Some(path) = item["path"].as_str()
+                && self.0.get(name).is_none_or(|prior| prior != path)
+            {
+                self.0.insert(name.to_owned(), path.to_owned());
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -129,6 +149,7 @@ struct Request<'a> {
     thread_id: Option<&'a str>,
     name: &'a str,
     script: &'a str,
+    #[serde(alias = "input")]
     arguments: Value,
 }
 
@@ -148,7 +169,9 @@ fn source(params: &Value, selected: Option<&Selection>) -> Result<String> {
     // Encode a JSON string literal and parse it as data. This also preserves
     // own properties like "__proto__" that JS object literals treat specially.
     let data = serde_json::to_string(&request.arguments.to_string())?;
-    Ok(format!("const skillArgs = JSON.parse({data});\n{script}"))
+    Ok(format!(
+        "const skillArgs = JSON.parse({data});\nglobalThis.skillInput = skillArgs;\n{script}"
+    ))
 }
 
 pub(crate) async fn run(
@@ -177,9 +200,11 @@ mod tests {
             preinstalled: true,
             installed: true,
         };
-        let selected = Selection::from_input(&[json!({
+        let mut selected = Selection::default();
+        assert!(selected.extend(&[json!({
             "type":"skill", "name":"report", "path":skill_path
-        })]);
+        })]));
+        assert!(!selected.extend(&[json!({"type":"text","text":"continue"})]));
         assert!(available("report", &skill, None));
         assert!(available("report", &skill, Some(&selected)));
         for input in [
@@ -188,7 +213,8 @@ mod tests {
             json!({"type":"skill","name":"report","path":"/other"}),
             json!({"type":"skill","name":"other","path":skill_path}),
         ] {
-            let denied = Selection::from_input(&[input]);
+            let mut denied = Selection::default();
+            denied.extend(&[input]);
             assert!(!available("report", &skill, Some(&denied)));
         }
         skill.metadata["enabled"] = json!(false);

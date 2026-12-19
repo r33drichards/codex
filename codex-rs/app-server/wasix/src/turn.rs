@@ -2,17 +2,49 @@
 //! Only durable Persistent turns also checkpoint their unfinished work.
 use crate::reasoning::Effort;
 use crate::recovery::{Execution, Fence};
+use crate::storage::{Snapshot, Store};
 use crate::thread::Thread;
 use crate::{compact, error, mcp::Mcp, millis, model::Provider, pipe::Conn, send, tools::Tools};
 use anyhow::Result;
 use codex_core::{ModelClient, TurnEvent, TurnInput};
+use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Options {
+    pub output_schema: Option<Value>,
+    pub client_message_id: Option<String>,
+}
+
+impl Options {
+    pub fn parse(params: &Value) -> Result<Self> {
+        let schema = &params["outputSchema"];
+        anyhow::ensure!(
+            schema.is_null() || schema.is_object(),
+            "invalid output schema"
+        );
+        let client_message_id: Option<String> =
+            serde_json::from_value(params["clientUserMessageId"].clone())?;
+        anyhow::ensure!(
+            client_message_id
+                .as_ref()
+                .is_none_or(|id| !id.is_empty() && id.len() <= 512),
+            "invalid client id"
+        );
+        Ok(Self {
+            client_message_id,
+            output_schema: schema.as_object().map(|_| schema.clone()),
+        })
+    }
+}
 
 pub enum Trigger {
     Client {
         input: TurnInput,
+        options: Options,
         id: Value,
         effort: Option<Effort>,
     },
@@ -20,12 +52,77 @@ pub enum Trigger {
 }
 
 struct ActiveTurn<'a> {
-    thread_id: &'a Value,
+    thread_id: ThreadId,
+    store: Option<Store>,
+    transcript: Arc<Mutex<Snapshot>>,
+    model: &'a str,
+    effort: Option<Effort>,
     id: String,
     items: Vec<Value>,
 }
 
 impl ActiveTurn<'_> {
+    // Project the running turn without publishing its items in committed
+    // history or interrupting the model to borrow the live thread.
+    async fn view(
+        &self,
+        method: &str,
+        params: &Value,
+        available: &[String],
+        turn: &Value,
+    ) -> Result<Value> {
+        let id = self.thread_id;
+        anyhow::ensure!(params["threadId"] == id.to_string(), "invalid thread ID");
+        let resume = method == "thread/resume";
+        if resume {
+            Thread::validate_resume(params, available)?;
+        }
+        let project = |snapshot: &Snapshot| -> Result<Value> {
+            anyhow::ensure!(!snapshot.archived, "thread archived");
+            if resume {
+                Thread::response(
+                    id,
+                    snapshot,
+                    self.store.is_none(),
+                    params,
+                    self.model,
+                    self.effort,
+                )
+            } else {
+                crate::history::read(id, snapshot, method, params, true)
+            }
+        };
+        let mut reply = if let Some(store) = self.store.clone() {
+            let snapshot = tokio::task::spawn_blocking(move || store.load(id)).await??;
+            project(&snapshot)?
+        } else {
+            let snapshot = self
+                .transcript
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            project(&snapshot)?
+        };
+        if !resume && method != "thread/read" {
+            // Pages contain only committed items, as for durable threads.
+            return Ok(reply);
+        }
+        let thread = &mut reply["thread"];
+        thread["status"] = json!({"type":"active","activeFlags":[]});
+        thread["model"] = json!(self.model);
+        thread["reasoningEffort"] = json!(self.effort);
+        let include = if resume {
+            params["excludeTurns"] != true && thread["historyMode"] != "paginated"
+        } else {
+            params["includeTurns"] == true
+        };
+        if include && let Some(turns) = thread["turns"].as_array_mut() {
+            let mut current = turn.clone();
+            current["items"] = Value::Array(self.items.clone());
+            turns.push(current);
+        }
+        Ok(reply)
+    }
+
     async fn notify(&mut self, ws: &mut Conn, event: TurnEvent) -> Result<()> {
         let (method, mut params) = match event {
             TurnEvent::Checkpoint(ack) => {
@@ -45,7 +142,7 @@ impl ActiveTurn<'_> {
             }
         };
         params["turnId"] = json!(self.id);
-        params["threadId"] = self.thread_id.clone();
+        params["threadId"] = json!(self.thread_id);
         send(ws, json!({"method":method,"params":params})).await
     }
 }
@@ -64,6 +161,16 @@ pub(crate) async fn interrupt_request(
     let Some(id) = request.get("id") else {
         return Ok(false);
     };
+    if request["method"] == "thread/unsubscribe"
+        && request["params"]["threadId"] == *thread_id
+        && let Conn::Thread { unsubscribe, .. } = ws
+    {
+        if let Some(fence) = fence {
+            fence.clear()?;
+        }
+        *unsubscribe = Some(id.clone());
+        return Ok(true);
+    }
     if request["method"] != "turn/interrupt" {
         send(ws, error(id, -32000, "A turn is already running")).await?;
         return Ok(false);
@@ -100,6 +207,9 @@ pub async fn run(
         Trigger::Event(_) => thread.effort,
     };
     let mut run = Execution::new(effort, started)?;
+    if let Trigger::Client { options, .. } = &trigger {
+        run.options = options.clone();
+    }
     if let Trigger::Client { input, id, .. } = &trigger
         && effort == Some(Effort::Persistent)
         && thread.is_durable()
@@ -159,14 +269,17 @@ pub async fn run(
     remote.gate = Some(broker.gate(thread_id, Some(&turn_id)));
     let mut active = ActiveTurn {
         id: turn_id.clone(),
-        thread_id,
+        thread_id: thread.core.id,
+        store: thread.store.clone(),
+        transcript: thread.transcript.clone(),
+        model: &model.model,
+        effort,
         items: vec![],
     };
     let (tx, mut events) = mpsc::channel(16);
     let (steer, steering) = mpsc::channel(8);
     let interactive = matches!(&trigger, Trigger::Client { .. });
     let mut steering_count = 0;
-    let settings_store = thread.store.clone();
     // Muse (settings v2): mid-turn updates never change the running
     // turn. Durable threads publish the overlay; ephemeral patches are
     // stashed here and applied in memory after this turn settles.
@@ -185,7 +298,6 @@ pub async fn run(
             let mut tools = Tools::new(&remote, provider, thread, &model.model, &mut run)?;
             match trigger {
                 Trigger::Client { input, .. } => {
-                    tools.select_skills(&input);
                     thread
                         .core
                         .stage_input(&turn_id, model, &mut tools, input, Some(steering), tx)
@@ -205,7 +317,8 @@ pub async fn run(
                 frame=ws.recv_text()=>match frame?{
                     None=>return Ok(()),
                     Some(text)=>{
-                        if interactive && let Ok(req) = serde_json::from_str::<Value>(&text)
+                        let request = serde_json::from_str::<Value>(&text);
+                        if interactive && let Ok(req) = &request
                             && req["method"] == "turn/steer" {
                             let p = &req["params"];
                             let Some(id) = req.get("id") else { continue };
@@ -222,7 +335,21 @@ pub async fn run(
                             send(ws, reply).await?;
                             continue;
                         }
-                        if let Ok(req) = serde_json::from_str::<Value>(&text)
+                        if let Ok(req) = &request
+                            && let Some(method) = req["method"].as_str()
+                            && (method == "thread/resume"
+                                || (crate::history::is_read(method) && active.store.is_none()))
+                            && let Some(id) = req.get("id")
+                        {
+                            let view = active.view(method, &req["params"], &settings_available, &turn);
+                            let reply = match view.await {
+                                Ok(result) => json!({"id":id,"result":result}),
+                                Err(_) => error(id, -32602, "Invalid thread request"),
+                            };
+                            send(ws, reply).await?;
+                            continue;
+                        }
+                        if let Ok(req) = &request
                             && req["method"] == "thread/settings/update"
                             && let Some(id) = req.get("id")
                         {
@@ -237,7 +364,7 @@ pub async fn run(
                             let outcome = match parsed {
                                 Err(_) => Err(()),
                                 Ok((target, patch)) if target == settings_thread
-                                    && settings_store.is_none() =>
+                                    && active.store.is_none() =>
                                 {
                                     if patch.is_empty() {
                                         Ok((json!({}), None))
@@ -263,7 +390,7 @@ pub async fn run(
                                         }
                                     }
                                 }
-                                Ok((target, _)) => match &settings_store {
+                                Ok((target, _)) => match &active.store {
                                     Some(store) => {
                                         let base = (target == settings_thread)
                                             .then(|| (model.model.clone(), effort));
@@ -326,8 +453,11 @@ pub async fn run(
             // admission) becomes the thread default on commit, like
             // effort; a failed commit restores the prior selection.
             thread.model = Some(model.model.clone()).filter(|m| !m.is_empty());
-            let committed =
-                run.before_commit(thread).is_ok() && thread.commit(staged, &turn).await.is_ok();
+            let committed = run.before_commit(thread).is_ok()
+                && thread
+                    .commit_with_client_id(staged, &turn, run.options.client_message_id.as_deref())
+                    .await
+                    .is_ok();
             run.finish()?;
             if committed {
                 json!("completed")
@@ -345,6 +475,9 @@ pub async fn run(
             json!("failed")
         }
     };
+    if turn["status"] != "completed" {
+        thread.discard_staged_code_mode();
+    }
     // Ephemeral mid-turn settings apply from the next turn, whatever
     // this turn's outcome was.
     if let Some(patch) = ephemeral_patch.take() {
@@ -416,7 +549,6 @@ pub(crate) async fn background(
                         .await
                 }
                 Background::Recovered(input) => {
-                    tools.select_skills(&input);
                     thread
                         .core
                         .stage_input(turn_id, model, &mut tools, input, None, tx)
@@ -444,6 +576,8 @@ pub(crate) async fn background(
         "startedAt":started,"completedAt":millis()/1000,
     });
     run.before_commit(thread)?;
-    thread.commit(staged, &completed).await?;
+    thread
+        .commit_with_client_id(staged, &completed, run.options.client_message_id.as_deref())
+        .await?;
     run.finish()
 }

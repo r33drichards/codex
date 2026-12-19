@@ -61,7 +61,15 @@ def install(root):
     )
 
 
+def mounted(client):
+    query = {"names": ["plugins"]}
+    reply = client.rpc("experimentalFeature/list", query, "ExperimentalFeatureListResponse")
+    (plugins,) = reply["data"]
+    return plugins["enabled"]
+
+
 def catalog(client):
+    assert mounted(client)
     (row,) = client.rpc("skills/list", {}, "SkillsListResponse")["data"]
     skills = {s["name"]: s for s in row["skills"]}
     assert set(skills) == {"demo", "docs:guide", "private"}
@@ -140,6 +148,7 @@ def check(server, root, volume, trace):
         assert "Explicit-only body" in json.dumps(server.samples[-1]["input"][-1])
         assert all(m["method"] != "tools/call" for m in server.mcp_requests)
     with test.host(server, volume) as url, session(url) as client:
+        assert not mounted(client)
         assert client.rpc("skills/list", {}, "SkillsListResponse")["data"][0]["skills"] == []
         turns = client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")["thread"][
             "turns"
@@ -157,14 +166,16 @@ def plugin_hook(server, root):
         "wasixHooks": {"instructions": "Use metric units", "denyTools": [test.MODEL_TOOL]},
     }
     write(root, "plugins/policy/.codex-plugin/plugin.json", json.dumps(manifest))
-    with test.host(server, extensions=root) as url, session(url) as client:
+    env = {"CODEX_EXTENSIONS_DIR": "/extensions"}
+    with test.host(server, extensions=root, extra_env=env) as url, session(url) as client:
         detail = client.rpc("plugin/read", {"pluginName": "policy"}, "PluginReadResponse")
         assert {hook["key"] for hook in detail["plugin"]["hooks"]} == {"instructions", "denyTools"}
         (row,) = client.rpc("hooks/list", {}, "HooksListResponse")["data"]
         (hook,) = row["hooks"]
         assert hook["pluginId"] == "policy@wasix" and hook["handlerType"] == "prompt"
         assert hook["eventName"] == "preModelRequest" and hook["enabled"]
-        assert hook["sourcePath"] == "/extensions/plugins/policy/.codex-plugin/plugin.json"
+        package = Path(detail["plugin"]["summary"]["source"]["path"])
+        assert hook["sourcePath"] == str(package / ".codex-plugin/plugin.json")
         assert any("denyTools" in warning for warning in row["warnings"])
         assert "Use metric units" not in json.dumps(row)
         assert client.rpc("hooks/list", {"cwds": ["/data"]}) == -32602
@@ -218,8 +229,10 @@ def lifecycle(server, root, volume):
     write(root, manifest, json.dumps({"name": "news", "version": "1"}))
     write(root, source, "---\ndescription: Summarize.\n---\nFirst")
     write(root, "marketplace/skills/reader/SKILL.md", "---\ndescription: Read.\n---\nRead")
-    query = {"marketplacePath": "/extensions/marketplace", "pluginName": "news"}
     with test.host(server, volume, extensions=root) as url, session(url) as client:
+        (market,) = client.rpc("plugin/list", {}, "PluginListResponse")["marketplaces"]
+        query = {"marketplacePath": market["path"], "pluginName": "news"}
+        assert Path(market["path"]).name == "marketplace"
         assert client.rpc("plugin/install", query) == -32602
         assert skills(client) == {}
     env = {"CODEX_EXTENSION_MANAGEMENT": "1"}

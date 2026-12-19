@@ -7,7 +7,7 @@ No JavaScript service, native V8 binary or gRPC host is required.
 | | `run_js` | `exec` and `wait` |
 |---|---|---|
 | Input | Function with a JSON `code` string | Raw JavaScript or TypeScript in a custom tool, followed by a JSON function if needed |
-| Output | One JSON report with console output | Incremental text from `text()` and console output, plus progress via `notify()` |
+| Output | One JSON report with console output | Ordered text, inline image and audio output, plus progress via `notify()` |
 | Allowed MCP tools | `mcp.listTools('host')` and `mcp.callTool` | `ALL_TOOLS` and `tools.<name>(args)` through the same MCP bridge |
 | Values between calls | None | Explicit JSON values in the thread store |
 | Guest execution limit | 5 seconds | 30 seconds per cell including time between observations |
@@ -17,7 +17,8 @@ No JavaScript service, native V8 binary or gRPC host is required.
 Parent turns use the native [session traits](../../code-mode-protocol/src/session.rs)
 through the [QuickJS adapter](src/code_mode/session.rs). Both paths use
 the [shared Rust Runtime API](https://github.com/r33drichards/mcp-js/blob/v0.25.0/site-docs/reference/uniffi-bindings.md#rust-execution-api).
-Code Mode opens one runtime per parent turn. Each `exec` submits an
+Code Mode opens a runtime on demand and retains it on the open thread
+while any cell has pending output or work. Each `exec` submits an
 `ExecutionRequest` with its own `ExecutionHost` and fresh globals. The
 execution ID is the cell ID. The model sends raw source, for example
 
@@ -43,11 +44,45 @@ and any pending MCP call keep running. Each wait returns only new output.
 A completed result closes the cell. Use `{"cell_id":"...","terminate":true}`
 to stop running work. Both observation intervals default to 10 seconds.
 `notify(value)` queues progress for the model's next request under the
-original exec call ID. WASIX supports text output. The native image and
-audio helpers are unavailable.
+original exec call ID. `exit()` ends the cell successfully and preserves
+preceding output.
 
-Finish cells before ending a turn. Live workers stop at turn end. A later
-cell can read `text(load("last"))` in the same thread. Missing keys return
+### Media output
+
+Pass an inline base64 data URL to `image(value, detail?)` or `audio(value)`.
+Each also accepts an object with `image_url` or `audio_url`, respectively,
+or an MCP image or audio block. `generatedImage({image_url, output_hint})`
+also emits the optional text hint. For example, to forward a tool result
+
+```js
+const result = await tools.mcp__remote__chart({});
+image(result.content[0], "high");
+text("Chart ready");
+```
+
+PNG, JPEG, WebP, MP3 and WAV use the same signature checks as turn input.
+External URLs are rejected. The cell's 256 KiB output budget includes
+encoded media. Text-only observations stay strings on the Responses API.
+Mixed observations use ordered Responses content items. Both populate
+`dynamicToolCall.contentItems` in the client transcript. The configured
+model must support the emitted media types.
+
+### Cells across turns
+
+A later turn on the same open thread can use `wait` with an earlier cell
+ID. Background computation keeps running and finished output stays
+buffered until collected. Up to eight cells per thread can have pending
+observations. After 64 submissions without draining all pending cells,
+collect them with `wait` before starting another cell. This protects
+unread output from the runtime's history eviction. The original 30-second
+execution deadline still applies.
+MCP calls use the launching turn's permissions, hooks and call budget.
+Complete them before that turn ends. Later notifications fall back to the
+cell's buffered output. Interrupting a turn discards its runtime, as does
+closing or replacing the open thread. Reconnecting restores committed
+JSON only. Recovery checkpoints remain disabled with pending cells.
+
+A later cell can read `text(load("last"))` in the same thread. Missing keys return
 `undefined`. Only values saved with `store` persist. Each cell sees the
 values at launch plus its own writes. A running cell keeps its initial view
 of other cells' values. `load` returns a fresh copy.
@@ -56,6 +91,8 @@ The adapter stages each write synchronously in the parent turn's JSON map.
 If A stores 42 and blocks on MCP, B can read 42. Cancelling A stops future
 writes. C can still read 42. A failed or interrupted **turn** discards every
 staged write. A successful turn saves changes with its thread revision.
+A worker writing after that snapshot contributes to the next successful
+turn on the open thread.
 This also works for cancelled executions that never publish an engine heap.
 
 [Durable threads](DURABILITY.md) restore this JSON after restart without
@@ -169,10 +206,12 @@ through the script source and its output.
   accept custom tools or Lark grammars.
 - Set `CODEX_QUICKJS_PIPE=1` to enable the [self-pipe](#self-pipe). It
   is off by default and requires QuickJS.
-- Set `CODEX_QUICKJS=0` to disable all three model tools. They are
+- Set `CODEX_SKILL_SCRIPTS=0` to disable [mounted skill scripts](SCRIPTS.md).
+  These run in QuickJS by default when installed and available.
+- Set `CODEX_QUICKJS=0` to disable skill scripts and all three model tools. They are
   enabled by default for parent turns, including scheduled and event
   turns, and unavailable through `mcpServer/tool/call`.
-  Child agents only have their MCP tools.
+  Child agents do not have QuickJS tools.
 - The guest receives no app credentials, environment variables, host
   filesystem, subprocess API, arbitrary network fetch or remote imports.
   The opt-in self-pipe is the one exception to the network boundary: it
@@ -184,7 +223,8 @@ through the script source and its output.
   of source, a 16 MiB QuickJS heap and 256 KiB of output. The app waits up
   to seven seconds for `run_js` including TypeScript preparation. A Code
   Mode cell allows 4096 events. Output, notifications and private writes
-  share this event and byte budget. A thread can store up to 1024 keys
+  share this event and byte budget. Each explicit yield costs two events
+  including its private boundary marker. A thread can store up to 1024 keys
   in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
 - QuickJS accepts a catalog of up to 256 tools and 1 MiB in total.
   Each tool result is limited to 1 MiB. Discovery and calls share a budget
