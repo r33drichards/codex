@@ -354,6 +354,15 @@ fn disposition(outcome: &Option<Result<(), String>>) -> Disposition {
     }
 }
 
+/// Wait between `TurnBusy` retries: exponential from 500ms, capped
+/// at 30s per wait. The total wait is deliberately uncapped — a
+/// legit long turn may run ~30min and queued messages must not be
+/// dead-lettered for waiting on it. (A Blocked journal entry is not
+/// contention and never reaches this: it is terminal.)
+fn busy_backoff(waits: u32) -> Duration {
+    Duration::from_millis((500u64 << waits.min(6)).min(30_000))
+}
+
 fn sweep_decision(stopped: bool, committed: bool, spawns: u32) -> SweepDecision {
     if stopped || committed {
         SweepDecision::Delete
@@ -592,9 +601,9 @@ impl Receiver {
     /// Run one claimed job in the background, serialized per receiver
     /// (turns share one durable thread). Retries transient failures
     /// with backoff; the claim heartbeat keeps the sweep from taking
-    /// over a live worker. Final failure deletes the job and releases
-    /// the claim — the producer was already acked, so this is logged
-    /// loudly rather than retried forever.
+    /// over a live worker. Final failure dead-letters the job — the
+    /// producer was already acked, so this is logged loudly rather
+    /// than retried forever or silently deleted.
     fn spawn_turn(&self, turn: String, event: Value, trust: bool, hash: String) {
         let receiver = self.clone();
         tokio::spawn(async move {
@@ -639,6 +648,7 @@ impl Receiver {
             let controls = receiver.controls_allowed(trust);
             let mut progress = None;
             let mut attempt = 0;
+            let mut busy_waits = 0;
             let outcome = loop {
                 attempt += 1;
                 println!("webhook stage=run source={} receipt={hash} attempt={attempt}", receiver.source);
@@ -658,9 +668,30 @@ impl Receiver {
                 if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::TurnBusy>()) {
                     // Contention is not an execution failure. Keep the durable
                     // delivery claimed while waiting, without burning retries.
+                    // The admission pre-check in run() keeps these retries
+                    // from reopening the MCP catalog each time.
                     attempt -= 1;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let wait = tokio::time::sleep(busy_backoff(busy_waits));
+                    busy_waits += 1;
+                    if controls {
+                        tokio::select! {
+                            () = wait => {},
+                            () = receiver.wait_for_stop(&turn) => break None,
+                        }
+                    } else {
+                        wait.await;
+                    }
                     continue;
+                }
+                if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::BlockedTurn>()) {
+                    // A Blocked journal entry never clears by waiting.
+                    // Terminal: disposition dead-letters the job (never
+                    // silently deletes it) instead of retrying forever.
+                    break Some(Err(
+                        "blocked: an earlier turn needs recovery cancel \
+                         (thread/recovery/cancel); message dead-lettered"
+                            .into(),
+                    ));
                 }
                 if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
                     break Some(Err("prior tool outcome uncertain; check thread recovery".into()));
@@ -793,6 +824,11 @@ impl Receiver {
         if self.committed(id)? {
             return Ok(());
         }
+        // Admission pre-check before opening the thread or catalog:
+        // waiting on a live turn (TurnBusy) must not reopen the MCP
+        // catalog on every retry. A Blocked entry falls through so
+        // start_ordinary below can dead-letter with one notice.
+        crate::recovery::precheck_admission(&self.store, self.thread_id, id)?;
         // Muse: open first so the turn uses the thread's effective
         // model (committed selection plus pending settings overlay).
         let (mut thread, _) = Thread::open(
@@ -829,7 +865,7 @@ impl Receiver {
         // Open the catalog once and share it with progress notices;
         // a second concurrent open collided with the turn (aborts).
         // enable_tools gates whether the model sees it at all.
-        let progress_route = if progress.is_none() {
+        let mut progress_route = if progress.is_none() {
             Progress::for_route(&self.source, &self.name, &self.filter, hash)
         } else { None };
         println!("webhook stage=mcp-open source={} receipt={hash}", self.source);
@@ -863,7 +899,18 @@ impl Receiver {
         // in); enable_tools only gates the remote MCP inventory. Passing
         // raw Mcp here left webhook turns with no QuickJS at all.
         let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
-        execution.start_ordinary(&thread, id)?;
+        if let Err(error) = execution.start_ordinary(&thread, id) {
+            if error.is::<crate::recovery::BlockedTurn>()
+                && let Some(route) = progress_route.take()
+            {
+                // One blocked notice on the already-open shared
+                // catalog, without Started and without setting
+                // *progress (which would also emit Failed). The
+                // error is terminal in spawn_turn: dead-letter.
+                tokio::spawn(route.run_once(shared.progress_clone(), Notice::Blocked));
+            }
+            return Err(error);
+        }
         if let Some(progress_route) = progress_route {
             let (done, terminal) = tokio::sync::oneshot::channel();
             tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
@@ -914,6 +961,17 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_backoff_doubles_to_a_30s_cap_without_capping_total_wait() {
+        let waits: Vec<u64> = (0..9).map(|n| busy_backoff(n).as_millis() as u64).collect();
+        assert_eq!(
+            waits,
+            [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+        );
+        // Arbitrarily many waits stay capped per-wait, never overflow.
+        assert_eq!(busy_backoff(u32::MAX), Duration::from_secs(30));
+    }
 
     #[test]
     fn final_failure_dead_letters_never_silently_deletes() {

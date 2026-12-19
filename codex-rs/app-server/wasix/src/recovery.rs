@@ -249,6 +249,53 @@ impl std::fmt::Display for UncertainWebhook {
 }
 impl std::error::Error for UncertainWebhook {}
 
+/// An earlier turn is Blocked pending recovery cancel. Unlike
+/// `TurnBusy` this never clears by waiting: retrying would spin
+/// forever with no reply, no dead-letter and no notice (2026-12-19
+/// incident), so callers must treat it as terminal.
+#[derive(Debug)]
+pub(crate) struct BlockedTurn;
+impl std::fmt::Display for BlockedTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "an earlier turn is blocked pending recovery cancel; \
+             cancel it with thread/recovery/cancel",
+        )
+    }
+}
+impl std::error::Error for BlockedTurn {}
+
+/// How ordinary admission treats the reconciled journal entry:
+/// no entry admits, a live entry is contention (`TurnBusy`, wait),
+/// and a Blocked entry is terminal — `UncertainWebhook` for this
+/// turn's own blocked record, `BlockedTurn` for another turn's.
+fn admission(entry: Option<Entry>, turn_id: &str) -> Result<()> {
+    match entry {
+        None => Ok(()),
+        Some(entry) if entry.phase == Phase::Blocked && entry.turn_id == turn_id => {
+            Err(UncertainWebhook.into())
+        }
+        Some(entry) if entry.phase == Phase::Blocked => Err(BlockedTurn.into()),
+        Some(_) => Err(TurnBusy.into()),
+    }
+}
+
+/// Cheap admission check before opening the thread or MCP catalog,
+/// so a queued delivery waiting on a live turn does not reopen the
+/// catalog on every retry. Reconciles exactly as `start_ordinary`
+/// does (same journal mutations); `start_ordinary` remains the
+/// authoritative, race-safe claim. A Blocked entry falls through
+/// (`Ok`) so the full path opens the catalog once, sends one
+/// blocked notice and dead-letters instead of spinning here.
+pub(crate) fn precheck_admission(store: &Store, id: ThreadId, turn_id: &str) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let mut journal = Journal::open(store, id)?;
+    match admission(reconcile(&mut journal, store, id, now)?, turn_id) {
+        Err(error) if error.is::<BlockedTurn>() || error.is::<UncertainWebhook>() => Ok(()),
+        result => result,
+    }
+}
+
 /// Snapshot the active thread owner for out-of-band controls. The caller
 /// must still verify that it is an authorized delivery for its own route.
 pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>> {
@@ -321,12 +368,10 @@ impl Execution {
         };
         let now = Utc::now().timestamp();
         let mut journal = Journal::open(store, thread.core.id)?;
-        if let Some(entry) = reconcile(&mut journal, store, thread.core.id, now)? {
-            if entry.phase == Phase::Blocked && entry.turn_id == turn_id {
-                return Err(UncertainWebhook.into());
-            }
-            return Err(TurnBusy.into());
-        }
+        admission(
+            reconcile(&mut journal, store, thread.core.id, now)?,
+            turn_id,
+        )?;
         thread.check_writable()?;
         let entry = Entry {
             turn_id: turn_id.into(),
@@ -725,6 +770,64 @@ mod tests {
             );
             peer.clear()?;
             assert!(ordinary.check().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn admission_distinguishes_blocked_other_live_other_and_own_blocked() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let own = Uuid::from_u128(1).to_string();
+            let mut journal = Journal::open(store, id)?;
+            // The 2026-12-19 shape: an expired Tools entry reconciles
+            // to Blocked. For another turn that is terminal
+            // BlockedTurn (never TurnBusy, which retries forever);
+            // the pre-check falls through so the full path can send
+            // one notice and dead-letter.
+            let mut tools = entry(Phase::Tools);
+            tools.admission_only = true;
+            journal.write(tools, Some(b"{}"))?;
+            precheck_admission(store, id, "other-turn")?;
+            // The pre-check's reconcile published Blocked through its
+            // own journal handle; reopen to observe it.
+            let mut journal = Journal::open(store, id)?;
+            let blocked = reconcile(&mut journal, store, id, 101)?;
+            assert_eq!(blocked.as_ref().map(|e| e.phase), Some(Phase::Blocked));
+            assert!(
+                admission(blocked.clone(), "other-turn")
+                    .unwrap_err()
+                    .is::<BlockedTurn>()
+            );
+            // Own Blocked record stays UncertainWebhook, and also
+            // falls through the pre-check to the terminal full path.
+            assert!(
+                admission(blocked, &own)
+                    .unwrap_err()
+                    .is::<UncertainWebhook>()
+            );
+            precheck_admission(store, id, &own)?;
+            journal.clear()?;
+
+            // A live entry owned by another turn is contention:
+            // TurnBusy from both the pre-check (no catalog open) and
+            // admission proper.
+            let mut live = entry(Phase::Running);
+            live.admission_only = true;
+            live.lease_until = Utc::now().timestamp() + LEASE_SECS;
+            journal.write(live, Some(b"{}"))?;
+            assert!(
+                precheck_admission(store, id, "other-turn")
+                    .unwrap_err()
+                    .is::<TurnBusy>()
+            );
+            let live = reconcile(&mut journal, store, id, Utc::now().timestamp())?;
+            assert!(admission(live, "other-turn").unwrap_err().is::<TurnBusy>());
+            journal.clear()?;
+
+            // No entry admits through both.
+            precheck_admission(store, id, "other-turn")?;
+            assert!(admission(None, "other-turn").is_ok());
             Ok(())
         })
     }
