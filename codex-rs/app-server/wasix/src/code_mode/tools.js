@@ -5,7 +5,8 @@ function discover() {
     if (!catalog) {
         const tools = Object.create(null);
         const entries = mcp.listTools("host")
-            .filter(tool => tool.name !== "__codex_read_snapshot")
+            .filter(tool => tool.name !== "__codex_read_snapshot" &&
+                !tool.name.startsWith("__codex_pipe_"))
             .map(({ name, description }) => {
                 tools[name] = (args = {}) => mcp.callTool("host", name, args);
                 return { name, description: description ?? "" };

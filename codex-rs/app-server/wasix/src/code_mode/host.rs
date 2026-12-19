@@ -1,6 +1,6 @@
 //! Callbacks from the runtime's own worker threads to the parent Codex turn.
 use super::draft::Draft;
-use crate::{mcp::Mcp, quickjs};
+use crate::{mcp::Mcp, pipe::PipeRegistry, quickjs};
 use codex_code_mode_protocol::{
     CellId, CodeModeNestedToolCall, CodeModeSessionDelegate, CodeModeToolResult,
     NotificationFuture, ToolDefinition, ToolInvocationFuture,
@@ -12,7 +12,10 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::SemaphorePermit};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, SemaphorePermit},
+};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Delegate {
@@ -78,6 +81,7 @@ pub(super) struct Worker {
 
 pub(super) struct Host {
     pub worker: Worker,
+    pipes: Option<Arc<Mutex<PipeRegistry>>>,
     draft: Arc<Draft>,
     large_seed: Option<String>,
     delegate: Arc<dyn CodeModeSessionDelegate>,
@@ -94,12 +98,14 @@ impl Host {
         delegate: Arc<dyn CodeModeSessionDelegate>,
         draft: Arc<Draft>,
         large_seed: Option<String>,
+        pipes: Option<Arc<Mutex<PipeRegistry>>>,
     ) -> Result<Self, String> {
         let permit = quickjs::WORKERS
             .try_acquire()
             .map_err(|_| "QuickJS workers are busy")?;
         Ok(Self {
             worker: Worker::default(),
+            pipes,
             draft,
             large_seed,
             delegate,
@@ -163,6 +169,11 @@ impl ExecutionHost for Host {
                 v
             })
             .collect();
+        if self.pipes.is_some() && tools.len() + 4 <= 256 {
+            // Pipe operations ride the host catalog but stay out of
+            // tools/ALL_TOOLS; pipe.js wraps them as the codex global.
+            tools.extend(crate::pipe::definitions());
+        }
         if self.large_seed.is_some() {
             tools.push(json!({
                 "name": "__codex_read_snapshot",
@@ -179,6 +190,14 @@ impl ExecutionHost for Host {
     }
 
     fn call_tool(&self, name: &str, args: Value, ctx: &ExecutionContext) -> Result<Value, String> {
+        if crate::pipe::handles(name) {
+            let pipes = self.pipes.clone().ok_or("Tool unavailable")?;
+            let name = name.to_owned();
+            let deadline = ctx.deadline;
+            return self.dispatch(ctx, |_| async move {
+                Ok(pipes.lock().await.call(&name, args, deadline).await)
+            });
+        }
         if name == "__codex_read_snapshot" {
             let value = self.large_seed.as_ref().ok_or("No snapshot")?;
             return Ok(json!({"content":[{"type":"text","text":value}]}));

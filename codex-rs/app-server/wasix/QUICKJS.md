@@ -101,16 +101,83 @@ notifications. Nested arguments and results can still appear in
 the client transcript, including on the durable volume. A hook veto
 stops the turn even if JavaScript catches an exception.
 
+## Self-pipe
+
+Set `CODEX_QUICKJS_PIPE=1` to give guest code a dumb text-frame pipe to
+this app server itself, in both `run_js` and `exec` cells:
+
+```js
+const ws = await codex.open();
+await ws.send(JSON.stringify({id: 1, method: "initialize", params: {}}));
+const frame = await ws.recv(5000);
+await ws.close();
+```
+
+The pipe is not a socket. Opening one spawns the same request handler that
+serves authenticated WebSocket clients, connected by bounded in-process
+channels. Rust owns the connection; the guest never sees a credential, a
+URL, or a header. That also means a pipe is exactly as trusted as an
+authenticated client: guest code can call every app-server method,
+including `thread/start`, `turn/start`, thread management, account
+methods and `mcpServer/tool/call` for any configured MCP tool, not only
+the model-visible catalog. It is off by default for that reason. Only
+parent turns get it; child agents do not.
+
+Semantics are deliberately naive:
+
+- `send(text)` queues one text frame unchanged. Frames over 256 KiB are
+  rejected, matching the server's request limit; media turn inputs cannot
+  cross a pipe.
+- `recv(timeoutMs)` returns the next whole frame unchanged, in order, or
+  `null` once the server has closed and queued frames are drained. It
+  throws on timeout. Without a timeout it waits until the execution
+  deadline (5 seconds for `run_js`, 30 seconds per cell). `ws.closed`
+  holds `{code, reason}` after a server close; code 1006 means the server
+  task ended without a close frame.
+- The host does not parse JSON-RPC, assign IDs, initialize, retry, or
+  replay. A failed send was not queued. JavaScript handles initialization,
+  IDs, notifications, and any replication protocol.
+- One connection still owns at most one thread, and requests are handled
+  in order, exactly as on a WebSocket. A `turn/start` on a pipe runs a
+  real turn whose own guest code can open further pipes; the shared
+  two-worker QuickJS limit and each execution's deadline bound recursion.
+- Each execution can hold four pipes. Pipes close when the execution ends.
+  Abandoning a pipe mid-turn is a disconnect: that turn is not committed.
+  Finish and close pipes before ending a cell.
+- Queues are bounded (32 frames each way), so a server task producing
+  notifications blocks until the guest recvs, like socket backpressure.
+  A single server frame over 4 MiB closes the pipe with an error instead
+  of being delivered.
+
+Two host limits shape how much a pipe can move per execution. Host tool
+results are capped at 1 MiB, so the host splits larger frames and the
+wrapper reassembles them; JS still sees whole frames. Discovery and host
+calls also share a budget of 16 operations per execution, and pipe
+operations count against it. One host receive drains every frame already
+queued, so bursts of notifications cost one operation, but a trickle of
+frames can still exhaust the budget. Raising that budget for pipe
+operations needs a change in mcp-js-runtime.
+
+Pipe operations are host-local. They do not appear in `ALL_TOOLS`, do not
+emit `mcpToolCall` items, do not run tool hooks, and do not count toward
+the nested MCP tool-call budget. The frames themselves, including anything
+the guest sends or receives, can still appear in the parent transcript
+through the script source and its output.
+
 ## Deployment and limits
 
 - Set `CODEX_CODE_MODE=0` to keep only `run_js` when a provider cannot
   accept custom tools or Lark grammars.
+- Set `CODEX_QUICKJS_PIPE=1` to enable the [self-pipe](#self-pipe). It
+  is off by default and requires QuickJS.
 - Set `CODEX_QUICKJS=0` to disable all three model tools. They are
   enabled by default for parent turns, including scheduled and event
   turns, and unavailable through `mcpServer/tool/call`.
   Child agents only have their MCP tools.
 - The guest receives no app credentials, environment variables, host
   filesystem, subprocess API, arbitrary network fetch or remote imports.
+  The opt-in self-pipe is the one exception to the network boundary: it
+  reaches only this app server, with full client trust.
   The local Rego policy grants the host catalog and calls to its tools.
   The catalog excludes `run_js` itself, other host functions and subagents.
   Choose narrow MCP allowlists. Allowed remote actions can have side effects.

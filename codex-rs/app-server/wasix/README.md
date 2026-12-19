@@ -99,6 +99,7 @@ and choose one authentication method.
 | CODEX_PERSISTENT_REFRESH_SECONDS | Minimum interval between deadline renewals. Defaults to `43200`. Zero keeps the original deadline |
 | CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable all three tools |
 | CODEX_CODE_MODE | Defaults to `1`. Set `0` to keep only `run_js` if the provider lacks custom tool support |
+| CODEX_QUICKJS_PIPE | Defaults to `0`. Set `1` to give QuickJS guest code a dumb text-frame pipe to this app server (`codex.open()`), as trusted as an authenticated client. See [QUICKJS.md](QUICKJS.md#self-pipe) |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
 | CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
