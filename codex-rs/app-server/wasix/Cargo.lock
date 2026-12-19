@@ -2093,8 +2093,9 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-js-runtime"
-version = "0.1.0"
-source = "git+https://github.com/r33drichards/mcp-js?rev=8e7c4d6f22921a5ba0a62062d25ed25000d29eab#8e7c4d6f22921a5ba0a62062d25ed25000d29eab"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39a4f94f6661e8a9506bb39538b2228013b586368e4fa058d9cbfa8af0b72cbd"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

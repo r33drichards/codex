@@ -1,9 +1,8 @@
 # Embedded QuickJS
 
-The WASIX binary embeds [mcp-js-runtime at 8e7c4d6](https://github.com/r33drichards/mcp-js/tree/8e7c4d6f22921a5ba0a62062d25ed25000d29eab/mcp-js-runtime).
-The lockfile pins this revision because the published 0.1.0 predates live
-cells. The model still runs at the configured provider. No JavaScript
-service, native V8 binary or gRPC host is required.
+The WASIX binary embeds [mcp-js-runtime 0.25.0](https://crates.io/crates/mcp-js-runtime/0.25.0)
+with support for live cells. The model still runs at the configured provider.
+No JavaScript service, native V8 binary or gRPC host is required.
 
 | | `run_js` | `exec` and `wait` |
 |---|---|---|
@@ -17,7 +16,7 @@ service, native V8 binary or gRPC host is required.
 
 Parent turns use the native [session traits](../../code-mode-protocol/src/session.rs)
 through the [QuickJS adapter](src/code_mode/session.rs). Both paths use
-the [shared Rust Runtime API](https://github.com/r33drichards/mcp-js/blob/8e7c4d6f22921a5ba0a62062d25ed25000d29eab/site-docs/reference/uniffi-bindings.md#rust-execution-api).
+the [shared Rust Runtime API](https://github.com/r33drichards/mcp-js/blob/v0.25.0/site-docs/reference/uniffi-bindings.md#rust-execution-api).
 Code Mode opens one runtime per parent turn. Each `exec` submits an
 `ExecutionRequest` with its own `ExecutionHost` and fresh globals. The
 execution ID is the cell ID. The model sends raw source, for example
