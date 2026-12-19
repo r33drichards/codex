@@ -212,7 +212,12 @@ mod tests {
         }
         fs::remove_file(dir.join("run.js"))?;
         assert!(Scripts::read_dir(&dir).is_err());
-        fs::remove_dir_all(dir)?;
+        // On WASIX, deleting entries while iterating can skip siblings.
+        let entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        for entry in entries {
+            fs::remove_file(entry.path())?;
+        }
+        fs::remove_dir(dir)?;
         Ok(())
     }
 }
