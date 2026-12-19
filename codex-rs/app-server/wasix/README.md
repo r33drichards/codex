@@ -361,3 +361,12 @@ redeliver. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable
 IDs and a fresh signature. Use a dedicated thread without concurrent
 interactive clients or schedules.
+
+### Session store query
+
+`db/query` gives an authenticated client unrestricted raw read access to
+the durable store (`<CODEX_STATE_DIR>/codex-threads-v1/`): ops `list`,
+`read` and `search` over thread headers, turn records, webhook
+claims/jobs, heartbeats and recovery records, decoded but unredacted.
+Guest code gets the same via `codex.db.query(...)` when the QuickJS pipe
+is enabled. See [QUICKJS.md](QUICKJS.md#session-store-query-codexdbquery).

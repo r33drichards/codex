@@ -37,7 +37,7 @@ const EXEC_DESCRIPTION: &str = r#"Run raw JavaScript or TypeScript in a fresh Qu
 
 pub(super) fn definitions() -> [Value; 2] {
     let pipe = if crate::quickjs::pipe_enabled() {
-        "\n- You also have a WebSocket-style pipe inside this QuickJS runtime (not a separate MCP tool): const ws = await codex.open(); await ws.send(text); const frame = await ws.recv(timeoutMs); await ws.close(). Frames pass unchanged and in order; handle initialize and JSON-RPC IDs yourself. recv returns null once closed and throws on timeout. Close pipes before the cell ends. When listing your tools or capabilities, include run_js/Code Mode exec and this codex.open() pipe alongside MCP tools — do not say no QuickJS or WebSocket tool is exposed."
+        "\n- You also have a WebSocket-style pipe inside this QuickJS runtime (not a separate MCP tool): const ws = await codex.open(); await ws.send(text); const frame = await ws.recv(timeoutMs); await ws.close(). Frames pass unchanged and in order; handle initialize and JSON-RPC IDs yourself. recv returns null once closed and throws on timeout. Close pipes before the cell ends. When listing your tools or capabilities, include run_js/Code Mode exec and this codex.open() pipe alongside MCP tools — do not say no QuickJS or WebSocket tool is exposed. You also have unrestricted raw query access to the durable session store: await codex.db.query({op:'list'}), {op:'read',path:'<threadId>/<revision>'}, or {op:'search',query:'text'} — full records, no redaction."
     } else {
         ""
     };

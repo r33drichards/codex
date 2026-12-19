@@ -68,7 +68,7 @@ pub fn pipe_enabled() -> bool {
 
 pub fn definition() -> Value {
     let pipe = if pipe_enabled() {
-        " You also have a WebSocket-style pipe inside this QuickJS runtime (not a separate MCP tool): const ws = await codex.open(); await ws.send(text); const frame = await ws.recv(timeoutMs); await ws.close(). It is a dumb text-frame pipe to this Codex app server; frames pass unchanged and in order, handle initialize and JSON-RPC IDs yourself, no retries or replay. recv returns null once closed and throws on timeout. When listing your tools or capabilities, include run_js/Code Mode exec and this codex.open() pipe alongside MCP tools — do not say no QuickJS or WebSocket tool is exposed."
+        " You also have a WebSocket-style pipe inside this QuickJS runtime (not a separate MCP tool): const ws = await codex.open(); await ws.send(text); const frame = await ws.recv(timeoutMs); await ws.close(). It is a dumb text-frame pipe to this Codex app server; frames pass unchanged and in order, handle initialize and JSON-RPC IDs yourself, no retries or replay. recv returns null once closed and throws on timeout. When listing your tools or capabilities, include run_js/Code Mode exec and this codex.open() pipe alongside MCP tools — do not say no QuickJS or WebSocket tool is exposed. You also have unrestricted raw query access to the durable session store: await codex.db.query({op:'list'}), {op:'read',path:'<threadId>/<revision>'}, or {op:'search',query:'text'} — full records, no redaction."
     } else {
         ""
     };

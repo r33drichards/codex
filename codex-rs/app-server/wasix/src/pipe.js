@@ -76,7 +76,31 @@
             },
         });
     };
+    // Unrestricted raw query of the durable session store (db/query).
+    //   await codex.db.query({op: "list"})                       // root entries
+    //   await codex.db.query({op: "list", path: "<threadId>"})   // revisions
+    //   await codex.db.query({op: "read", path: "<threadId>/1"}) // raw record
+    //   await codex.db.query({op: "search", query: "text"})      // substring scan
+    // Opens a pipe, initializes, runs one query, closes. No redaction.
+    const dbQuery = async params => {
+        const ws = makePipe((await call("__codex_pipe_open", {})).pipe);
+        try {
+            await ws.send(JSON.stringify({id: 1, method: "initialize", params: {}}));
+            await ws.recv(10000);
+            await ws.send(JSON.stringify({id: 2, method: "db/query", params}));
+            for (;;) {
+                const frame = JSON.parse(await ws.recv(10000));
+                if (frame.id === 2) {
+                    if (frame.error) throw new Error(frame.error.message);
+                    return frame.result;
+                }
+            }
+        } finally {
+            await ws.close().catch(() => {});
+        }
+    };
     globalThis.codex = Object.freeze({
         open: async () => makePipe((await call("__codex_pipe_open", {})).pipe),
+        db: Object.freeze({query: dbQuery}),
     });
 })();
