@@ -38,6 +38,11 @@ const MAX_BODY: usize = 32 * 1024;
 const CLAIM_STALE_AFTER: u64 = 150;
 const CLAIM_HEARTBEAT: Duration = Duration::from_secs(30);
 const TURN_ATTEMPTS: u32 = 3;
+/// Catalog-open attempts on their own budget: a cold-start timeout or
+/// transient 401 (token-refresh race) must not burn turn attempts and
+/// silently lose an acked message (2026-12-19 incident; TLA+ model
+/// CodexWebhook.tla, NoSilentLoss / EventuallyResponds).
+const CATALOG_OPEN_ATTEMPTS: u32 = 6;
 /// Total spawns (initial + sweep replays) before a job is
 /// dead-lettered. A worker that keeps dying mid-turn must not
 /// replay the same job forever (poison-pill crash loop).
@@ -305,6 +310,19 @@ enum SweepDecision {
 /// points: stopped/committed jobs are deleted, jobs spawned too
 /// many times dead-letter, everything else may replay (the claim
 /// still arbitrates liveness).
+/// Final disposition of a finished spawn: success/stopped deletes the
+/// job; final failure dead-letters it (payload retained, visible in
+/// webhook-dead-letter-v1) instead of silently deleting an acked
+/// message that never got a reply.
+#[derive(Debug, PartialEq)]
+enum Disposition { Delete, DeadLetter }
+fn disposition(outcome: &Option<Result<(), String>>) -> Disposition {
+    match outcome {
+        Some(Err(_)) => Disposition::DeadLetter,
+        _ => Disposition::Delete,
+    }
+}
+
 fn sweep_decision(stopped: bool, committed: bool, spawns: u32) -> SweepDecision {
     if stopped || committed {
         SweepDecision::Delete
@@ -640,13 +658,21 @@ impl Receiver {
                 }
             };
             heartbeat.abort();
-            receiver.store.delete_webhook_job(&turn);
-            receiver.store.release_webhook_claim(&turn);
             let outcome = if outcome.is_none() && receiver.committed(&turn).unwrap_or(false) {
                 Some(Ok(()))
             } else {
                 outcome
             };
+            match disposition(&outcome) {
+                Disposition::DeadLetter => {
+                    println!("webhook dead-letter source={} receipt={hash} reason=turn-failed", receiver.source);
+                    receiver.store.dead_letter_webhook_job(&turn);
+                }
+                Disposition::Delete => {
+                    receiver.store.delete_webhook_job(&turn);
+                    receiver.store.release_webhook_claim(&turn);
+                }
+            }
             if let Some(progress) = progress {
                 let notice = match &outcome {
                     Some(Ok(())) => Notice::Completed,
@@ -777,7 +803,25 @@ impl Receiver {
         } else { None };
         println!("webhook stage=mcp-open source={} receipt={hash}", self.source);
         let shared = if self.enable_tools || progress_route.is_some() {
-            Mcp::open(self.provider.http.clone()).await?
+            // Retry catalog open with backoff on its own budget; each
+            // open re-runs OAuth discovery/token fetch, so a transient
+            // 401 refresh race or one slow server recovers here instead
+            // of failing the whole turn.
+            let mut catalog_attempt = 0;
+            loop {
+                catalog_attempt += 1;
+                match Mcp::open(self.provider.http.clone()).await {
+                    Ok(mcp) => break mcp,
+                    Err(error) if catalog_attempt < CATALOG_OPEN_ATTEMPTS => {
+                        println!(
+                            "webhook catalog-open-retry source={} receipt={hash} attempt={catalog_attempt} error={error:#}",
+                            self.source
+                        );
+                        tokio::time::sleep(Duration::from_secs(5 * catalog_attempt as u64)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         } else {
             Mcp::empty()
         };
@@ -839,6 +883,14 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_failure_dead_letters_never_silently_deletes() {
+        // TLA+ NoSilentLoss: acked + final failure => dead-letter.
+        assert_eq!(disposition(&Some(Err("401".into()))), Disposition::DeadLetter);
+        assert_eq!(disposition(&Some(Ok(()))), Disposition::Delete);
+        assert_eq!(disposition(&None), Disposition::Delete);
+    }
 
     #[test]
     fn cross_worker_stop_keeps_queued_follow_up_and_duplicate_cannot_stop_it() -> Result<()> {
