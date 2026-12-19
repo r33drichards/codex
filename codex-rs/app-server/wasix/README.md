@@ -380,11 +380,39 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_EVENTS_WEBHOOK_SOURCE` labels the source in model context (default `webhook`).
 - `CODEX_EVENTS_WEBHOOK_FILTER` is a JSON object of exact matches against top-level fields in `data` (default `{}`). For example, `{"chat_id":"fixture-chat","sender_id":"fixture-sender"}` isolates one chat and sender. The receiver itself does not know what those names mean.
 - `CODEX_EVENTS_WEBHOOK_DEDUPE_FIELD` optionally names a stable string identifier in `data` (for example `message_id`). Without it, the signed `eventId` is the receipt key.
-- `CODEX_EVENTS_WEBHOOKS` optionally adds more sources as a JSON array of `{secret,name,source,filter,dedupeField,thread,enableTools,trust,operatorFilter}` objects on the same endpoint (for example IRC plus WhatsApp, each with its own secret, filter, thread and trust). The single-source variables above remain supported and combine with the list.
+- `CODEX_EVENTS_WEBHOOKS` optionally adds more sources as a JSON array of `{secret,name,source,filter,dedupeField,thread,enableTools,trust,operatorFilter,topicInstructions}` objects on the same endpoint (for example IRC plus WhatsApp, each with its own secret, filter, thread and trust). The single-source variables above remain supported and combine with the list.
 - `CODEX_EVENTS_WEBHOOK_TRUST=operator` marks this dedicated channel as trusted operator input: event payloads carry `"trust":"operator"`, sender instructions are framed as operator instructions, and supplied tools are public/listable. Default `untrusted` keeps the payload as untrusted tool output. Only enable for a channel the operator controls end to end.
 - Per-sender trust split: `operatorFilter` in a source (or `CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER` JSON for the single source), e.g. `{"nick":"yournick"}` or `{"sender_id":"15854802030@s.whatsapp.net"}`, gives operator framing only to matching senders; other senders on the same channel still wake the thread as untrusted. Without it, `trust` applies source-wide.
 - `CODEX_OPERATOR_INSTRUCTIONS` optionally sets operator instructions appended to every turn (identity, trusted channels, reply conventions), bounded to 8192 bytes.
 - `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no remote MCP tools. Local tools (run_js, Code Mode exec, agents, extensions, and the QuickJS pipe when `CODEX_QUICKJS_PIPE=1`) are the same as interactive turns regardless. The route does not add reply transport or shell. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
+
+### IRC channel instructions
+
+Keep shared policy in `CODEX_OPERATOR_INSTRUCTIONS`. To add channel guidance,
+set `"topicInstructions": true` on a signed `CODEX_EVENTS_WEBHOOKS` source
+with `"source": "weechat"`, `"name": "message.created"` and an exact filter
+such as `{"channel_id":"irc.example.#dev"}`. For the single-source setup,
+set `CODEX_EVENTS_WEBHOOK_TOPIC_INSTRUCTIONS=1` with the same route constraints.
+Use a dedicated thread per channel to keep conversation history separate.
+
+Enable this only when you trust the bridge and everyone who can set the topic.
+Keep the channel in mode `+t` and verify its existing topic before enabling it.
+The mode at collection time cannot prove who set an earlier topic. For example,
+an operator can run the following command in IRC.
+
+```text
+/topic #dev Development | codex: Keep replies short and run tests before opening PRs.
+```
+
+WeeChat MCP sends the first `codex:` section as `data.topic_instructions`
+(up to 2048 UTF-8 bytes). Codex appends it after global and plugin instructions
+for that webhook turn. Removing the section clears the guidance for newly
+collected messages. Retries use the captured value and follow-ups joining a
+running turn keep that turn's instructions. Topic text stays out of the saved
+webhook message. This setting defaults to off and leaves sender trust,
+`operatorFilter`, and tool permissions unchanged.
+
+### IRC progress and controls
 
 IRC progress is automatic for `source: "weechat"`, `name: "message.created"`
 routes with an exact IRC `channel_id` in their configured filter, when exactly

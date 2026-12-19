@@ -56,6 +56,7 @@ struct Receiver {
     dedupe_field: Option<String>,
     enable_tools: bool,
     trust_operator: bool,
+    topic_instructions: bool,
     operator_filter: Option<Map<String, Value>>,
     key: Arc<hmac::Key>,
     active: Arc<Mutex<()>>,
@@ -129,6 +130,7 @@ struct SourceConfig {
     thread: String,
     enable_tools: bool,
     trust_operator: bool,
+    topic_instructions: bool,
     operator_filter: Option<Map<String, Value>>,
 }
 
@@ -163,6 +165,7 @@ fn parse_sources(raw: &str) -> Result<Vec<SourceConfig>> {
                 thread: text("thread").context("webhook source thread")?,
                 enable_tools: entry["enableTools"] == true,
                 trust_operator: parse_trust(entry["trust"].as_str())?,
+                topic_instructions: entry["topicInstructions"] == true,
                 operator_filter: match &entry["operatorFilter"] {
                     Value::Null => None,
                     Value::Object(map) if !map.is_empty() => Some(map.clone()),
@@ -191,6 +194,7 @@ fn legacy_source() -> Result<Option<SourceConfig>> {
         thread: env::var("CODEX_EVENTS_WEBHOOK_THREAD")?,
         enable_tools: env::var("CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS").as_deref() == Ok("1"),
         trust_operator: parse_trust(env::var("CODEX_EVENTS_WEBHOOK_TRUST").ok().as_deref())?,
+        topic_instructions: env::var("CODEX_EVENTS_WEBHOOK_TOPIC_INSTRUCTIONS").as_deref() == Ok("1"),
         operator_filter: match env::var("CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER") {
             Ok(raw) => {
                 let map: Map<String, Value> =
@@ -249,6 +253,7 @@ pub(crate) fn configure(
             dedupe_field: config.dedupe_field,
             enable_tools: config.enable_tools,
             trust_operator: config.trust_operator,
+            topic_instructions: config.topic_instructions,
             operator_filter: config.operator_filter,
             hooks: hooks.clone(),
             provider: provider.clone(),
@@ -308,6 +313,35 @@ fn sweep_decision(stopped: bool, committed: bool, spawns: u32) -> SweepDecision 
     } else {
         SweepDecision::Replay
     }
+}
+
+// Topic metadata belongs only to the current turn. Remove it from the event
+// even on disabled routes so it cannot become trusted sender text in history.
+fn take_topic(
+    source: &str,
+    name: &str,
+    filter: &Map<String, Value>,
+    enabled: bool,
+    event: &mut Value,
+) -> Option<String> {
+    if source != "weechat" || name != "message.created" {
+        return None;
+    }
+    let data = event.get_mut("data")?.as_object_mut()?;
+    let Value::String(text) = data.remove("topic_instructions")? else {
+        return None;
+    };
+    let channel = filter.get("channel_id")?.as_str()?;
+    if !enabled
+        || !crate::webhook_progress::is_channel(channel)
+        || data.get("channel_id")?.as_str()? != channel
+        || text.len() > 2048
+        || text.trim().is_empty()
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(text)
 }
 
 // A stop received on any replica uses the shared journal, not that
@@ -487,7 +521,9 @@ impl Receiver {
                 || job["trust"] != true || job["acceptedAt"].as_u64().unwrap_or(0) < accepted {
                 return None;
             }
-            let item = events::webhook_item(&self.source, &self.name, &job["event"], true)?;
+            let mut event = job["event"].clone();
+            take_topic(&self.source, &self.name, &self.filter, false, &mut event);
+            let item = events::webhook_item(&self.source, &self.name, &event, true)?;
             Some((job["acceptedAt"].as_u64().unwrap_or(0), id, item))
         }).collect();
         pending.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
@@ -692,7 +728,7 @@ impl Receiver {
     async fn run(
         &self,
         id: &str,
-        input: Value,
+        mut input: Value,
         trust_operator: bool,
         hash: &str,
         progress: &mut Option<tokio::sync::oneshot::Sender<Notice>>,
@@ -716,6 +752,15 @@ impl Receiver {
         }
         thread.check_writable()?;
         thread.core.set_trusted_events(trust_operator);
+        if let Some(topic) = take_topic(
+            &self.source,
+            &self.name,
+            &self.filter,
+            self.topic_instructions,
+            &mut input,
+        ) {
+            thread.core.append_channel_instructions(&topic);
+        }
         let item = events::webhook_item(&self.source, &self.name, &input, trust_operator)
             .context("invalid webhook event")?;
         let started = chrono::Utc::now().timestamp();
@@ -820,6 +865,7 @@ mod tests {
             assert!(store.read_webhook_job(&b)?.is_some());
 
             owner.turn_id = b.clone();
+            journal.clear()?;
             journal.write(owner, Some(b"{}"))?;
             stop_active_delivery(&peer, id, scope, "stop-1")?;
             assert!(!webhook_control::stopped(store, &b));
@@ -846,6 +892,33 @@ mod tests {
         assert_eq!(authenticate(&key, &headers, b"{}", 1010), None);
         headers.insert("webhook-id", "other".parse().unwrap());
         assert_eq!(authenticate(&key, &headers, raw, 1010), None);
+    }
+
+    #[test]
+    fn webhook_topic_is_scoped_and_removed_from_history() {
+        let sources = parse_sources(r#"[{"name":"message.created","source":"weechat",
+            "secret":"s","thread":"t","filter":{"channel_id":"irc.test.#dev"},
+            "topicInstructions":true}]"#).unwrap();
+        let route = &sources[0];
+        assert!(route.topic_instructions);
+        assert!(!route.trust_operator);
+        for (channel, enabled, topic, expected) in [
+            ("irc.test.#dev", true, "Be concise", Some("Be concise")),
+            ("irc.test.#ops", true, "Be concise", None),
+            ("irc.test.#dev", false, "Be concise", None),
+            ("irc.test.#dev", true, "  ", None),
+            ("irc.test.#dev", true, "a\nb", None),
+            ("irc.test.#dev", true, &"x".repeat(2049), None),
+        ] {
+            let mut event = json!({"data":{"channel_id":channel,"topic_instructions":topic,"text":"hi"}});
+            let result = take_topic(&route.source, &route.name, &route.filter, enabled, &mut event);
+            assert_eq!(result.as_deref(), expected);
+            assert_eq!(event["data"], json!({"channel_id":channel,"text":"hi"}));
+        }
+        let mut event = json!({"data":{"channel_id":"irc.test.#dev","topic_instructions":"Test"}});
+        assert!(take_topic("other", &route.name, &route.filter, true, &mut event).is_none());
+        assert!(take_topic("weechat", &route.name, &Map::new(), true, &mut event).is_none());
+        assert!(take_topic("weechat", &route.name, &route.filter, true, &mut event).is_none());
     }
 
     #[test]
