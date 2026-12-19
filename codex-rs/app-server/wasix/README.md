@@ -350,8 +350,12 @@ subscriptions auto-suspended. Duplicates (committed, in flight, or
 queued) are acked the same way; the durable claim prevents concurrent
 replicas from starting the same delivery twice, and the committed turn
 remains the final receipt. A live worker heartbeats its claim; a sweep
-replays persisted jobs whose claim heartbeat is older than 300 seconds
-(the acking worker died). A turn that still fails after its retries is
+replays persisted jobs whose claim heartbeat is older than 150 seconds
+(the acking worker died). Edge may terminate or scale down an idle
+instance while a background turn runs; set `CODEX_KEEPALIVE_URL` to
+this app's public HTTPS health URL and the worker self-requests it
+every 30 seconds during the turn so the instance stays alive. The
+persisted job and sweep remain the fallback if it dies anyway. A turn that still fails after its retries is
 logged and dropped — the producer was already acked, so it will not
 redeliver. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable

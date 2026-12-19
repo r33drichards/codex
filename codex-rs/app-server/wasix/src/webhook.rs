@@ -33,8 +33,8 @@ const MAX_BODY: usize = 32 * 1024;
 /// A claim whose heartbeat is older than this may be taken over by the
 /// sweep (the prior worker is presumed dead). Live workers touch their
 /// claim every `CLAIM_HEARTBEAT`, queued or running.
-const CLAIM_STALE_AFTER: u64 = 300;
-const CLAIM_HEARTBEAT: Duration = Duration::from_secs(60);
+const CLAIM_STALE_AFTER: u64 = 150;
+const CLAIM_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Background turn budget. Generous: the ack no longer waits on it, and
 /// the thread's own budget/recovery machinery bounds real work.
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -415,11 +415,25 @@ impl Receiver {
         tokio::spawn(async move {
             let heartbeat = {
                 let store = receiver.store.clone();
+                let http = receiver.provider.http.clone();
                 let turn = turn.clone();
                 tokio::spawn(async move {
+                    // Edge terminates/scales down idle instances even with a
+                    // background turn running (observed 2026-12-18: signal
+                    // ~20s after ack). A periodic self-request, when the
+                    // operator configures CODEX_KEEPALIVE_URL to this app's
+                    // public health URL, counts as traffic and keeps the
+                    // instance alive until the turn finishes. The persisted
+                    // job + sweep remain the fallback if it dies anyway.
+                    let keepalive = env::var("CODEX_KEEPALIVE_URL")
+                        .ok()
+                        .filter(|url| url.starts_with("https://"));
                     loop {
                         tokio::time::sleep(CLAIM_HEARTBEAT).await;
                         store.touch_webhook_claim(&turn, millis() / 1000);
+                        if let Some(url) = &keepalive {
+                            let _ = http.get(url).send().await;
+                        }
                     }
                 })
             };
