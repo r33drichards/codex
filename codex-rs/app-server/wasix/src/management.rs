@@ -22,6 +22,7 @@ pub fn metadata(id: ThreadId, s: &Snapshot, ephemeral: bool) -> Value {
     json!({"id":id,"sessionId":id,"ephemeral":ephemeral,"preview":preview,
         "name":s.info.name,"gitInfo":s.info.git_info,"forkedFromId":s.info.forked_from,
         "historyMode":if ephemeral {"legacy"} else {"paginated"}, "reasoningEffort":s.effort,
+        "model":s.model,
         "projectId":null,"modelProvider":"openai","createdAt":created,"updatedAt":updated,
         "status":{"type":"idle"},"cwd":"/","cliVersion":"0.1.0","source":"appServer","turns":[]})
 }

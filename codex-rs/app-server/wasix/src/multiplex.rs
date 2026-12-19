@@ -144,7 +144,7 @@ impl Hub {
             if let Some(t) = active {
                 let _ = hooks
                     .lifecycle
-                    .session(t.core.id, &provider.model)
+                    .session(t.core.id, t.effective_model())
                     .end()
                     .await;
             }

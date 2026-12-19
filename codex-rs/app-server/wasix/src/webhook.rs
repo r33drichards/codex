@@ -736,15 +736,20 @@ impl Receiver {
         if self.committed(id)? {
             return Ok(());
         }
-        let model = self.provider.client().await?;
+        // Muse: open first so the turn uses the thread's effective
+        // model (committed selection plus pending settings overlay).
         let (mut thread, _) = Thread::open(
             true,
             &json!({"threadId":self.thread_id,"excludeTurns":true}),
             Some(&self.store),
-            &model.model,
+            &self.provider,
             self.hooks.clone(),
         )
         .await?;
+        let model = self
+            .provider
+            .client_for(thread.effective_model())
+            .await?;
         // Recheck after opening so a replica that loaded the thread after a
         // competing commit cannot append the same receipt at the next revision.
         if self.committed(id)? {
@@ -791,8 +796,13 @@ impl Receiver {
         }
         let (tx, mut rx) = mpsc::channel(16);
         let (staged, items) = {
-            let mut tools =
-                crate::tools::Tools::new(&remote, &self.provider, &thread, &mut execution)?;
+            let mut tools = crate::tools::Tools::new(
+                &remote,
+                &self.provider,
+                &thread,
+                &model.model,
+                &mut execution,
+            )?;
             if self.controls_allowed(trust_operator) {
                 tools.set_follow_ups(|consumed| self.follow_ups(id, consumed));
             }

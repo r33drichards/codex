@@ -59,15 +59,50 @@ To switch back to ordinary reasoning on the next turn, send an explicit effort.
 - `turn/start.effort` applies immediately. A successful commit makes it the
   thread default. Failed or interrupted overrides leave the prior selection
   intact. Omitted or `null` effort inherits the current setting.
+  `turn/start.model` likewise selects an available model (below) for the
+  turn and, on commit, as the thread default.
 - `thread/settings/update` with `{"threadId": "...", "effort": "persistent"}`
-  durably records a next-turn default for an existing durable thread and
-  acknowledges immediately, including mid-turn; the running turn is
-  unchanged and the overlay is consumed by the next successful turn
-  commit (explicit `turn/start.effort` still wins). `model` must equal
-  the configured model; other substantive settings return `-32602`.
+  records a next-turn default and acknowledges immediately, including
+  mid-turn; the running turn is unchanged and the overlay is consumed by
+  the next successful turn commit (explicit `turn/start` model/effort
+  still wins). On a durable thread the update is persisted; on a loaded
+  ephemeral thread it applies in memory only. An unknown thread ID
+  returns `-32602`.
+
+## Select a model per thread
+
+`OPENAI_MODEL` is the deployment default. Set `CODEX_AVAILABLE_MODELS` to a
+comma-separated allowlist of additional model IDs the same credentials and
+endpoint can serve; `model/list` reports all of them, with only
+`OPENAI_MODEL` marked default. Select one at `thread/start`, per turn with
+`turn/start.model`, or for subsequent turns with `thread/settings/update`:
+
+```jsonl
+{"id":6,"method":"thread/settings/update","params":{"threadId":"THREAD_ID","model":"MODEL_ID","effort":"high"}}
+```
+
+WASIX extensions over upstream `thread/settings/update`: `reasoningEffort`
+aliases `effort` (conflicting values return `-32602`), and an explicit
+`null` `model` or `effort` resets that field to the configured default
+(`OPENAI_MODEL` / `CODEX_REASONING_EFFORT`) instead of leaving it
+unchanged. Omitted fields are unchanged, and an empty patch is a no-op.
+Models outside the allowlist and other substantive settings return
+`-32602`. A non-empty update emits `thread/settings/updated` with the
+full upstream `threadSettings` object (canonical `effort` field) after
+the result, honoring notification opt-outs.
+
+The selection applies to the next interactive, heartbeat, webhook and
+MCP event turn, and to manual compaction. Child agents inherit the
+parent turn's model; a resumed child keeps its own committed selection.
+Recovery of an unfinished Persistent turn is not frozen to the
+interrupted turn's model: it uses the thread's current effective model,
+so a settings update while recovery is pending changes the recovery
+model.
 - `thread/start` and `thread/resume` report the selection in
-  `result.reasoningEffort` when set.
-  Resume takes `threadId` and optional `excludeTurns` only.
+  `result.reasoningEffort` when set and the effective model in
+  `result.model`. Resume takes `threadId` and optional `excludeTurns`;
+  an available `model` is accepted but ignored (the committed selection
+  plus pending overlay wins), an unknown model returns `-32602`.
 - `CODEX_REASONING_EFFORT` sets the deployment default for threads without a
   saved selection. Leaving it unset preserves provider defaults. API-key
   requests omit effort and ChatGPT Responses Lite defaults to `low`.

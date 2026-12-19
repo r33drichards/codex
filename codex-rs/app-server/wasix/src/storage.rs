@@ -47,29 +47,40 @@ pub struct Snapshot {
     pub turns: Vec<Value>,
     pub code_mode: Option<Value>,
     pub(crate) effort: Option<Effort>,
+    pub(crate) model: Option<String>,
     pub(crate) settings_generation: u64,
 }
 
 // Cumulative serialized bytes and model item count before this revision.
 type Checkpoint = (usize, usize);
 
-// Extend the existing two-element tuples only when a mode is selected.
-// The thread header covers empty threads. Each turn can override it in
-// the same atomic publication as its transcript and Code Mode snapshot.
+// The thread header covers empty threads. Each turn can override its
+// effort/model in the same atomic publication as its transcript and Code
+// Mode snapshot. Muse: named fields serialize as a map so skipped
+// optional fields stay unambiguous; the derived deserializer still reads
+// legacy positional arrays ([id, created, effort?] /
+// [bytes, items, effort?, generation?]).
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ThreadHeader(
-    String,
-    u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")] Option<Effort>,
-);
+struct ThreadHeader {
+    id: String,
+    created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct TurnMetadata(
-    usize,
-    usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")] Option<Effort>,
-    #[serde(default, skip_serializing_if = "is_zero")] u64,
-);
+struct TurnMetadata {
+    bytes: usize,
+    items: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    settings_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -146,6 +157,7 @@ struct Delta {
     before: Checkpoint,
     after: Checkpoint,
     effort: Option<Effort>,
+    model: Option<String>,
     settings_generation: u64,
     items: Vec<ResponseItem>,
     turn: Value,
@@ -169,19 +181,30 @@ impl Store {
 
     #[cfg(test)]
     pub fn create(&self, id: ThreadId) -> Result<()> {
-        self.create_with_effort(id, None)
+        self.create_with_settings(id, None, None)
     }
 
-    pub(crate) fn create_with_effort(&self, id: ThreadId, effort: Option<Effort>) -> Result<()> {
+    pub(crate) fn create_with_settings(
+        &self,
+        id: ThreadId,
+        effort: Option<Effort>,
+        model: Option<String>,
+    ) -> Result<()> {
         let key = id.to_string();
         self.publish(
             &self.root.join(&key),
-            &serde_json::to_vec(&ThreadHeader(key, crate::millis() / 1000, effort))?,
+            &serde_json::to_vec(&ThreadHeader {
+                id: key.clone(),
+                created_at: crate::millis() / 1000,
+                effort,
+                model,
+            })?,
         )
     }
 
     pub fn load(&self, id: ThreadId) -> Result<Snapshot> {
-        let (path, ThreadHeader(_, created_at, effort)) = self.thread_path(id)?;
+        let (path, header) = self.thread_path(id)?;
+        let (created_at, effort, model) = (header.created_at, header.effort, header.model);
         // Visit every slot through the highest one seen. A missing record or
         // gap must fail the resume, never silently truncate the conversation.
         let mut latest = 0;
@@ -198,6 +221,7 @@ impl Store {
         let mut snapshot = Snapshot {
             created_at: Some(created_at),
             effort,
+            model,
             ..Snapshot::default()
         };
         let mut live: Vec<Delta> = Vec::new();
@@ -232,6 +256,7 @@ impl Store {
         }
         for delta in live {
             snapshot.effort = delta.effort.or(snapshot.effort);
+            snapshot.model = delta.model.or(snapshot.model);
             snapshot.settings_generation =
                 snapshot.settings_generation.max(delta.settings_generation);
             if delta.code_mode.is_some() {
@@ -277,7 +302,8 @@ impl Store {
         fork: bool,
     ) -> Result<ThreadId> {
         ensure!(keep <= snapshot.turns.len(), "invalid boundary");
-        let (path, ThreadHeader(_, _, initial_effort)) = self.thread_path(id)?;
+        let (path, header) = self.thread_path(id)?;
+        let (initial_effort, initial_model) = (header.effort, header.model);
         let revisions = &snapshot.retained[..keep];
         if !fork {
             let active = revisions.last().map_or(0, |r| r.1);
@@ -291,16 +317,20 @@ impl Store {
         };
         fs::create_dir(&stage.root)?;
         let result = (|| -> Result<()> {
-            stage.create_with_effort(target, initial_effort)?;
+            stage.create_with_settings(target, initial_effort, initial_model)?;
             for (index, (revision, _)) in revisions.iter().copied().enumerate() {
                 let d = read_delta(&path, id, revision, MAX_BYTES)?;
-                stage.append_with_state(
+                // Replay the retained selection; pending overlays and
+                // their generations do not cross a fork.
+                stage.append_with_settings(
                     target,
                     index,
                     &d.items,
                     &d.turn,
                     d.code_mode.as_ref(),
                     d.effort,
+                    0,
+                    d.model,
                 )?;
             }
             let info = ThreadInfo {
@@ -364,7 +394,7 @@ impl Store {
         code_mode: Option<&Value>,
         effort: Option<Effort>,
     ) -> Result<()> {
-        self.append_with_settings(id, expected_revision, items, turn, code_mode, effort, 0)
+        self.append_with_settings(id, expected_revision, items, turn, code_mode, effort, 0, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,6 +407,7 @@ impl Store {
         code_mode: Option<&Value>,
         effort: Option<Effort>,
         settings_generation: u64,
+        model: Option<String>,
     ) -> Result<()> {
         ensure!(expected_revision < MAX_TURNS, "thread turn limit reached");
         let (path, _) = self.thread_path(id)?;
@@ -395,7 +426,13 @@ impl Store {
             prior.after
         };
         validate(before, items, turn)?;
-        let metadata = TurnMetadata(before.0, before.1, effort, settings_generation);
+        let metadata = TurnMetadata {
+            bytes: before.0,
+            items: before.1,
+            effort,
+            settings_generation,
+            model,
+        };
         let success: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
@@ -439,8 +476,8 @@ impl Store {
 
     fn thread_path(&self, id: ThreadId) -> Result<(PathBuf, ThreadHeader)> {
         let path = self.root.join(id.to_string());
-        let header: ThreadHeader = serde_json::from_slice(&read_record(&path, 96)?)?;
-        ensure!(header.0 == id.to_string(), "wrong thread header");
+        let header: ThreadHeader = serde_json::from_slice(&read_record(&path, 1024)?)?;
+        ensure!(header.id == id.to_string(), "wrong thread header");
         Ok((path, header))
     }
 
@@ -654,13 +691,26 @@ impl Store {
     /// update publishes the next numbered generation outside the thread
     /// directory; the rename arbitrates concurrent publishers. A turn
     /// commit records the consumed generation as a watermark, so a
-    /// crash before cleanup cannot resurrect stale settings.
-    pub(crate) fn publish_pending_settings(&self, id: ThreadId, effort: Effort) -> Result<u64> {
+    /// crash before cleanup cannot resurrect stale settings. Muse:
+    /// v2 records carry model and/or effort keys, present-with-null
+    /// meaning reset; v1 effort-only records still read.
+    pub(crate) fn publish_pending_settings(
+        &self,
+        id: ThreadId,
+        patch: &crate::settings::Patch,
+    ) -> Result<u64> {
+        ensure!(!patch.is_empty(), "empty pending settings");
         self.thread_path(id)?;
         let root = self.root.join("pending-settings-v1").join(id.to_string());
         fs::create_dir_all(&root)?;
         for generation in 1..=100_000u64 {
-            let record = serde_json::json!({"version":1,"generation":generation,"effort":effort});
+            let mut record = serde_json::json!({"version":2,"generation":generation});
+            if let Some(model) = &patch.model {
+                record["model"] = serde_json::json!(model);
+            }
+            if let Some(effort) = &patch.effort {
+                record["effort"] = serde_json::json!(effort);
+            }
             if self
                 .publish(
                     &root.join(generation.to_string()),
@@ -678,7 +728,7 @@ impl Store {
         &self,
         id: ThreadId,
         consumed: u64,
-    ) -> Result<Option<(u64, Effort)>> {
+    ) -> Result<Option<(u64, crate::settings::Patch)>> {
         let root = self.root.join("pending-settings-v1").join(id.to_string());
         if !root.try_exists()? {
             return Ok(None);
@@ -694,16 +744,54 @@ impl Store {
             if generation <= consumed || name != generation.to_string() {
                 continue;
             }
-            if latest.is_some_and(|(g, _)| g >= generation) {
+            if latest.as_ref().is_some_and(|(g, _)| *g >= generation) {
                 continue;
             }
             let value: Value = serde_json::from_slice(&read_record(&entry.path(), 1024)?)?;
             ensure!(
-                value["version"] == 1 && value["generation"] == generation,
+                value["generation"] == generation,
                 "corrupt pending settings"
             );
-            let effort = Effort::parse(&value["effort"])?.context("corrupt pending settings")?;
-            latest = Some((generation, effort));
+            let patch = match value["version"].as_u64() {
+                Some(1) => {
+                    let effort =
+                        Effort::parse(&value["effort"])?.context("corrupt pending settings")?;
+                    crate::settings::Patch {
+                        model: None,
+                        effort: Some(Some(effort)),
+                    }
+                }
+                Some(2) => {
+                    let fields = value.as_object().context("corrupt pending settings")?;
+                    ensure!(
+                        fields.keys().all(|key| matches!(
+                            key.as_str(),
+                            "version" | "generation" | "model" | "effort"
+                        )),
+                        "corrupt pending settings"
+                    );
+                    let model = match fields.get("model") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(value) => Some(Some(
+                            value
+                                .as_str()
+                                .filter(|model| !model.trim().is_empty())
+                                .context("corrupt pending settings")?
+                                .to_owned(),
+                        )),
+                    };
+                    let effort = match fields.get("effort") {
+                        None => None,
+                        Some(value) => Some(Effort::parse(value)?),
+                    };
+                    let patch = crate::settings::Patch { model, effort };
+                    ensure!(!patch.is_empty(), "corrupt pending settings");
+                    patch
+                }
+                _ => anyhow::bail!("corrupt pending settings"),
+            };
+            latest = Some((generation, patch));
         }
         Ok(latest)
     }
@@ -748,7 +836,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     );
     let Record(thread, number, metadata, mut items, flags, turn, snapshot) =
         serde_json::from_slice(payload)?;
-    let before = (metadata.0, metadata.1);
+    let before = (metadata.bytes, metadata.items);
     ensure!(
         thread == id.to_string() && number == revision,
         "misplaced thread record"
@@ -780,8 +868,9 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     Ok(Delta {
         before,
         after,
-        effort: metadata.2,
-        settings_generation: metadata.3,
+        effort: metadata.effort,
+        model: metadata.model,
+        settings_generation: metadata.settings_generation,
         items,
         turn,
         code_mode: snapshot,
@@ -1108,9 +1197,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn legacy_positional_header_and_metadata_still_read() -> Result<()> {
+        let header: ThreadHeader = serde_json::from_value(json!(["abc", 123]))?;
+        assert_eq!((header.id.as_str(), header.effort, header.model), ("abc", None, None));
+        let header: ThreadHeader = serde_json::from_value(json!(["abc", 123, "high"]))?;
+        assert_eq!(header.effort, Some(Effort::High));
+        let metadata: TurnMetadata = serde_json::from_value(json!([10, 2]))?;
+        assert_eq!((metadata.bytes, metadata.items, metadata.model), (10, 2, None));
+        let metadata: TurnMetadata = serde_json::from_value(json!([10, 2, "high", 7]))?;
+        assert_eq!(metadata.effort, Some(Effort::High));
+        assert_eq!(metadata.settings_generation, 7);
+        // New map form round-trips with skipped fields unambiguous.
+        let metadata: TurnMetadata = serde_json::from_value(
+            serde_json::to_value(TurnMetadata {
+                bytes: 10,
+                items: 2,
+                effort: None,
+                settings_generation: 0,
+                model: Some("other".into()),
+            })?,
+        )?;
+        assert_eq!(metadata.model.as_deref(), Some("other"));
+        assert_eq!(metadata.effort, None);
+        Ok(())
+    }
+
+    #[test]
+    fn model_and_effort_survive_and_v1_overlay_still_reads() -> Result<()> {
+        with_store(|store, id| {
+            store.create_with_settings(id, Some(Effort::High), Some("other".into()))?;
+            let snapshot = store.load(id)?;
+            assert_eq!(snapshot.model.as_deref(), Some("other"));
+            assert_eq!(snapshot.effort, Some(Effort::High));
+            // A committed turn records the effective model/effort and
+            // the consumed overlay generation as one watermark.
+            store.append_with_settings(
+                id,
+                0,
+                &messages()?,
+                &completed(1),
+                None,
+                Some(Effort::Low),
+                7,
+                Some("m".into()),
+            )?;
+            // Legacy appends carry no selection change.
+            store.append(id, 1, &messages()?, &completed(2))?;
+            let snapshot = store.load(id)?;
+            assert_eq!(snapshot.model.as_deref(), Some("m"));
+            assert_eq!(snapshot.effort, Some(Effort::Low));
+            assert_eq!(snapshot.settings_generation, 7);
+            // Hand-publish a v1 effort-only overlay record.
+            let root = store
+                .root
+                .join("pending-settings-v1")
+                .join(id.to_string());
+            fs::create_dir_all(&root)?;
+            store.publish(
+                &root.join("8"),
+                br#"{"version":1,"generation":8,"effort":"persistent"}"#,
+            )?;
+            assert_eq!(
+                store.pending_settings(id, 7)?,
+                Some((
+                    8,
+                    crate::settings::Patch {
+                        model: None,
+                        effort: Some(Some(Effort::Persistent)),
+                    }
+                ))
+            );
+            assert_eq!(store.pending_settings(id, 8)?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn effort_survives_empty_threads_and_only_changes_with_the_winning_turn() -> Result<()> {
         with_store(|store, id| {
-            store.create_with_effort(id, Some(Effort::High))?;
+            store.create_with_settings(id, Some(Effort::High), None)?;
             assert_eq!(store.load(id)?.effort, Some(Effort::High));
             let items = messages()?;
             store.append_with_state(

@@ -279,16 +279,21 @@ impl Scheduler {
             &timestamp(now)?,
             &task.instructions,
         )?;
-        let model = self.provider.client().await?;
         let mut remote = Mcp::open(self.provider.http.clone()).await?;
+        // Muse: open first so the heartbeat uses the thread's
+        // effective model (committed plus pending settings overlay).
         let (mut thread, _) = Thread::open(
             true,
             &json!({"threadId":task.thread_id, "excludeTurns":true}),
             Some(&self.store),
-            &model.model,
+            &self.provider,
             self.hooks.clone(),
         )
         .await?;
+        let model = self
+            .provider
+            .client_for(thread.effective_model())
+            .await?;
         let result = match thread.check_writable() {
             Ok(()) => {
                 turn::heartbeat(

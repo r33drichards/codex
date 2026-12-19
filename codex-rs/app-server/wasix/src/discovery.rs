@@ -50,46 +50,52 @@ impl List {
         Ok(json!({"data": &items[start..end], "nextCursor":cursor}))
     }
 
-    fn models(&self, model: &str) -> Result<Value> {
+    fn models(&self, provider: &Provider) -> Result<Value> {
         ensure!(
             self.model_provider.as_deref().is_none_or(|p| p == "openai"),
             "unknown provider"
         );
-        if model.is_empty() {
-            return self.page(Vec::new());
+        // Muse: one row per available model (configured default plus
+        // CODEX_AVAILABLE_MODELS); only the configured model is default.
+        let mut rows = Vec::new();
+        for model in provider.available_models() {
+            // Unlisted gateways can use a private model id. Never copy a
+            // different model's modalities or reasoning presets into
+            // that entry.
+            let mut row = PICKER.get(&model).cloned().unwrap_or_else(|| {
+                json!({
+                    "id":model, "model":model, "displayName":model, "description":"Deployment model",
+                    "hidden":false, "isDefault":false, "inputModalities":["text"],
+                    "supportedReasoningEfforts":[], "defaultReasoningEffort":"medium"
+                })
+            });
+            if row["hidden"] == true && self.include_hidden != Some(true) {
+                continue;
+            }
+            // These fields are nullable or have defaults in the Rust
+            // schema, but TypeScript clients expect them present on
+            // every picker row.
+            for key in [
+                "upgrade",
+                "upgradeInfo",
+                "availabilityNux",
+                "modelSpecialty",
+                "multiAgentVersion",
+                "defaultServiceTier",
+                "availableAccessPrograms",
+            ] {
+                row[key] = Value::Null;
+            }
+            row["isDefault"] = json!(model == provider.model);
+            row["supportsPersonality"] = json!(false);
+            row["additionalSpeedTiers"] = json!([]);
+            row["serviceTiers"] = json!([]);
+            if let Some(effort) = Effort::configured()? {
+                row["defaultReasoningEffort"] = json!(effort);
+            }
+            rows.push(row);
         }
-        // Unlisted gateways can use a private model id. Never copy a different
-        // model's modalities or reasoning presets into that entry.
-        let mut row = PICKER.get(model).cloned().unwrap_or_else(|| {
-            json!({
-                "id":model, "model":model, "displayName":model, "description":"Deployment model",
-                "hidden":false, "isDefault":true, "inputModalities":["text"],
-                "supportedReasoningEfforts":[], "defaultReasoningEffort":"medium"
-            })
-        });
-        if row["hidden"] == true && self.include_hidden != Some(true) {
-            return self.page(Vec::new());
-        }
-        // These fields are nullable or have defaults in the Rust schema, but
-        // TypeScript clients expect them to be present on every picker row.
-        for key in [
-            "upgrade",
-            "upgradeInfo",
-            "availabilityNux",
-            "modelSpecialty",
-            "multiAgentVersion",
-            "defaultServiceTier",
-            "availableAccessPrograms",
-        ] {
-            row[key] = Value::Null;
-        }
-        row["supportsPersonality"] = json!(false);
-        row["additionalSpeedTiers"] = json!([]);
-        row["serviceTiers"] = json!([]);
-        if let Some(effort) = Effort::configured()? {
-            row["defaultReasoningEffort"] = json!(effort);
-        }
-        self.page(vec![row])
+        self.page(rows)
     }
 
     fn features(&self) -> Result<Value> {
@@ -360,7 +366,7 @@ pub(crate) fn handle(
     provider: &Provider,
 ) -> Option<Value> {
     let result = match method {
-        "model/list" => List::parse(params).and_then(|list| list.models(&provider.model)),
+        "model/list" => List::parse(params).and_then(|list| list.models(provider)),
         "experimentalFeature/list" => List::parse(params).and_then(|list| list.features()),
         "modelProvider/list" => Ok(provider_list()),
         "modelProvider/capabilities/read" => Ok(json!({"webSearch":false,"imageGeneration":false})),

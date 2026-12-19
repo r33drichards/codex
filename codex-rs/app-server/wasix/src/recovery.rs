@@ -508,16 +508,20 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
     let input = input?;
     let started = saved.original.started;
     let cells = saved.cells.clone();
-    let model = provider.client().await?;
     let mut mcp = Mcp::open(provider.http.clone()).await?;
+    // Muse: recovery is not frozen to the interrupted turn's model;
+    // it uses the thread's current effective model (committed plus
+    // pending overlay), like webhook and heartbeat turns. The saved
+    // configuration fingerprint still guards deployment changes.
     let (mut thread, _) = Thread::open(
         true,
         &json!({"threadId":id,"excludeTurns":true}),
         Some(store),
-        &model.model,
+        provider,
         hooks.clone(),
     )
     .await?;
+    let model = provider.client_for(thread.effective_model()).await?;
     let result = async {
         ensure!(thread.revision() == entry.revision, "revision changed");
         thread.check_writable()?;

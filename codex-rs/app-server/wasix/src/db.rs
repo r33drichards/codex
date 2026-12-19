@@ -182,7 +182,9 @@ mod tests {
             );
             let header = query(store, &json!({"op": "read", "path": id.to_string()}))?;
             assert_eq!(header["format"], "json");
-            assert_eq!(header["record"][0], id.to_string());
+            // Muse: headers serialize as a named-field map (legacy
+            // positional arrays still read in storage).
+            assert_eq!(header["record"]["id"], id.to_string());
             let turn = query(store, &json!({"op": "read", "path": format!("{id}/1")}))?;
             assert_eq!(turn["format"], "sha1+json");
             assert_eq!(turn["checksumValid"], true);

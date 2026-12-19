@@ -10,10 +10,15 @@ perform a model call.
   `modelProvider/capabilities/read` reports no built-in web search or image
   generation. Separately configured MCP tools can provide those capabilities.
 - `model/list` filters the [native catalog](../../models-manager/models.json)
-  to `OPENAI_MODEL`. It supports `modelProvider`, `includeHidden`, `cursor` and
-  `limit`. Unknown model IDs get a text-only picker entry with no advertised
-  effort presets. The required picker default falls back to `medium` on these
-  entries. This fallback does not change the model request.
+  to the available models: `OPENAI_MODEL` plus the comma-separated
+  `CODEX_AVAILABLE_MODELS` allowlist (trimmed, deduplicated). Only
+  `OPENAI_MODEL` is marked `isDefault`. It supports `modelProvider`,
+  `includeHidden`, `cursor` and `limit`. Unknown model IDs get a text-only
+  picker entry with no advertised effort presets. The required picker
+  default falls back to `medium` on these entries. This fallback does not
+  change the model request. Threads select among these models per
+  [thread settings](PERSISTENT.md#select-a-model-per-thread); credentials
+  and endpoint stay deployment-wide.
 - `account/read` reports API-key presence in API-key mode. ChatGPT mode still
   uses the [managed account](CHATGPT.md).
 - `experimentalFeature/list` exposes `code_mode`, `multi_agent` and `plugins`,
@@ -56,5 +61,8 @@ A resumed thread without a saved effort uses the current default.
 Plugin settings use the separate extension registry. See [remote MCP](MULTI_MCP.md)
 for reloading connections after changing plugins.
 
-The deployment controls model and provider selection, credentials and
-connection policy. Arbitrary config keys and provider edits are unavailable.
+The deployment controls the available-model allowlist, provider selection,
+credentials and connection policy. Arbitrary config keys and provider edits
+are unavailable. Per-thread model/effort selection within the allowlist is
+covered under [thread settings](PERSISTENT.md#select-a-model-per-thread),
+including the WASIX `reasoningEffort` alias and `null`-reset extensions.

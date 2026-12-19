@@ -26,12 +26,15 @@ impl<'a> Tools<'a> {
         remote: &Mcp,
         provider: &Provider,
         thread: &Thread,
+        // Muse: the running turn's model, inherited by child agents
+        // (an explicit turn/start selection is not on the thread yet).
+        model: &str,
         run: &'a mut Execution,
     ) -> Result<Self> {
         let guard = run.guard(thread);
         let mut remote = remote.clone();
         remote.set_guard(guard.clone());
-        let mut agents = Agents::new(provider, thread, guard);
+        let mut agents = Agents::new(provider, thread, model, guard);
         if run.submissions() > 0 {
             agents.restore_submissions(run.submissions())?;
         }
