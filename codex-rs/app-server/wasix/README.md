@@ -523,9 +523,12 @@ notice on eligible routes. Resend only unfinished dead-lettered work.
 
 Each spawn past the queue check (initial plus sweep replays) is counted
 durably; after 4 spawns a job is dead-lettered to `webhook-dead-letter-v1/`.
-Final failures retain the original job fields with `failedAt` (Unix milliseconds)
-and `failureReason` (`blocked_admission`, `uncertain_tool_outcome`, `turn_failed`,
-or `spawn_limit`). Raw tool errors are not copied into the record. HTTP 503 means the delivery was not accepted (claim or job
+Final failures retain the original job fields with `failedAt`/`deadLetteredAt`
+(the same Unix-millisecond timestamp), `failureReason` (`blocked_admission`,
+`uncertain_tool_outcome`, `turn_failed`, or `spawn_limit`) and, when available,
+`failureDetail` with the full error chain (capped at 2 KiB) so post-tool
+failures stay distinguishable. The dead letter is published before the job is
+deleted; a failed publication retains the job for the sweep. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable
 IDs and a fresh signature. Use a dedicated thread without concurrent
 interactive clients or schedules.

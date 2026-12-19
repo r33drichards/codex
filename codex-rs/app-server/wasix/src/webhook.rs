@@ -346,10 +346,13 @@ enum SweepDecision {
 /// webhook-dead-letter-v1) instead of silently deleting an acked
 /// message that never got a reply.
 #[derive(Debug, PartialEq)]
-enum Disposition { Delete, DeadLetter }
-fn disposition(outcome: &Option<Result<(), String>>) -> Disposition {
+enum Disposition<'a> {
+    Delete,
+    DeadLetter(&'a str),
+}
+fn disposition(outcome: &Option<Result<(), String>>) -> Disposition<'_> {
     match outcome {
-        Some(Err(_)) => Disposition::DeadLetter,
+        Some(Err(reason)) => Disposition::DeadLetter(reason),
         _ => Disposition::Delete,
     }
 }
@@ -679,7 +682,7 @@ impl Receiver {
             if spawns > MAX_JOB_SPAWNS {
                 println!("webhook dead-letter source={} receipt={hash} spawns={spawns}", receiver.source);
                 heartbeat.abort();
-                receiver.store.dead_letter_webhook_job(&turn, "spawn_limit");
+                receiver.store.dead_letter_webhook_job(&turn, "spawn_limit", None);
                 return;
             }
             let controls = receiver.controls_allowed(trust);
@@ -732,9 +735,11 @@ impl Receiver {
                             .into(),
                     ));
                 }
-                if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
+                if let Some(error) = result.as_ref().err().filter(|e| e.is::<crate::recovery::UncertainWebhook>()) {
                     failure_reason = "uncertain_tool_outcome";
-                    break Some(Err("prior tool outcome uncertain; check thread recovery".into()));
+                    // Keep the full chain: the fixed label alone made
+                    // post-tool failures indistinguishable (#45).
+                    break Some(Err(format!("{error:#}")));
                 }
                 if result.is_err() && webhook_control::stopped(&receiver.store, &turn) {
                     break None;
@@ -766,9 +771,11 @@ impl Receiver {
                 outcome
             };
             match disposition(&outcome) {
-                Disposition::DeadLetter => {
+                Disposition::DeadLetter(detail) => {
                     println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
-                    receiver.store.dead_letter_webhook_job(&turn, failure_reason);
+                    receiver
+                        .store
+                        .dead_letter_webhook_job(&turn, failure_reason, Some(detail));
                 }
                 Disposition::Delete => {
                     receiver.store.delete_webhook_job(&turn);
@@ -824,7 +831,7 @@ impl Receiver {
                 }
                 SweepDecision::DeadLetter => {
                     println!("webhook dead-letter source={} receipt={}", self.source, receipt_hash(&turn));
-                    self.store.dead_letter_webhook_job(&turn, "spawn_limit");
+                    self.store.dead_letter_webhook_job(&turn, "spawn_limit", None);
                     continue;
                 }
                 SweepDecision::Replay => {}
@@ -983,6 +990,10 @@ impl Receiver {
         };
         let staged = match staged {
             Err(error) if execution.ordinary_effects_started() => {
+                println!(
+                    "webhook post-tool failure source={} receipt={hash} error={error:#}",
+                    self.source
+                );
                 return Err(error.context(crate::recovery::UncertainWebhook));
             }
             result => result?,
@@ -1017,7 +1028,7 @@ mod tests {
     #[test]
     fn final_failure_dead_letters_never_silently_deletes() {
         // TLA+ NoSilentLoss: acked + final failure => dead-letter.
-        assert_eq!(disposition(&Some(Err("401".into()))), Disposition::DeadLetter);
+        assert_eq!(disposition(&Some(Err("401".into()))), Disposition::DeadLetter("401"));
         assert_eq!(disposition(&Some(Ok(()))), Disposition::Delete);
         assert_eq!(disposition(&None), Disposition::Delete);
     }

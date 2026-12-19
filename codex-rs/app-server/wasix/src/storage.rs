@@ -838,11 +838,24 @@ impl Store {
             .unwrap_or(0)
     }
 
-    /// Move a job out of the replay set after too many spawns. The
+    /// Move a job out of the replay set after terminal failure. The
     /// payload is retained under webhook-dead-letter-v1 for operator
-    /// inspection; spawn slots stay, so a redelivery of the same
-    /// receipt dead-letters again instead of restarting the loop.
-    pub(crate) fn dead_letter_webhook_job(&self, turn_id: &str, reason: &'static str) {
+    /// inspection, enriched with `failureReason` (a stable category:
+    /// blocked_admission, uncertain_tool_outcome, turn_failed or
+    /// spawn_limit), `failureDetail` (the full error chain, when the
+    /// caller has one; capped so the record stays readable) and
+    /// `failedAt`/`deadLetteredAt` (the same Unix-millisecond
+    /// timestamp under both names). Spawn slots stay, so a redelivery
+    /// of the same receipt dead-letters again instead of restarting
+    /// the loop. The dead letter is published before the job is
+    /// deleted; if publication fails the job is retained for the
+    /// sweep instead of being silently lost.
+    pub(crate) fn dead_letter_webhook_job(
+        &self,
+        turn_id: &str,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
         if Self::valid_turn_id(turn_id).is_err() {
             return;
         }
@@ -851,21 +864,55 @@ impl Store {
         // publisher may already have won the immutable destination.
         let result = (|| -> Result<()> {
             let bytes = read_record(&job, 64 * 1024)?;
-            let mut record: Value = serde_json::from_slice(&bytes)?;
-            ensure!(record.is_object(), "invalid webhook job");
-            record["failureReason"] = Value::from(reason);
-            record["failedAt"] = Value::from(crate::millis());
+            // Preserve the original bytes if a legacy job cannot be enriched.
+            let record = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .filter(Value::is_object)
+                .map(|mut record| {
+                    let now = crate::millis();
+                    record["failureReason"] = Value::from(reason);
+                    if let Some(detail) = detail {
+                        let mut end = detail.len().min(2048);
+                        while !detail.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        record["failureDetail"] = Value::from(&detail[..end]);
+                    }
+                    record["failedAt"] = Value::from(now);
+                    record["deadLetteredAt"] = Value::from(now);
+                    record
+                });
+            let payload = match &record {
+                Some(record) => serde_json::to_vec(record)?,
+                None => bytes,
+            };
             let root = self.root.join("webhook-dead-letter-v1");
             fs::create_dir_all(&root)?;
             let destination = root.join(turn_id);
-            if let Err(error) = self.publish(&destination, &serde_json::to_vec(&record)?) {
-                // Recover a crash after publish but before job deletion.
-                let mut existing: Value = serde_json::from_slice(&read_record(&destination, 65 * 1024)?)?;
-                ensure!(existing.is_object(), "invalid dead letter");
-                for field in ["failureReason", "failedAt"] {
-                    existing[field] = record[field].clone();
-                }
-                if existing != record {
+            if let Err(error) = self.publish(&destination, &payload) {
+                // Recover a crash after publish but before job deletion:
+                // an existing dead letter for the same job (modulo the
+                // failure fields) means this job is already retained.
+                let existing_bytes = read_record(&destination, 128 * 1024)?;
+                let same = match (&record, serde_json::from_slice::<Value>(&existing_bytes)) {
+                    (Some(record), Ok(mut existing)) if existing.is_object() => {
+                        for field in
+                            ["failureReason", "failureDetail", "failedAt", "deadLetteredAt"]
+                        {
+                            match record.get(field) {
+                                Some(value) => existing[field] = value.clone(),
+                                None => {
+                                    if let Some(fields) = existing.as_object_mut() {
+                                        fields.remove(field);
+                                    }
+                                }
+                            }
+                        }
+                        existing == *record
+                    }
+                    _ => existing_bytes == payload,
+                };
+                if !same {
                     return Err(error);
                 }
             }
@@ -873,7 +920,7 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("webhook dead-letter publication failed: {error}");
+            eprintln!("webhook dead-letter publication failed: {error:#}");
         }
         self.release_webhook_claim(turn_id);
     }
@@ -1415,18 +1462,24 @@ pub(crate) mod tests {
     #[test]
     fn webhook_spawn_counter_survives_reopen_and_dead_letters() -> Result<()> {
         with_store(|store, _id| {
-            store.save_webhook_job("turn-1", b"{\"scope\":\"s\"}")?;
+            let job = json!({"scope":"s", "acceptedAt":42, "event":{"text":"hello"}});
+            store.save_webhook_job("turn-1", &serde_json::to_vec(&job)?)?;
             assert_eq!(store.record_webhook_spawn("turn-1")?, 1);
             assert_eq!(store.record_webhook_spawn("turn-1")?, 2);
             let root = store.root().join("webhook-dead-letter-v1");
             fs::write(&root, b"not a directory")?;
-            store.dead_letter_webhook_job("turn-1", "spawn_limit");
+            store.dead_letter_webhook_job("turn-1", "spawn_limit", None);
             assert_eq!(store.webhook_jobs().len(), 1);
             fs::remove_file(&root)?;
             let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
             assert_eq!(reopened.webhook_spawn_count("turn-1"), 2);
             assert_eq!(reopened.record_webhook_spawn("turn-1")?, 3);
-            reopened.dead_letter_webhook_job("turn-1", "spawn_limit");
+            let before = crate::millis();
+            reopened.dead_letter_webhook_job(
+                "turn-1",
+                "uncertain_tool_outcome",
+                Some("transport: timeout"),
+            );
             assert!(reopened.webhook_jobs().is_empty());
             assert_eq!(reopened.webhook_spawn_count("turn-1"), 3);
             let dead = reopened
@@ -1435,10 +1488,16 @@ pub(crate) mod tests {
                 .join("turn-1");
             let record: Value = serde_json::from_slice(&read_record(&dead, 1024)?)?;
             assert_eq!(record["scope"], "s");
-            assert_eq!(record["failureReason"], "spawn_limit");
-            assert!(record["failedAt"].as_u64().unwrap() > 0);
-            reopened.save_webhook_job("turn-1", br#"{"scope":"s"}"#)?;
-            reopened.dead_letter_webhook_job("turn-1", "turn_failed");
+            assert_eq!(record["event"], job["event"]);
+            assert_eq!(record["acceptedAt"], job["acceptedAt"]);
+            assert_eq!(record["failureReason"], "uncertain_tool_outcome");
+            assert_eq!(record["failureDetail"], "transport: timeout");
+            let timestamp = record["deadLetteredAt"].as_u64().unwrap();
+            assert!((before..=crate::millis()).contains(&timestamp));
+            assert_eq!(record["failedAt"].as_u64().unwrap(), timestamp);
+            // A second dead-letter of the same job keeps the first record.
+            reopened.save_webhook_job("turn-1", &serde_json::to_vec(&job)?)?;
+            reopened.dead_letter_webhook_job("turn-1", "turn_failed", None);
             assert!(reopened.webhook_jobs().is_empty());
             assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
             assert!(reopened.record_webhook_spawn("../escape").is_err());
