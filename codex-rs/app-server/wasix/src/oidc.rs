@@ -27,7 +27,7 @@ pub struct Oidc {
 struct Policy {
     issuer: String,
     audience: String,
-    subject: Option<String>,
+    subjects: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -53,6 +53,36 @@ fn setting(name: &str) -> Result<String> {
     Ok(value)
 }
 
+fn parse_subjects(single: Option<String>, multiple: Option<String>) -> Result<Option<Vec<String>>> {
+    let mut subjects: Vec<String> = Vec::new();
+    if let Some(subject) = single {
+        subjects.push(subject);
+    }
+    if let Some(list) = multiple {
+        for entry in list.split(',') {
+            let entry = entry.trim();
+            ensure!(!entry.is_empty(), "OIDC_SUBJECTS contains an empty entry");
+            if !subjects.iter().any(|s| s == entry) {
+                subjects.push(entry.to_owned());
+            }
+        }
+    }
+    Ok((!subjects.is_empty()).then_some(subjects))
+}
+
+fn configured_subjects(private_account: bool) -> Result<Option<Vec<String>>> {
+    let single = env::var_os("OIDC_SUBJECT").map(|_| setting("OIDC_SUBJECT")).transpose()?;
+    let multiple = env::var_os("OIDC_SUBJECTS")
+        .map(|_| setting("OIDC_SUBJECTS"))
+        .transpose()?;
+    let subjects = parse_subjects(single, multiple)?;
+    ensure!(
+        !private_account || subjects.is_some(),
+        "set OIDC_SUBJECT or OIDC_SUBJECTS for WebSocket authentication"
+    );
+    Ok(subjects)
+}
+
 impl Policy {
     fn configured(private_account: bool) -> Result<Self> {
         let issuer = setting("OIDC_ISSUER")?;
@@ -61,14 +91,14 @@ impl Policy {
             "OIDC_ISSUER must be an HTTPS issuer URL"
         );
         let audience = setting("OIDC_AUDIENCE")?;
-        // A ChatGPT login, its credentials and its threads all belong to one owner.
-        let subject = (private_account || env::var_os("OIDC_SUBJECT").is_some())
-            .then(|| setting("OIDC_SUBJECT"))
-            .transpose()?;
+        // A ChatGPT login, its credentials and its threads belong to the owner;
+        // OIDC_SUBJECTS may additionally allow named service subjects (for
+        // example a debugging agent's client-credentials identity).
+        let subjects = configured_subjects(private_account)?;
         Ok(Self {
             issuer,
             audience,
-            subject,
+            subjects,
         })
     }
 
@@ -78,10 +108,11 @@ impl Policy {
             || claims
                 .get("nbf")
                 .is_some_and(|nbf| !nbf.as_u64().is_some_and(|t| t <= now))
-            || self
-                .subject
-                .as_ref()
-                .is_some_and(|s| claims["sub"].as_str() != Some(s))
+            || self.subjects.as_ref().is_some_and(|subjects| {
+                !claims["sub"]
+                    .as_str()
+                    .is_some_and(|sub| subjects.iter().any(|s| s == sub))
+            })
         {
             return false;
         }
@@ -305,7 +336,7 @@ mod tests {
         Policy {
             issuer: ISSUER.to_owned(),
             audience: "codex".to_owned(),
-            subject: Some("owner".to_owned()),
+            subjects: Some(vec!["owner".to_owned()]),
         }
     }
 
@@ -350,7 +381,7 @@ mod tests {
     #[test]
     fn subject_filter_is_optional_for_an_api_key_provider() {
         let mut p = policy();
-        p.subject = None;
+        p.subjects = None;
         let mut c = claims();
         c["sub"] = json!("another-user");
         assert!(p.accepts(&c, 1000));
@@ -385,6 +416,27 @@ mod tests {
                 .unwrap()
                 .verify(&policy(), &public_key(), 1000)
         );
+    }
+
+
+    #[test]
+    fn multiple_subjects_are_each_allowed() {
+        let mut p = policy();
+        p.subjects = parse_subjects(
+            Some("owner".to_owned()),
+            Some("svc-debug, owner ,svc-other".to_owned()),
+        )
+        .unwrap();
+        for sub in ["owner", "svc-debug", "svc-other"] {
+            let mut c = claims();
+            c["sub"] = json!(sub);
+            assert!(p.accepts(&c, 1000), "{sub}");
+        }
+        let mut c = claims();
+        c["sub"] = json!("stranger");
+        assert!(!p.accepts(&c, 1000));
+        assert!(parse_subjects(None, Some("a,,b".to_owned())).is_err());
+        assert_eq!(parse_subjects(None, None).unwrap(), None);
     }
 
     #[test]
