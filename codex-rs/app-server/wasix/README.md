@@ -398,15 +398,24 @@ concurrent open) and notice sends are detached on timeout, never
 dropping an in-flight MCP read future.
 
 For trusted WeeChat senders matched by the existing `operatorFilter`, a plain
-follow-up on the same worker joins the active turn after the next completed
-tool batch. No command or flag is needed. The follow-up remains a durable job
-until the current turn commits its receipt. If the turn finishes without a
-tool, fails, or cannot take the follow-up, it runs as its own queued turn.
-An exact `,stop` (optionally prefixed by the bot's IRC mention) stops the
-current trusted turn on that worker, without a receipt argument. With no
-live turn it tombstones the scope's persisted queued jobs, so a
-crash-looping replay can be stopped too. It cannot
-undo tool effects already sent. The bridge must deliver these messages.
+follow-up from the same configured source joins the active IRC turn at the
+next completed tool batch if it is already in the shared inbox. No command
+or new flag is needed. The follow-up remains a durable job until the current
+turn commits its receipt. If it isn't admitted, it can run as a separate turn.
+An exact `,stop` (optionally prefixed by the bot's IRC mention) targets the
+active IRC turn from any worker with the same volume. HTTP 204 acknowledges
+delivery, not cancellation. With no active IRC turn, stop has no effect.
+Queued messages stay eligible, and crash-looping jobs are handled by the
+separate dead-letter limit. Stop cannot undo tool effects already sent.
+The bridge must deliver these messages.
+
+Durable interactive, webhook and scheduled turns use one per-thread
+recovery journal for execution admission. An expired non-checkpointed turn
+that may have sent a tool request blocks automatic takeover. Use
+[recovery status and cancellation](PERSISTENT.md#check-recovery-after-a-disconnect)
+to resolve an unknown outcome before retrying. This is not exactly-once tool
+execution. See the [TLA+ model](model/turn-ownership/README.md) for the protocol
+invariants, counterexamples and assumptions.
 
 The payload enters the model as an MCP event with the configured trust
 level. Webhook turns inherit the thread's reasoning effort.

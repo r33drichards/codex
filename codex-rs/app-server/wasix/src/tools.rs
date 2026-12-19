@@ -8,7 +8,10 @@ use codex_core::{NestedTools, RemoteTools, TurnInput, TurnProgress};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
+type FollowUps<'a> = Box<dyn FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> + Send + 'a>;
+
 pub struct Tools<'a> {
+    follow_ups: Option<FollowUps<'a>>,
     parent: ThreadId,
     pipes: Option<SelfPipe>,
     remote: Mcp,
@@ -43,6 +46,7 @@ impl<'a> Tools<'a> {
             )
         });
         Ok(Self {
+            follow_ups: None,
             parent: thread.core.id,
             pipes: pipes.clone(),
             selected_skills: scripts::Selection::default(),
@@ -51,6 +55,13 @@ impl<'a> Tools<'a> {
             agents,
             run,
         })
+    }
+
+    pub(crate) fn set_follow_ups(
+        &mut self,
+        source: impl FnMut(&[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> + Send + 'a,
+    ) {
+        self.follow_ups = Some(Box::new(source));
     }
 
     pub(crate) fn select_skills(&mut self, input: &TurnInput) {
@@ -81,6 +92,13 @@ impl RemoteTools for Tools<'_> {
 
     fn before_tools(&mut self) -> Result<()> {
         self.run.before_effects()
+    }
+
+    fn take_follow_ups(&mut self, consumed: &[String]) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> {
+        match &mut self.follow_ups {
+            Some(source) => source(consumed),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn definitions(&self) -> Vec<Value> {
