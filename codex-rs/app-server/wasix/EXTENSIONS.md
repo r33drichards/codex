@@ -1,10 +1,9 @@
 # Skills and plugins on WASIX
 
 Mount an operator-managed directory and set `CODEX_EXTENSIONS_DIR` to its
-absolute path inside WASIX. Each instance reads the catalog once at startup.
-Use a trusted, read-only mount separate from thread and account storage.
-Restart the server after changing the files. Leave the variable unset for an
-empty catalog.
+absolute path inside WASIX. Use a trusted, read-only mount separate from
+thread and account storage. By default the server reads it once at startup.
+Leave the variable unset for an empty catalog.
 
 An example mount at `/extensions` contains the following files.
 
@@ -73,6 +72,78 @@ available skills.
 {"id":7,"method":"turn/start","params":{"threadId":"THREAD_ID","input":[{"type":"mention","name":"docs","path":"plugin://docs@wasix"},{"type":"text","text":"Use the guide to explain the steps."}]}}
 ```
 
+## Local marketplace and lifecycle
+
+Use `CODEX_EXTENSION_MANAGEMENT=1` on private deployments to let authenticated
+clients select packages from the operator's mount. All clients share these
+choices. Leave management off to prevent RPC writes and live reloads.
+
+- Put preinstalled bundles in `skills/` and `plugins/` as shown above.
+- Put optional bundles in `marketplace/skills/` and `marketplace/plugins/`
+  using the same directory layout. The server scans the whole mount at startup
+  and checks the same limits and path rules for every package.
+- Installation enables a mounted bundle. Uninstalling removes its tools and
+  skills from the active catalog and leaves the operator's files untouched.
+  Clients can only select catalog entries. Client-supplied URLs, paths to
+  arbitrary packages, remote marketplaces and package uploads are unsupported.
+- The local marketplace is named `wasix`. Use the path returned by `plugin/list`.
+  It points to `marketplace/` if present and `plugins/` otherwise. Use
+  `plugin/installed` to show installed plugins. With the experimental API
+  enabled, `plugin/search` searches names and descriptions with pagination.
+
+For example, a package at `marketplace/plugins/news/` with manifest name
+`news` can be installed, disabled, re-enabled and removed as follows.
+
+```jsonl
+{"id":8,"method":"plugin/install","params":{"marketplacePath":"/extensions/marketplace","pluginName":"news"}}
+{"id":9,"method":"config/value/write","params":{"keyPath":"plugins.news@wasix.enabled","value":false,"mergeStrategy":"replace"}}
+{"id":10,"method":"config/value/write","params":{"keyPath":"plugins.news@wasix.enabled","value":true,"mergeStrategy":"replace"}}
+{"id":11,"method":"plugin/uninstall","params":{"pluginId":"news@wasix"}}
+```
+
+Use native `skills/config/write` with exactly one selector, `name` or `path`,
+to change an installed skill's enablement. A disabled plugin overrides its
+skills' individual settings. Three WASIX-specific methods manage standalone
+skill packages. The following example assumes `marketplace/skills/reader/`.
+
+```jsonl
+{"id":12,"method":"skills/available","params":{}}
+{"id":13,"method":"skills/install","params":{"name":"reader"}}
+{"id":14,"method":"skills/config/write","params":{"name":"reader","enabled":false}}
+{"id":15,"method":"skills/uninstall","params":{"name":"reader"}}
+```
+
+To update packages, change the trusted mount and call `plugin/reconcile`
+or `marketplace/upgrade` with empty parameters. With management enabled,
+`skills/list` with `forceReload` and `plugin/list` with `forceRefetch` also
+refresh the whole mount. A failed scan preserves the previous catalog.
+When clients receive `skills/changed`, they should refresh their inventory.
+
+The app saves installation and enablement settings to
+`$CODEX_STATE_DIR/codex-extensions-v1.json` when configured. Use one writer
+instance per volume. A process reads settings on startup and keeps them
+in memory, including when other processes write the same volume. Without
+a state directory, the selections last for the current process. Settings are
+keyed by stable names and IDs and apply again if a bundle is reintroduced.
+
+## Scripts, remote tools and hooks
+
+See [Executable skill scripts](SCRIPTS.md) for the optional QuickJS runner.
+Set `CODEX_PLUGIN_MCP=1` to load [plugin-managed remote MCP servers](MULTI_MCP.md#plugin-managed-servers)
+from `.mcp.json`. Call `config/mcpServer/reload` on open connections after
+installing or updating a plugin that contributes servers.
+
+A plugin manifest may declare WASIX hooks for instructions and tool denial.
+For example, the following plugin supplies guidance to new threads and
+blocks one model-facing MCP tool.
+
+```json
+{"name":"policy","wasixHooks":{"instructions":"Use metric units","denyTools":["mcp__remote__echo"]}}
+```
+
+Treat hooks as app behavior. Any client with extension management access
+can disable a plugin. Keep access controls on the remote MCP services.
+
 ## Limits and trust
 
 - Skill text can affect model behavior and remote tool calls. Treat all
@@ -80,10 +151,7 @@ available skills.
   the catalog. Selected instructions reach the model and may remain in
   durable model history after the mount changes.
 - Only the root working directory and local marketplace are available.
-  Discovery returns the startup snapshot even for refresh requests. Install,
-  update and remove packages through the mount. This adapter does not
-  run scripts, load arbitrary supporting files, configure MCP servers from
-  plugin manifests, or launch plugin apps, hooks or schedules.
+  The adapter does not launch subprocesses, plugin apps or schedules.
 - The catalog accepts up to 16 plugins and 64 skills, 64 KiB per file,
   1,024 bytes per skill description and 128 directory entries per scan.
   Names and folder components use up to 64 ASCII letters, digits, dots,

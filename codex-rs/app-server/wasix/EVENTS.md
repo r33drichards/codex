@@ -81,17 +81,17 @@ transport metadata stay out of model input. Treat all event data as
 untrusted. A wake sends normal turn and item notifications without a
 client `turn/start` request.
 
-- A busy socket handles queued events after the active turn finishes.
-  WASIX has no mid-turn steering. The queue holds 16 notices and applies
-  backpressure to readers. Up to 64 streams share one connection.
+- Each loaded thread processes queued events after its active turn finishes.
+  Explicit subscription IDs must be unique on the socket. The queue holds 16 notices and applies
+  backpressure to readers. Each thread supports up to 64 streams.
   Filter size is limited to 16 KiB and each SSE notification to 64 KiB.
-- Each socket admits at most eight event wakes per rolling minute.
-  All streams on that socket share the last 128 admitted event identities.
+- Each loaded thread admits at most eight event wakes per rolling minute.
+  All streams on that thread share the last 128 admitted event identities.
   The cache stores only a digest of the configured server, event name and
   nonempty string `eventId`. An overlapping automatic and explicit subscription
   can therefore wake the agent only once for that event, even across retries.
   Explicit subscribers still receive each raw notification. Events without
-  an ID, evicted entries and separate WebSockets have no deduplication guarantee.
+  an ID, evicted entries and separately opened threads have no deduplication guarantee.
 - If a new event finds the durable thread stale or busy, for example after
   another writer or a scheduled heartbeat advanced the thread, the server
   closes the WebSocket with code `1013` and reason

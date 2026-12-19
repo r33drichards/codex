@@ -20,6 +20,8 @@ pub fn metadata(id: ThreadId, s: &Snapshot, ephemeral: bool) -> Value {
         .take(120)
         .collect();
     json!({"id":id,"sessionId":id,"ephemeral":ephemeral,"preview":preview,
+        "name":s.info.name,"gitInfo":s.info.git_info,"forkedFromId":s.info.forked_from,
+        "historyMode":if ephemeral {"legacy"} else {"paginated"}, "reasoningEffort":s.effort,
         "projectId":null,"modelProvider":"openai","createdAt":created,"updatedAt":updated,
         "status":{"type":"idle"},"cwd":"/","cliVersion":"0.1.0","source":"appServer","turns":[]})
 }
@@ -48,6 +50,15 @@ fn snippet(s: &Snapshot, term: &str) -> Option<String> {
     None
 }
 
+fn id_filter(value: &Value) -> Result<Option<Vec<ThreadId>>> {
+    let ids: Option<Vec<ThreadId>> = serde_json::from_value(value.clone())?;
+    ensure!(
+        ids.as_ref().is_none_or(|ids| ids.len() <= 100),
+        "too many thread IDs"
+    );
+    Ok(ids)
+}
+
 fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
     ensure!(p["limit"].is_null() || p["limit"].is_u64(), "invalid limit");
     ensure!(
@@ -72,8 +83,36 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
         "updated_at" | "recency_at" => "updatedAt",
         _ => anyhow::bail!("unknown sort"),
     };
+    let included = id_filter(&p["includedThreadIds"])?;
+    let excluded = id_filter(&p["excludedThreadIds"])?.unwrap_or_default();
+    let filter = |key: &str, expected: &str| -> Result<bool> {
+        let values: Option<Vec<String>> = serde_json::from_value(p[key].clone())?;
+        Ok(values.is_none_or(|values| values.is_empty() || values.iter().any(|s| s == expected)))
+    };
+    ensure!(
+        p["originators"].is_null() || p["originators"].as_array().is_some_and(Vec::is_empty),
+        "unsupported originator filter"
+    );
+    let cwd = match &p["cwd"] {
+        Value::Null => true,
+        Value::String(path) => path == "/",
+        Value::Array(paths) if paths.iter().all(Value::is_string) => {
+            paths.iter().any(|path| path == "/")
+        }
+        _ => anyhow::bail!("invalid cwd filter"),
+    };
+    if !cwd
+        || !p["sectionId"].is_null()
+        || !filter("modelProviders", "openai")?
+        || !filter("sourceKinds", "appServer")?
+    {
+        return Ok(json!({"data":[],"nextCursor":null,"backwardsCursor":null}));
+    }
     let mut rows = Vec::new();
     for id in store.ids()? {
+        if included.as_ref().is_some_and(|ids| !ids.contains(&id)) || excluded.contains(&id) {
+            continue;
+        }
         let s = store.load(id)?;
         if s.archived != (p["archived"] == true) {
             continue;
@@ -85,8 +124,9 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
             };
             json!({"thread":thread,"snippet":snippet})
         } else {
-            if !thread["preview"]
+            if !thread["name"]
                 .as_str()
+                .or_else(|| thread["preview"].as_str())
                 .unwrap_or("")
                 .to_lowercase()
                 .contains(&term)
@@ -106,6 +146,15 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
     }
     let start = if p["cursor"].is_null() {
         0
+    } else if let Some(raw) = p["cursor"].as_str().and_then(|c| c.strip_prefix("at:")) {
+        let timestamp = raw.parse::<u64>()?;
+        rows.partition_point(|r| {
+            if p["sortDirection"] == "asc" {
+                r.0.0 < timestamp
+            } else {
+                r.0.0 > timestamp
+            }
+        })
     } else {
         rows.iter()
             .position(|r| p["cursor"] == r.0.1)
@@ -114,8 +163,9 @@ fn list(store: &Store, p: &Value, search: bool) -> Result<Value> {
     };
     let end = (start + limit as usize).min(rows.len());
     let next = (end < rows.len()).then(|| rows[end - 1].0.1.clone());
+    let backwards = rows.get(start).map(|r| format!("at:{}", r.0.0));
     let data: Vec<_> = rows.drain(start..end).map(|r| r.1).collect();
-    Ok(json!({"data":data,"nextCursor":next,"backwardsCursor":null}))
+    Ok(json!({"data":data,"nextCursor":next,"backwardsCursor":backwards}))
 }
 
 pub enum Change {
@@ -149,8 +199,8 @@ pub fn request(
             "invalid excludeTurns"
         );
         ensure!(
-            active.is_none() && p["ephemeral"] != true && p["path"].is_null(),
-            "fork on a fresh connection"
+            p["ephemeral"] != true && p["path"].is_null(),
+            "only durable forks by ID are supported"
         );
         let keep = if !p["beforeTurnId"].is_null() {
             ensure!(p["lastTurnId"].is_null(), "ambiguous boundary");
@@ -197,9 +247,7 @@ pub fn request(
     if method == "thread/rollback" {
         thread["turns"] = json!(restored.turns);
     }
-    Ok(Change::Restore(
-        id,
-        restored,
-        json!({"thread":thread,"turnsBackwardsCursor":null,"itemsBackwardsCursor":null}),
-    ))
+    let mut reply = crate::history::heads(id, &restored);
+    reply["thread"] = thread;
+    Ok(Change::Restore(id, restored, reply))
 }

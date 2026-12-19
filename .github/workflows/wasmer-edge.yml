@@ -35,7 +35,7 @@ jobs:
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
-      - run: python -m pip install websockets==16.0 PyYAML==6.0.3 jsonschema==4.26.0
+      - run: python -m pip install websockets==16.0 PyYAML==6.0.3 jsonschema==4.26.0 pydantic==2.13.4 packaging==26.2
       - name: Check rollout behavior without deployment credentials
         run: python -m unittest discover -s .github/scripts -p test_deploy_wasix.py
       - name: Install Wasmer and the WASIX toolchain
@@ -73,6 +73,11 @@ jobs:
           python test_compact.py
           python test_agents.py
           python test_workflows.py
+          python test_multiplex.py
+          python test_history.py
+          python test_discovery.py
+          python test_elicitation.py
+          python test_scripts.py
           python test_extensions.py
           python test_multimodal.py
       - name: Verify scheduled recall with the synthetic provider

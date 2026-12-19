@@ -1,4 +1,4 @@
-//! One authenticated WebSocket owns at most one open thread.
+//! Open thread state and atomic commit of a completed model turn.
 use crate::millis;
 use crate::reasoning::Effort;
 use crate::storage::{Snapshot, Store};
@@ -35,6 +35,7 @@ pub(crate) fn requested_effort(params: &Value) -> Result<Option<Effort>> {
 
 pub struct Thread {
     pub core: CodexThread,
+    pub(crate) opened_at: u64,
     pub(crate) effort: Option<Effort>,
     pub(crate) children: crate::agents::Parked,
     pub(crate) store: Option<Store>,
@@ -166,14 +167,28 @@ impl Thread {
         hooks: Hooks,
     ) -> Result<(Self, Value)> {
         let default_effort = Effort::configured()?;
+        let approval = if std::env::var("CODEX_MCP_APPROVALS").as_deref() == Ok("1") {
+            "on-request"
+        } else {
+            "never"
+        };
         let (id, store, mut snapshot) = if resume {
             let store = storage.context("persistence disabled")?;
             // Never take a rollout path, model configuration or replacement history from a client.
             let fields = params.as_object().context("missing parameters")?;
             ensure!(
-                fields
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "threadId" | "excludeTurns")),
+                fields.iter().all(|(k, v)| v.is_null()
+                    || matches!(k.as_str(), "threadId" | "excludeTurns")
+                    || match k.as_str() {
+                        "model" => v == model,
+                        "modelProvider" => v == "openai",
+                        "cwd" => v == "/",
+                        "approvalPolicy" => v == approval,
+                        "approvalsReviewer" => v == "user",
+                        "sandbox" => v == "read-only",
+                        "config" => v.as_object().is_some_and(|m| m.is_empty()),
+                        _ => false,
+                    }),
                 "unsupported resume override"
             );
             ensure!(
@@ -202,6 +217,7 @@ impl Thread {
                 id,
                 store,
                 Snapshot {
+                    created_at: Some(millis() / 1000),
                     effort,
                     ..Snapshot::default()
                 },
@@ -209,15 +225,22 @@ impl Thread {
         };
         hooks.lifecycle.session(id, model).start(resume).await?;
         let mut metadata = crate::management::metadata(id, &snapshot, store.is_none());
+        let mut heads = crate::history::heads(id, &snapshot);
+        metadata["model"] = json!(model);
         if params["excludeTurns"] != true {
             metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
         }
         let effort = snapshot.effort.or(default_effort);
         let mut reply = json!({
             "thread":metadata,
-            "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":"never",
+            "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":approval,
             "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
         });
+        if resume {
+            reply["turnsBackwardsCursor"] = heads["turnsBackwardsCursor"].take();
+            reply["itemsBackwardsCursor"] = heads["itemsBackwardsCursor"].take();
+            reply["itemsRevision"] = heads["itemsRevision"].take();
+        }
         if let Some(effort) = effort {
             reply["reasoningEffort"] = json!(effort);
         }
@@ -226,6 +249,7 @@ impl Thread {
         Ok((
             Self {
                 core,
+                opened_at: snapshot.created_at.unwrap_or_else(|| millis() / 1000),
                 effort,
                 children: Default::default(),
                 store: store.cloned(),
@@ -240,6 +264,7 @@ impl Thread {
 
     pub fn child(id: ThreadId, store: Option<Store>, snapshot: Snapshot, hooks: Hooks) -> Self {
         let mut thread = Self {
+            opened_at: millis() / 1000,
             core: CodexThread::new(id, vec![], hooks),
             effort: None,
             restored_code_mode: None,
@@ -383,6 +408,7 @@ mod tests {
     fn only_changed_snapshots_from_the_active_turn_are_staged() {
         let mut thread = Thread {
             children: Default::default(),
+            opened_at: millis() / 1000,
             core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
             effort: None,
             store: None,

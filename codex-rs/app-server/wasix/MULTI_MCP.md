@@ -121,3 +121,62 @@ in that server's `resources` array. The default is empty. Read an entry with
 `mcpServer/resource/read` and `{"server":"docs","uri":"docs://guide"}`.
 Resource reads are client RPCs. Resource templates and subscriptions are
 unavailable.
+
+## Reloading the catalog
+
+For live configuration, point `MCP_SERVERS_FILE` at an absolute path to an
+operator-managed, read-only mount. Use the same JSON as `MCP_SERVERS`
+and leave that variable and the legacy variables unset. The file must be a
+regular file up to 64 KiB. Keep it separate from client-writable state.
+Replace it atomically from the host. Only the deployment can set paths,
+endpoints and credentials. Clients can request a refresh without supplying
+any of those values.
+
+```jsonl
+{"id":9,"method":"config/mcpServer/reload"}
+{"id":10,"method":"mcpServerStatus/list","params":{"detail":"toolsAndAuthOnly","limit":4}}
+```
+
+A reload validates the whole configuration and discovers a new catalog for
+the socket. A failed reload leaves the previous catalog in place. On success
+the response is `{}` and each connected server emits
+`mcpServer/startupStatus/updated`. Automatic listeners restart. Resubscribe
+explicit listeners. Wait for a pending OAuth login to complete before
+reloading. Existing browser grants are reused only for unchanged server
+names, OAuth settings and resource URLs. New sockets and unattended turns
+read the current configuration when opening their sessions.
+
+Status results include the connection state, plugin ID, origin, server info,
+capabilities and first tool page metadata when available. The adapter keeps
+the full endpoint URL private. Use `cursor` with the previous `nextCursor`
+to page through the sorted names. `serverName` selects one server.
+`connectorId` filters tools while keeping matching servers on the page.
+`toolsAndAuthOnly` omits resources. The catalog has no environment-specific
+registrations.
+
+## Plugin-managed servers
+
+Set `CODEX_PLUGIN_MCP=1` to enable remote tools from **trusted** installed
+plugins. An enabled plugin can contribute a regular `.mcp.json` file
+at its root, alongside `.codex-plugin/`.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "http",
+      "url": "https://developers.openai.com/mcp",
+      "tools": ["list_openai_docs"]
+    }
+  }
+}
+```
+
+The same exact tool and resource allowlists apply. The combined limit is
+16 servers. Server names must be unique across all sources. A plugin cannot
+declare commands, choose environment credentials, configure OAuth or start
+event streams. Configure authenticated services in the deployment.
+After installing or updating plugins, call `config/mcpServer/reload` on
+each existing socket to discover new registrations. Uninstalling,
+disabling or changing a plugin's MCP manifest immediately blocks new
+tool and resource calls through its old registrations.

@@ -2,6 +2,8 @@
 
 import json
 import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import test
 from test_resume import session
@@ -35,8 +37,12 @@ class Multi(test.Mock):
             return self.reply({"id": f"response-{len(self.server.samples)}", "output": output})
 
         name = self.path[1:]
-        version = VERSIONS[name]
-        assert self.headers["Authorization"] == "Bearer " + BEARERS[name]
+        if name == "docs":
+            version = VERSIONS["left"]
+            assert "Authorization" not in self.headers
+        else:
+            version = VERSIONS[name]
+            assert self.headers["Authorization"] == "Bearer " + BEARERS[name]
         method = body["method"]
         modern = name == "right"
         if method != "initialize":
@@ -52,7 +58,8 @@ class Multi(test.Mock):
             result = {"supportedVersions": [version], "capabilities": {"tools": {}}}
         elif method == "initialize":
             assert not modern
-            result = {"protocolVersion": version, "capabilities": {"tools": {}}}
+            result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                      "serverInfo": {"name": name, "version": "1.0"}}
         elif method == "notifications/initialized":
             self.send_response(202)
             self.end_headers()
@@ -63,7 +70,10 @@ class Multi(test.Mock):
                 assert page == f"next-{name}"
             names = ["echo"] if page else ["secret", "left-only"]
             result = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in names]}
-            if not page:
+            if page:
+                result["tools"][0]["_meta"] = {"connector_id": "example"}
+            else:
+                result["_meta"] = {"catalog": name}
                 result["nextCursor"] = f"next-{name}"
         else:
             assert method == "tools/call" and body["params"]["name"] == "echo"
@@ -87,6 +97,23 @@ def check(server, client):
         ("right", ["echo"]),
     ]
     assert all(token not in json.dumps(status) for token in BEARERS.values())
+    method = "mcpServerStatus/list"
+    schema = "ListMcpServerStatusResponse"
+    page = client.rpc(method, {"limit": 1}, schema)
+    assert page["data"] == status["data"][:1] and page["nextCursor"]
+    entry = page["data"][0]
+    assert entry["runtimeStatus"] == "connected" and entry["serverInfo"]["name"] == "left"
+    assert entry["httpOrigin"] == f"http://127.0.0.1:{server.server_port}"
+    assert entry["httpUrl"] is None and entry["pluginId"] is None
+    assert entry["serverCapabilities"] == {"tools": {}} and entry["toolListMeta"]["catalog"] == "left"
+    page = client.rpc(method, {"cursor": page["nextCursor"]}, schema)
+    assert page == {"data": status["data"][1:], "nextCursor": None}
+    filtered = client.rpc(
+        method, {"serverName": "left", "detail": "toolsAndAuthOnly", "connectorId": "example"}, schema
+    )
+    assert [list(s["tools"]) for s in filtered["data"]] == [["echo"]]
+    assert client.rpc(method, {"cursor": "3"}) == -32602
+    assert client.rpc(method, {"environmentId": "local"}) == -32602
     tid = client.rpc("thread/start", {}, "ThreadStartResponse")["thread"]["id"]
     params = {"threadId": tid, "arguments": {"text": "direct"}}
     for name, tool in (("left", "secret"), ("right", "left-only"), ("missing", "echo")):
@@ -129,6 +156,62 @@ def check(server, client):
         assert f"{name} got {name}" in json.dumps(server.samples[1]["input"])
 
 
+def reload_servers(client, names):
+    # The native reload request omits params, so there is no generated Params schema.
+    request_id = client.send("config/mcpServer/reload", {})
+    reply = client.receive()
+    assert reply.get("id") == request_id and reply["result"] == {}
+    test.validator("McpServerRefreshResponse").validate(reply["result"])
+    for name in names:
+        event = client.receive()
+        assert event["method"] == "mcpServer/startupStatus/updated"
+        test.validator("McpServerStatusUpdatedNotification").validate(event["params"])
+        assert event["params"]["name"] == name and event["params"]["status"] == "ready"
+
+
+def check_reload(server, env, servers):
+    with TemporaryDirectory() as root:
+        path = Path(root, "servers.json")
+        path.write_text(json.dumps({"left": servers["left"]}))
+        plugin = Path(root, "plugins", "docs")
+        (plugin / ".codex-plugin").mkdir(parents=True)
+        (plugin / ".codex-plugin/plugin.json").write_text('{"name":"docs","version":"1.0.0"}')
+        docs = {"url": f"http://127.0.0.1:{server.server_port}/docs", "tools": ["echo"]}
+        (plugin / ".mcp.json").write_text(json.dumps({"mcpServers": {"docs": docs}}))
+        config = {k: v for k, v in env.items() if k != "MCP_SERVERS"}
+        config.update(
+            MCP_SERVERS_FILE="/extensions/servers.json",
+            CODEX_PLUGIN_MCP="1",
+            CODEX_EXTENSION_MANAGEMENT="1",
+        )
+        with (
+            test.host(server, extensions=root, extra_env=config, remove_env=LEGACY_ENV) as url,
+            session(url) as client,
+        ):
+            def inventory():
+                reply = client.rpc("mcpServerStatus/list", {}, "ListMcpServerStatusResponse")
+                return [(s["name"], s["pluginId"]) for s in reply["data"]]
+
+            previous = [("docs", "docs@wasix"), ("left", None)]
+            assert inventory() == previous
+            tid = client.rpc("thread/start", {}, "ThreadStartResponse")["thread"]["id"]
+            call = {"threadId": tid, "server": "docs", "tool": "echo", "arguments": {"text": "demo"}}
+            result = client.rpc("mcpServer/tool/call", call, "McpServerToolCallResponse")
+            assert result["content"][0]["text"] == "docs got demo"
+            assert client.rpc("config/mcpServer/reload", {"servers": {}}) == -32602
+            for invalid in ("{", json.dumps({"docs": servers["left"]})):
+                path.write_text(invalid)
+                assert client.rpc("config/mcpServer/reload", {}) == -32000
+                assert inventory() == previous
+            path.write_text(json.dumps({"right": servers["right"]}))
+            reload_servers(client, ["docs", "right"])
+            assert inventory() == [("docs", "docs@wasix"), ("right", None)]
+            client.rpc("plugin/uninstall", {"pluginId": "docs@wasix"}, "PluginUninstallResponse")
+            assert client.receive()["method"] == "skills/changed"
+            assert inventory() == [("right", None)]
+            assert client.rpc("mcpServer/tool/call", call) == -32602
+
+
 def main():
     with test.fixture() as server:
         server.RequestHandlerClass = Multi
@@ -146,6 +229,7 @@ def main():
         env["MCP_SERVERS"] = json.dumps(servers)
         with test.host(server, extra_env=env, remove_env=LEGACY_ENV) as url, session(url) as client:
             check(server, client)
+        check_reload(server, env, servers)
         for env in ({}, {"MCP_SERVERS": "{}"}):
             with (
                 test.host(server, extra_env=env, remove_env=LEGACY_ENV) as url,

@@ -137,8 +137,8 @@ Semantics are deliberately naive:
 - The host does not parse JSON-RPC, assign IDs, initialize, retry, or
   replay. A failed send was not queued. JavaScript handles initialization,
   IDs, notifications, and any replication protocol.
-- One connection still owns at most one thread, and requests are handled
-  in order, exactly as on a WebSocket. A `turn/start` on a pipe runs a
+- A pipe multiplexes threads like a WebSocket. Match replies by ID and
+  handle lifecycle notices or opt out during initialization. A `turn/start` on a pipe runs a
   real turn whose own guest code can open further pipes; the shared
   two-worker QuickJS limit and each execution's deadline bound recursion.
 - Each execution can hold four pipes. Pipes close when the execution ends.

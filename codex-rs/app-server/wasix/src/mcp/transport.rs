@@ -1,4 +1,5 @@
 use super::config::Config;
+use super::elicitation::{Gate, elicitation_enabled};
 use super::{MODERN_VERSION, legacy_protocol, read};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +13,7 @@ pub struct EventServer {
     pub wake_on_event: bool,
     pub subscriptions: Vec<V>,
     client: Client,
-    url: Url,
+    pub(super) url: Url,
     token: Option<String>,
     pub(super) oauth: Option<super::oauth::OAuth>,
     version: String,
@@ -85,7 +86,7 @@ impl EventServer {
         Ok(request)
     }
 
-    pub(super) async fn handshake(&mut self) -> Result<()> {
+    pub(super) async fn handshake(&mut self) -> Result<V> {
         if self.version == MODERN_VERSION {
             let discovery = self.rpc(1, "server/discover", json!({})).await?;
             ensure!(
@@ -94,7 +95,7 @@ impl EventServer {
                     .is_some_and(|versions| versions.iter().any(|v| v == MODERN_VERSION)),
                 "server does not support the configured MCP version"
             );
-            return Ok(());
+            return Ok(discovery);
         }
         let init = self
             .rpc(
@@ -102,7 +103,7 @@ impl EventServer {
                 "initialize",
                 json!({
                     "protocolVersion": self.version,
-                    "capabilities": {},
+                    "capabilities": if elicitation_enabled() { json!({"elicitation":{"form":{}}}) } else { json!({}) },
                     "clientInfo": client_info()
                 }),
             )
@@ -113,10 +114,46 @@ impl EventServer {
         ensure!(legacy_protocol(version), "unsupported MCP version");
         self.version = version.into();
         self.rpc(2, "notifications/initialized", json!({})).await?;
+        Ok(init)
+    }
+
+    pub(super) async fn rpc(&mut self, id: u64, method: &str, params: V) -> Result<V> {
+        self.rpc_with_gate(id, method, params, None).await
+    }
+
+    pub(super) async fn respond_to_form(&self, message: &V, gate: Option<&Gate>) -> Result<()> {
+        ensure!(
+            elicitation_enabled()
+                && self.version != MODERN_VERSION
+                && message["jsonrpc"] == "2.0"
+                && (message["id"].is_i64() || message["id"].is_string()),
+            "unexpected MCP server request"
+        );
+        let result = match gate {
+            Some(gate) => gate
+                .elicit(&self.name, &message["params"])
+                .await
+                .unwrap_or_else(|_| json!({"action":"cancel"})),
+            None => json!({"action":"cancel"}),
+        };
+        let response = self
+            .prepare(&mut V::Null, "elicitation/create")
+            .await?
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+            .send()
+            .await?;
+        ensure!(response.status().is_success(), "MCP form response failed");
         Ok(())
     }
 
-    pub(super) async fn rpc(&mut self, id: u64, method: &str, mut params: V) -> Result<V> {
+    pub(super) async fn rpc_with_gate(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: V,
+        gate: Option<&Gate>,
+    ) -> Result<V> {
         let request = self.prepare(&mut params, method).await?;
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
         let notify = method.starts_with("notifications/");
@@ -143,7 +180,7 @@ impl EventServer {
         if notify {
             return Ok(V::Null);
         }
-        let mut reply = read(response, Some(id)).await?;
+        let mut reply = read(response, id, self, gate).await?;
         ensure!(
             reply["id"] == id && reply["jsonrpc"] == "2.0" && reply.get("error").is_none(),
             "MCP request failed"

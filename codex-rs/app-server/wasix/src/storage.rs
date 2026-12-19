@@ -27,8 +27,16 @@ pub struct Store {
     root: PathBuf,
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ThreadInfo {
+    pub name: Option<String>,
+    pub git_info: Value,
+    pub forked_from: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Snapshot {
+    pub(crate) info: ThreadInfo,
     pub revision: usize,
     pub archived: bool,
     pub receipts: Vec<Value>,
@@ -200,6 +208,9 @@ impl Store {
                     "bad checkpoint"
                 );
                 snapshot.archived = delta.turn["archive"].as_bool().context("archive flag")?;
+                if let Some(info) = delta.turn.get("threadInfo") {
+                    snapshot.info = serde_json::from_value(info.clone())?;
+                }
             } else {
                 ensure!(!snapshot.archived, "archived thread");
                 snapshot.receipts.push(delta.turn["id"].clone());
@@ -223,6 +234,22 @@ impl Store {
         }
         snapshot.revision = latest;
         Ok(snapshot)
+    }
+
+    // A metadata edit competes with turns and rollback for the same revision
+    // without inserting a fake turn into the public or model transcript.
+    pub(crate) fn save_info(
+        &self,
+        id: ThreadId,
+        revision: usize,
+        retained: &[(usize, usize)],
+        info: &ThreadInfo,
+    ) -> Result<()> {
+        let control = serde_json::json!({
+            "id": ThreadId::new(), "retain": retained.len(),
+            "active": retained.last().map_or(0, |r| r.1), "archive": false, "threadInfo": info,
+        });
+        self.append(id, revision, &[], &control)
     }
 
     // Replay only retained deltas when branching. Publish the entire new
@@ -262,6 +289,12 @@ impl Store {
                     d.effort,
                 )?;
             }
+            let info = ThreadInfo {
+                forked_from: Some(id.to_string()),
+                git_info: snapshot.info.git_info.clone(),
+                ..ThreadInfo::default()
+            };
+            stage.save_info(target, keep, revisions, &info)?;
             fs::rename(
                 stage.root.join(target.to_string()),
                 self.root.join(target.to_string()),

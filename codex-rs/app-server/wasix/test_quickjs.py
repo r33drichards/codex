@@ -15,7 +15,7 @@ PIPE_SCRIPT = """
         await ws.send(JSON.stringify({id, method, params}));
         return JSON.parse(await ws.recv(4000));
     };
-    const init = await rpc(1, "initialize", {});
+    const init = await rpc(1, "initialize", {capabilities: {optOutNotificationMethods: ["thread/started"]}});
     const started = await rpc(2, "thread/start", {});
     const status = await rpc(3, "mcpServerStatus/list", {});
     await ws.close();

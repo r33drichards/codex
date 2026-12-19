@@ -1,10 +1,10 @@
 //! One bounded tool set per parent turn. Child turns get the MCP catalog only.
 use crate::{
-    agents::Agents, code_mode::CodeMode, extensions, mcp::Mcp, model::Provider, pipe::SelfPipe,
-    quickjs, recovery::Execution, thread::Thread,
+    agents::Agents, code_mode::CodeMode, extensions, extensions::scripts, mcp::Mcp,
+    model::Provider, pipe::SelfPipe, quickjs, recovery::Execution, thread::Thread,
 };
 use anyhow::{Result, ensure};
-use codex_core::{NestedTools, RemoteTools, TurnProgress};
+use codex_core::{NestedTools, RemoteTools, TurnInput, TurnProgress};
 use codex_protocol::ThreadId;
 use serde_json::{Value, json};
 
@@ -15,6 +15,7 @@ pub struct Tools<'a> {
     agents: Agents,
     run: &'a mut Execution,
     code_mode: CodeMode,
+    selected_skills: scripts::Selection,
 }
 
 impl<'a> Tools<'a> {
@@ -44,11 +45,16 @@ impl<'a> Tools<'a> {
         Ok(Self {
             parent: thread.core.id,
             pipes: pipes.clone(),
+            selected_skills: scripts::Selection::default(),
             remote,
             code_mode: CodeMode::new(thread.begin_code_mode(), pipes),
             agents,
             run,
         })
+    }
+
+    pub(crate) fn select_skills(&mut self, input: &TurnInput) {
+        self.selected_skills = scripts::Selection::from_input(&input.public);
     }
 }
 
@@ -81,6 +87,7 @@ impl RemoteTools for Tools<'_> {
         let mut definitions = self.remote.definitions();
         definitions.extend(self.agents.definitions());
         definitions.extend(extensions::definition());
+        definitions.extend(scripts::definition(&self.selected_skills));
         if quickjs::enabled() {
             definitions.push(quickjs::definition());
         }
@@ -139,6 +146,14 @@ impl RemoteTools for Tools<'_> {
                 .call(call_id, name, args, &self.remote, nested)
                 .await;
         }
+        if name == scripts::TOOL {
+            return scripts::run(
+                &args,
+                &mut self.remote,
+                Some((&self.selected_skills, nested)),
+            )
+            .await;
+        }
         if name == quickjs::TOOL && quickjs::enabled() {
             return quickjs::execute(args, &mut self.remote, nested, self.pipes.clone()).await;
         }
@@ -164,5 +179,6 @@ impl RemoteTools for Tools<'_> {
 fn dynamic_tool(name: &str) -> bool {
     (name == quickjs::TOOL && quickjs::enabled())
         || (CodeMode::handles(name) && quickjs::cells_enabled())
+        || (name == scripts::TOOL && quickjs::skill_scripts_enabled())
         || (name == extensions::TOOL && extensions::enabled())
 }

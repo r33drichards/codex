@@ -89,6 +89,10 @@ enum Frame {
 /// guest pipe. Both carry ordered text frames and a close, nothing else.
 pub(crate) enum Conn {
     Ws(WebSocket),
+    Thread {
+        incoming: mpsc::Receiver<String>,
+        outgoing: mpsc::Sender<crate::multiplex::Output>,
+    },
     Pipe(ServerEnd),
 }
 
@@ -111,12 +115,19 @@ impl Conn {
                     Some(Ok(_)) => continue,
                 }
             },
+            Conn::Thread { incoming, .. } => Ok(incoming.recv().await),
             Conn::Pipe(end) => Ok(end.incoming.recv().await),
         }
     }
 
     pub(crate) async fn send_text(&mut self, text: String) -> Result<()> {
         match self {
+            Conn::Thread { outgoing, .. } => outgoing
+                .send(crate::multiplex::Output::Message(serde_json::from_str(
+                    &text,
+                )?))
+                .await
+                .map_err(|_| anyhow::anyhow!("connection closed")),
             Conn::Ws(ws) => {
                 ws.send(Message::Text(text.into())).await?;
                 Ok(())
@@ -135,6 +146,12 @@ impl Conn {
 
     pub(crate) async fn close(&mut self, code: u16, reason: &str) -> Result<()> {
         match self {
+            Conn::Thread { outgoing, .. } => {
+                let _ = outgoing
+                    .send(crate::multiplex::Output::Close(code, reason.into()))
+                    .await;
+                Ok(())
+            }
             Conn::Ws(ws) => {
                 ws.send(Message::Close(Some(CloseFrame {
                     code,

@@ -1,0 +1,60 @@
+# Models and settings on WASIX
+
+After `initialize`, a client can populate its model picker and settings using the
+native v2 requests. These requests use local deployment metadata and never
+perform a model call.
+
+- `modelProvider/list` returns the fixed provider ID `openai`, also used by
+  thread responses. A deployment with `RESPONSES_URL` reports a custom gateway
+  with externally configured authentication. The endpoint URL stays private.
+  `modelProvider/capabilities/read` reports no built-in web search or image
+  generation. Separately configured MCP tools can provide those capabilities.
+- `model/list` filters the [native catalog](../../models-manager/models.json)
+  to `OPENAI_MODEL`. It supports `modelProvider`, `includeHidden`, `cursor` and
+  `limit`. Unknown model IDs get a text-only picker entry with no advertised
+  effort presets. The required picker default falls back to `medium` on these
+  entries. This fallback does not change the model request.
+- `account/read` reports API-key presence in API-key mode. ChatGPT mode still
+  uses the [managed account](CHATGPT.md).
+- `experimentalFeature/list` exposes `code_mode`, `multi_agent` and `plugins`,
+  including name filtering, pagination and compact rows. The flags apply to
+  the entire deployment. A supplied `threadId` is checked for valid syntax.
+- `config/read` exposes a limited set of effective defaults. Use
+  `includeLayers: true` for precedence and versions or `excludeOrigins: true`
+  to skip origin metadata. There are no project layers, so `cwd` has no
+  effect. `configRequirements/read` returns null requirements.
+
+## Changing defaults
+
+Writes affect **all clients** of this deployment. Enable these settings only
+for a private app whose authenticated callers are trusted to manage it. This
+includes the [QuickJS app-server pipe](QUICKJS.md) if enabled.
+
+| Key | Values | Deployment setting |
+| --- | --- | --- |
+| `model_reasoning_effort` | [Reasoning preset](PERSISTENT.md) or `null` to clear the override | `CODEX_CONFIG_WRITES=1` and a private `CODEX_STATE_DIR` |
+| `plugins."docs@wasix".enabled` | Boolean for an installed plugin | [Extension management](EXTENSIONS.md) |
+
+For example, set the default effort for future threads using a native request.
+
+```json
+{"id":4,"method":"config/value/write","params":{"keyPath":"model_reasoning_effort","mergeStrategy":"replace","value":"high"}}
+```
+
+`config/batchWrite` takes up to 128 edits, all targeting one settings file.
+Both `replace` and `upsert` assign these scalar settings. A batch with any
+unknown key or invalid value fails before publication. Omit `filePath` or
+supply the exact path reported for the setting. Use the returned `version` as
+`expectedVersion` on the next write to detect conflicts. These checks serialize
+writes within one server process. Run only one writer process per volume.
+
+The effort override is stored in `codex-defaults-v1.json` in the state directory.
+It takes precedence over `CODEX_REASONING_EFFORT` while writes are enabled.
+Explicit thread or turn settings still take precedence. Existing loaded
+threads keep their selected effort, including when `reloadUserConfig` is true.
+A resumed thread without a saved effort uses the current default.
+Plugin settings use the separate extension registry. See [remote MCP](MULTI_MCP.md)
+for reloading connections after changing plugins.
+
+The deployment controls model and provider selection, credentials and
+connection policy. Arbitrary config keys and provider edits are unavailable.

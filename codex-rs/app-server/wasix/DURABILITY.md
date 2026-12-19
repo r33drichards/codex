@@ -180,10 +180,10 @@ volume and pin `OIDC_SUBJECT` for a single owner.
 | --- | --- |
 | `thread/list` | Returns metadata with empty turns. Optional `searchTerm` filters the first 120 characters of the opening prompt. |
 | `thread/search` | Requires `searchTerm`. Case-insensitive substring search over public text returns a thread and snippet per match. |
-| `thread/fork` | On a fresh socket, send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens the independent durable copy. Schedules, child stores and live subscriptions are separate. |
+| `thread/fork` | Send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens the independent durable copy. Schedules, child stores and live subscriptions are separate. |
 | `thread/archive` | Send `threadId` to hide a thread and disallow resume. Archiving the current thread detaches it. Disable schedules before archiving. |
 | `thread/unarchive` | Send `threadId` to restore visibility. Resume separately. |
-| `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Resume on a fresh socket to retrieve the retained transcript. |
+| `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Use [thread/read](HISTORY.md) to retrieve the retained transcript. |
 | `thread/rollback` | Send `threadId` and a positive `numTurns` to remove that many trailing records, including compactions. Returns the retained transcript. |
 
 List and search scan the volume. Both accept `archived` (default false),
