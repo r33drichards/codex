@@ -27,7 +27,7 @@ use codex_protocol::ThreadId;
 use ring::hmac;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, sync::{Arc, Mutex as SyncMutex}, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -60,23 +60,6 @@ struct Receiver {
     operator_filter: Option<Map<String, Value>>,
     key: Arc<hmac::Key>,
     active: Arc<Mutex<()>>,
-    live: Arc<SyncMutex<Option<LiveTurn>>>,
-}
-
-type FollowUp = (String, codex_protocol::models::ResponseItem);
-
-struct LiveTurn {
-    id: String,
-    follow_ups: Option<mpsc::Sender<FollowUp>>,
-}
-
-// Declared after the execution lock so it clears before the next turn starts.
-struct LiveGuard<'a>(&'a SyncMutex<Option<LiveTurn>>);
-
-impl Drop for LiveGuard<'_> {
-    fn drop(&mut self) {
-        *self.0.lock().expect("live turn mutex") = None;
-    }
 }
 
 fn field(value: &Value, limit: usize) -> Option<&str> {
@@ -275,7 +258,6 @@ pub(crate) fn configure(
             hooks: hooks.clone(),
             provider: provider.clone(),
             active: Arc::new(Mutex::new(())),
-            live: Arc::new(SyncMutex::new(None)),
         });
     }
     // Replay sweep: a job acked by a worker that then died (redeploy,
@@ -362,6 +344,19 @@ fn take_topic(
     Some(text)
 }
 
+// A stop received on any replica uses the shared journal, not that
+// replica's task list. Never cancel other deliveries from this route.
+fn stop_active_delivery(store: &Store, thread_id: ThreadId, scope: &str, delivery: &str) -> Result<()> {
+    let thread = thread_id.to_string();
+    let target = match crate::recovery::active_turn(store, thread_id)? {
+        Some(id) if store.read_webhook_job(&id)?.is_some_and(|job| {
+            job["scope"] == scope && job["threadId"] == thread.as_str() && job["trust"] == true
+        }) => Some(id),
+        _ => None,
+    };
+    webhook_control::stop_delivery(store, delivery, target.as_deref(), &[])
+}
+
 impl Receiver {
     /// Per-sender trust split: with an operator filter, only matching
     /// senders get operator framing; others wake as untrusted. Without
@@ -424,17 +419,7 @@ impl Receiver {
         if self.controls_allowed(trust)
             && data.get("text").and_then(Value::as_str).is_some_and(webhook_control::is_stop)
         {
-            let target = self.live.lock().expect("live turn mutex")
-                .as_ref().map(|live| live.id.clone());
-            // No live turn: ,stop tombstones this scope's persisted
-            // queued jobs (e.g. a crash-looping replay with no worker).
-            let queued: Vec<String> = if target.is_none() {
-                self.store.webhook_jobs().into_iter()
-                    .filter(|(_, bytes)| serde_json::from_slice::<Value>(bytes)
-                        .is_ok_and(|job| job["scope"] == self.scope().as_str()))
-                    .map(|(turn, _)| turn).collect()
-            } else { Vec::new() };
-            let status = match webhook_control::stop_delivery(&self.store, &turn, target.as_deref(), &queued) {
+            let status = match stop_active_delivery(&self.store, self.thread_id, &scope, &turn) {
                 Ok(()) => StatusCode::NO_CONTENT,
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -480,6 +465,7 @@ impl Receiver {
             "scope": scope,
             "threadId": self.thread_id.to_string(),
             "trust": trust,
+            "acceptedAt": millis(),
             "event": event,
         });
         if self
@@ -495,19 +481,6 @@ impl Receiver {
             return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
         println!("webhook acked source={} receipt={hash}", self.source);
-        if self.controls_allowed(trust)
-            && let Some(sender) = self.live.lock().expect("live turn mutex")
-                .as_ref().and_then(|live| live.follow_ups.clone())
-        {
-            // Leave B's independent job intact until A's commit includes B's
-            // receipt. No tool, a closed/full mailbox, or an aborted A all
-            // leave B eligible to run normally.
-            let mut follow_up = event.clone();
-            take_topic(&self.source, &self.name, &self.filter, false, &mut follow_up);
-            if let Some(item) = events::webhook_item(&self.source, &self.name, &follow_up, true) {
-                let _ = sender.try_send((turn.clone(), item));
-            }
-        }
         self.spawn_turn(turn, event, trust, hash);
         Some(StatusCode::NO_CONTENT.into_response())
     }
@@ -519,6 +492,42 @@ impl Receiver {
     fn controls_allowed(&self, trust: bool) -> bool {
         trust && self.operator_filter.is_some()
             && Progress::for_route(&self.source, &self.name, &self.filter, "000000000000").is_some()
+    }
+
+    fn follow_ups(
+        &self,
+        parent: &str,
+        consumed: &[String],
+    ) -> Result<Vec<(String, codex_protocol::models::ResponseItem)>> {
+        let capacity = 8usize.saturating_sub(consumed.len());
+        if capacity == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(job) = self.store.read_webhook_job(parent)? else {
+            return Ok(Vec::new());
+        };
+        let scope = self.scope();
+        let thread = self.thread_id.to_string();
+        let accepted = job["acceptedAt"].as_u64().unwrap_or(0);
+        let receipts = self.store.load(self.thread_id)?.receipts;
+        let mut pending: Vec<_> = self.store.webhook_jobs().into_iter().filter_map(|(id, bytes)| {
+            if id == parent || consumed.contains(&id)
+                || receipts.iter().any(|receipt| receipt == id.as_str())
+                || webhook_control::stopped(&self.store, &id) {
+                return None;
+            }
+            let job: Value = serde_json::from_slice(&bytes).ok()?;
+            if job["scope"] != scope.as_str() || job["threadId"] != thread.as_str()
+                || job["trust"] != true || job["acceptedAt"].as_u64().unwrap_or(0) < accepted {
+                return None;
+            }
+            let mut event = job["event"].clone();
+            take_topic(&self.source, &self.name, &self.filter, false, &mut event);
+            let item = events::webhook_item(&self.source, &self.name, &event, true)?;
+            Some((job["acceptedAt"].as_u64().unwrap_or(0), id, item))
+        }).collect();
+        pending.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(pending.into_iter().take(capacity).map(|(_, id, item)| (id, item)).collect())
     }
 
     async fn wait_for_stop(&self, turn: &str) {
@@ -579,42 +588,7 @@ impl Receiver {
                 return;
             }
             let controls = receiver.controls_allowed(trust);
-            let _live_guard = if controls {
-                *receiver.live.lock().expect("live turn mutex") = Some(LiveTurn {
-                    id: turn.clone(),
-                    follow_ups: None,
-                });
-                Some(LiveGuard(&receiver.live))
-            } else {
-                None
-            };
-            // Open the MCP catalog once per job and share it between
-            // the turn and progress notices. Progress previously
-            // opened a second full catalog concurrently with the
-            // turn, colliding on the same servers (401s, aborts).
-            let progress_route = Progress::for_route(
-                &receiver.source,
-                &receiver.name,
-                &receiver.filter,
-                &receipt_hash(&turn),
-            );
-            println!("webhook stage=mcp-open source={} receipt={hash}", receiver.source);
-            let remote: std::result::Result<Mcp, String> =
-                if receiver.enable_tools || progress_route.is_some() {
-                    Mcp::open(receiver.provider.http.clone()).await
-                        .map_err(|error| format!("{error:#}"))
-                } else {
-                    Ok(Mcp::empty())
-                };
-            if let Err(error) = &remote {
-                println!("webhook mcp-open-failed source={} receipt={hash} error={error}", receiver.source);
-            }
-            let progress = progress_route.map(|progress| {
-                let (done, terminal) = tokio::sync::oneshot::channel();
-                let mcp = remote.as_ref().map(|m| m.progress_clone()).unwrap_or_else(|_| Mcp::empty());
-                tokio::spawn(progress.run(mcp, terminal));
-                done
-            });
+            let mut progress = None;
             let mut attempt = 0;
             let outcome = loop {
                 attempt += 1;
@@ -624,18 +598,24 @@ impl Receiver {
                     if webhook_control::stopped(&receiver.store, &turn) {
                         break None;
                     }
-                    let (tx, rx) = mpsc::channel(8);
-                    if let Some(live) = receiver.live.lock().expect("live turn mutex").as_mut() {
-                        live.follow_ups = Some(tx);
-                    }
                     tokio::select! {
                         biased;
-                        result = receiver.run(&turn, event.clone(), trust, Some(rx), remote.clone()) => result,
+                        result = receiver.run(&turn, event.clone(), trust, &hash, &mut progress) => result,
                         () = receiver.wait_for_stop(&turn) => break None,
                     }
                 } else {
-                    receiver.run(&turn, event.clone(), trust, None, remote.clone()).await
+                    receiver.run(&turn, event.clone(), trust, &hash, &mut progress).await
                 };
+                if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::TurnBusy>()) {
+                    // Contention is not an execution failure. Keep the durable
+                    // delivery claimed while waiting, without burning retries.
+                    attempt -= 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
+                    break Some(Err("prior tool outcome uncertain; check thread recovery".into()));
+                }
                 if result.is_err() && webhook_control::stopped(&receiver.store, &turn) {
                     break None;
                 }
@@ -750,8 +730,8 @@ impl Receiver {
         id: &str,
         mut input: Value,
         trust_operator: bool,
-        steering: Option<mpsc::Receiver<FollowUp>>,
-        shared_remote: std::result::Result<Mcp, String>,
+        hash: &str,
+        progress: &mut Option<tokio::sync::oneshot::Sender<Notice>>,
     ) -> Result<()> {
         if self.committed(id)? {
             return Ok(());
@@ -770,7 +750,6 @@ impl Receiver {
         if self.committed(id)? {
             return Ok(());
         }
-        crate::recovery::available(&thread)?;
         thread.check_writable()?;
         thread.core.set_trusted_events(trust_operator);
         if let Some(topic) = take_topic(
@@ -785,28 +764,39 @@ impl Receiver {
         let item = events::webhook_item(&self.source, &self.name, &input, trust_operator)
             .context("invalid webhook event")?;
         let started = chrono::Utc::now().timestamp();
-        // Shared with progress notices; enable_tools gates whether
-        // the model sees the remote catalog at all.
-        let mut remote = if self.enable_tools { shared_remote.map_err(anyhow::Error::msg)? } else { Mcp::empty() };
-        remote.set_guard(crate::recovery::Guard::ordinary(&thread));
+        // Open the catalog once and share it with progress notices;
+        // a second concurrent open collided with the turn (aborts).
+        // enable_tools gates whether the model sees it at all.
+        let progress_route = if progress.is_none() {
+            Progress::for_route(&self.source, &self.name, &self.filter, hash)
+        } else { None };
+        println!("webhook stage=mcp-open source={} receipt={hash}", self.source);
+        let shared = if self.enable_tools || progress_route.is_some() {
+            Mcp::open(self.provider.http.clone()).await?
+        } else {
+            Mcp::empty()
+        };
+        let mut remote = if self.enable_tools { shared.clone() } else { Mcp::empty() };
         remote.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
         // Same local tool set as interactive/background turns (run_js,
         // Code Mode exec, agents, extensions, QuickJS pipe when opted
         // in); enable_tools only gates the remote MCP inventory. Passing
         // raw Mcp here left webhook turns with no QuickJS at all.
         let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
+        execution.start_ordinary(&thread, id)?;
+        if let Some(progress_route) = progress_route {
+            let (done, terminal) = tokio::sync::oneshot::channel();
+            tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
+            *progress = Some(done);
+        }
         let (tx, mut rx) = mpsc::channel(16);
         let (staged, items) = {
             let mut tools =
                 crate::tools::Tools::new(&remote, &self.provider, &thread, &mut execution)?;
-            let run = async {
-                match steering {
-                    Some(steering) => thread.core.stage_event_with_steering(
-                        id, &model, &mut tools, item, steering, tx,
-                    ).await,
-                    None => thread.core.stage_event(id, &model, &mut tools, item, tx).await,
-                }
-            };
+            if self.controls_allowed(trust_operator) {
+                tools.set_follow_ups(|consumed| self.follow_ups(id, consumed));
+            }
+            let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
             let collect = async {
                 let mut items = Vec::new();
                 while let Some(evt) = rx.recv().await {
@@ -818,13 +808,17 @@ impl Receiver {
             };
             tokio::join!(run, collect)
         };
-        let staged = staged?;
+        let staged = match staged {
+            Err(error) if execution.ordinary_effects_started() => {
+                return Err(error.context(crate::recovery::UncertainWebhook));
+            }
+            result => result?,
+        };
         let completed = json!({
             "id":id,"items":items,"status":"completed",
             "webhookFollowUpReceipts": &staged.event_receipts,
             "startedAt":started,"completedAt":millis()/1000
         });
-        crate::recovery::available(&thread)?;
         ensure!(!webhook_control::stopped(&self.store, id), "webhook turn stopped");
         execution.before_commit(&thread)?;
         thread.commit(staged, &completed).await?;
@@ -835,6 +829,49 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_worker_stop_keeps_queued_follow_up_and_duplicate_cannot_stop_it() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let peer = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            let mut journal = Journal::open(store, id)?;
+            let scope = "irc-test";
+            let a = turn_id(scope, "a");
+            let b = turn_id(scope, "b");
+            let payload = json!({"scope":scope,"threadId":id.to_string(),"trust":true});
+            let bytes = serde_json::to_vec(&payload)?;
+            store.save_webhook_job(&a, &bytes)?;
+            store.save_webhook_job(&b, &bytes)?;
+            let mut owner = Entry {
+                admission_only: true,
+                turn_id: a.clone(),
+                revision: 0,
+                phase: Phase::Running,
+                lease_until: chrono::Utc::now().timestamp() + 60,
+                attempts: 0,
+            };
+            stop_active_delivery(&peer, id, scope, "idle-stop")?;
+            assert!(!webhook_control::stopped(store, &a));
+            assert!(!webhook_control::stopped(store, &b));
+            journal.write(owner.clone(), Some(b"{}"))?;
+            stop_active_delivery(&peer, id, scope, "idle-stop")?;
+            assert!(!webhook_control::stopped(store, &a));
+
+            stop_active_delivery(&peer, id, scope, "stop-1")?;
+            assert!(webhook_control::stopped(store, &a));
+            assert!(!webhook_control::stopped(store, &b));
+            assert!(store.read_webhook_job(&b)?.is_some());
+
+            owner.turn_id = b.clone();
+            journal.write(owner, Some(b"{}"))?;
+            stop_active_delivery(&peer, id, scope, "stop-1")?;
+            assert!(!webhook_control::stopped(store, &b));
+            assert!(store.read_webhook_job(&b)?.is_some());
+            Ok(())
+        })
+    }
 
     #[test]
     fn authentication_binds_id_timestamp_and_original_bytes() {

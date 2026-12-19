@@ -147,6 +147,11 @@ pub trait RemoteTools: Send {
         Ok(())
     }
 
+    /// The host may hand off pending events at a completed tool boundary.
+    fn take_follow_ups(&mut self, _consumed: &[String]) -> Result<Vec<(String, ResponseItem)>> {
+        Ok(Vec::new())
+    }
+
     /// Stop background work before committing a completed turn.
     fn finish(&mut self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
@@ -966,6 +971,13 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         let completed_tools = !answers.is_empty();
         self.progress.record(output, answers);
         let mut accepted_follow_up = false;
+        if completed_tools {
+            for (receipt, item) in self.tools.take_follow_ups(&self.progress.event_receipts())? {
+                ensure!(is_mcp_event(&item), "invalid steering MCP event");
+                self.progress.steer_event(receipt, item)?;
+                accepted_follow_up = true;
+            }
+        }
         // Keep calls and outputs paired. Admit messages only once this tool
         // batch completes, before asking the model what to do next.
         if completed_tools && let Some(queue) = &mut self.event_steering {

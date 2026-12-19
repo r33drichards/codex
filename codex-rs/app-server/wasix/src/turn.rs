@@ -122,6 +122,20 @@ pub async fn run(
             .await;
         }
     }
+    if !run.durable() {
+        let prepared = async {
+            crate::recovery::available(thread)?;
+            compact::before_turn(thread, model).await?;
+            run.start_ordinary(thread, &turn_id)
+        }.await;
+        if let Err(error) = prepared {
+            if let Trigger::Client { id, .. } = &trigger {
+                return send(ws, crate::error(id, -32000,
+                    "Could not claim thread. Check active turn or recovery status.")).await;
+            }
+            return Err(error);
+        }
+    }
     let fence = run.fence();
     let mut turn = json!({"id":turn_id,"items":[],"status":"inProgress","startedAt":started});
     let thread_id = &json!(thread.core.id);
@@ -148,9 +162,6 @@ pub async fn run(
         let running = async {
             if let Some(store) = &thread.store {
                 store.check_controls(thread.core.id, thread.revision)?;
-            }
-            if !run.durable() {
-                compact::before_turn(thread, model).await?;
             }
             thread
                 .core
@@ -265,6 +276,7 @@ pub(crate) async fn heartbeat(
     let started = chrono::Utc::now().timestamp();
     let mut run = Execution::new(thread.effort, started)?;
     compact::before_turn(thread, model).await?;
+    run.start_ordinary(thread, turn_id)?;
     background(
         thread,
         model,
