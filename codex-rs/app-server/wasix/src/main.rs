@@ -240,6 +240,7 @@ async fn serve_requests(
     let mut searches = management::Scans::new();
     let mut login = account::LoginFlow::default();
     let mut oauth = None;
+    let mut db_only = false;
     let mut remote = worker.as_ref().map(|w| w.updates.borrow().clone());
     let mut experimental = worker.as_ref().is_some_and(|w| w.experimental);
     let mut streams = events::Streams::default();
@@ -380,20 +381,43 @@ async fn serve_requests(
                 send(&mut ws, error(id, -32602, "Invalid notification opt-outs")).await?;
                 continue;
             }
+            let mut result = json!({"userAgent":"codex-mcp-wasix/0.1","codexHome":"/","platformFamily":"wasm","platformOs":"wasi"});
             match Mcp::open(provider.http.clone()).await {
                 Ok(m) => {
                     experimental = params["capabilities"]["experimentalApi"] == true;
                     remote = Some(m);
-                    send(&mut ws,json!({"id":id,"result":{"userAgent":"codex-mcp-wasix/0.1","codexHome":"/","platformFamily":"wasm","platformOs":"wasi"}})).await?;
+                    db_only = false;
                 }
-                Err(_) => {
-                    send(
-                        &mut ws,
-                        error(id, -32000, "MCP initialization or discovery failed"),
-                    )
-                    .await?
+                Err(e) => {
+                    let message = format!("MCP initialization or discovery failed: {e:#}");
+                    if storage.is_none() {
+                        send(&mut ws, error(id, -32000, &message)).await?;
+                        continue;
+                    }
+                    db_only = true;
+                    result["degraded"] = json!({"allowedMethods":["db/query"],"mcpError":message});
                 }
             }
+            send(&mut ws, json!({"id":id,"result":result})).await?;
+            continue;
+        }
+        // The authenticated connection authorizes raw reads (see db.rs).
+        // Never install a partial catalog. Allow initialize to retry discovery.
+        if method == "db/query" && (db_only || remote.is_some()) {
+            let Some(store) = storage else {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            };
+            let store = store.clone();
+            let p = params.clone();
+            let reply = match tokio::task::spawn_blocking(move || db::query(&store, &p)).await? {
+                Ok(reply) => reply,
+                Err(e) => {
+                    send(&mut ws, error(id, -32602, &format!("db/query: {e}"))).await?;
+                    continue;
+                }
+            };
+            send(&mut ws, json!({"id":id,"result":reply})).await?;
             continue;
         }
         let Some(m) = remote.as_mut() else {
@@ -700,24 +724,6 @@ async fn serve_requests(
             (method, params)
         };
         let reply = match method {
-            // Unrestricted raw read/query of the durable store. Auth is
-            // the connection itself: JWT subject-pinned WebSocket, or the
-            // in-guest pipe (equally trusted). See db.rs.
-            "db/query" => {
-                let Some(store) = storage else {
-                    send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
-                    continue;
-                };
-                let store = store.clone();
-                let p = params.clone();
-                match tokio::task::spawn_blocking(move || db::query(&store, &p)).await? {
-                    Ok(reply) => reply,
-                    Err(e) => {
-                        send(&mut ws, error(id, -32602, &format!("db/query: {e}"))).await?;
-                        continue;
-                    }
-                }
-            }
             "thread/unsubscribe" if worker.is_some() => {
                 for msg in streams.clear() {
                     send(&mut ws, msg).await?;

@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import test
+from websockets.sync.client import connect
 from test_resume import session
 
 LEGACY_ENV = ("MCP_URL", "MCP_TOKEN", "MCP_TOOLS")
@@ -65,6 +66,9 @@ class Multi(test.Mock):
             self.end_headers()
             return
         elif method == "tools/list":
+            if name == "right" and getattr(self.server, "outage", False):
+                self.send_error(503, "private upstream detail")
+                return
             page = body["params"].get("cursor")
             if page:
                 assert page == f"next-{name}"
@@ -212,6 +216,38 @@ def check_reload(server, env, servers):
             assert client.rpc("mcpServer/tool/call", call) == -32602
 
 
+def check_outage(server, env):
+    with TemporaryDirectory() as volume:
+        queue = Path(volume) / "codex-threads-v1" / "webhook-dead-letter-v1"
+        queue.mkdir(parents=True)
+        (queue / "pending").touch()
+        with test.host(server, volume, extra_env=env, remove_env=LEGACY_ENV) as url:
+            headers = {"Authorization": "Bearer " + test.TEST_TOKEN}
+            with connect(url, additional_headers=headers) as ws:
+                client = test.Session(ws)
+                query = {"op": "list", "path": queue.name}
+                assert client.rpc("db/query", query) == -32600
+                info = {"clientInfo": {"name": "watch", "version": "1"}}
+                server.outage = True
+                try:
+                    client.send("initialize", info)
+                    degraded = client.receive()["result"]["degraded"]
+                    assert degraded["allowedMethods"] == ["db/query"]
+                    message = degraded["mcpError"]
+                    assert "server right: tools/list: MCP HTTP error 503" in message
+                    assert "private upstream detail" not in message
+                    assert all(token not in message for token in BEARERS.values())
+                    assert client.rpc("thread/start", {}) == -32600
+                    client.send("db/query", query)
+                    entries = client.receive()["result"]["entries"]
+                    assert [e["path"] for e in entries] == [queue.name + "/pending"]
+                finally:
+                    server.outage = False
+                client.rpc("initialize", info, "InitializeResponse")
+                status = client.rpc("mcpServerStatus/list", {}, "ListMcpServerStatusResponse")
+                assert len(status["data"]) == 2
+
+
 def main():
     with test.fixture() as server:
         server.RequestHandlerClass = Multi
@@ -230,6 +266,7 @@ def main():
         with test.host(server, extra_env=env, remove_env=LEGACY_ENV) as url, session(url) as client:
             check(server, client)
         check_reload(server, env, servers)
+        check_outage(server, env)
         for env in ({}, {"MCP_SERVERS": "{}"}):
             with (
                 test.host(server, extra_env=env, remove_env=LEGACY_ENV) as url,

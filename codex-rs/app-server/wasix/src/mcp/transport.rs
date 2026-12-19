@@ -118,7 +118,9 @@ impl EventServer {
     }
 
     pub(super) async fn rpc(&mut self, id: u64, method: &str, params: V) -> Result<V> {
-        self.rpc_with_gate(id, method, params, None).await
+        self.rpc_with_gate(id, method, params, None)
+            .await
+            .with_context(|| method.to_owned())
     }
 
     pub(super) async fn respond_to_form(&self, message: &V, gate: Option<&Gate>) -> Result<()> {
@@ -154,7 +156,12 @@ impl EventServer {
         mut params: V,
         gate: Option<&Gate>,
     ) -> Result<V> {
-        let request = self.prepare(&mut params, method).await?;
+        // Discovery errors reach clients. Keep credentials, URLs and raw
+        // upstream error messages out of the reported chain.
+        let request = self
+            .prepare(&mut params, method)
+            .await
+            .map_err(|_| anyhow::anyhow!("MCP request preparation or authentication failed"))?;
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
         let notify = method.starts_with("notifications/");
         if !notify {
@@ -164,7 +171,8 @@ impl EventServer {
             .header("Accept", "application/json, text/event-stream")
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         ensure!(
             response.status().is_success(),
             "MCP HTTP error {}",
@@ -180,7 +188,15 @@ impl EventServer {
         if notify {
             return Ok(V::Null);
         }
-        let mut reply = read(response, id, self, gate).await?;
+        let mut reply = read(response, id, self, gate).await.map_err(|e| {
+            match e.downcast::<reqwest::Error>() {
+                Ok(e) => anyhow::Error::new(e.without_url()),
+                Err(e) => e,
+            }
+        })?;
+        if let Some(code) = reply["error"]["code"].as_i64() {
+            anyhow::bail!("MCP JSON-RPC error {code}");
+        }
         ensure!(
             reply["id"] == id && reply["jsonrpc"] == "2.0" && reply.get("error").is_none(),
             "MCP request failed"

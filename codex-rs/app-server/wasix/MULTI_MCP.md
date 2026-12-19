@@ -180,3 +180,15 @@ After installing or updating plugins, call `config/mcpServer/reload` on
 each existing socket to discover new registrations. Uninstalling,
 disabling or changing a plugin's MCP manifest immediately blocks new
 tool and resource calls through its old registrations.
+
+## Discovery outages
+
+A failed discovery never publishes a partial catalog: removing a server can
+change which tool a stored name addresses. With durable storage enabled,
+inspect `initialize.result.degraded` before starting work. If present, its
+`mcpError` identifies the failure (for example, `server right: tools/list:
+MCP HTTP error 503 Service Unavailable`) and `allowedMethods` contains only
+`db/query`. The authenticated client can list, read and search as usual.
+Treat a failed query as unknown, not an empty queue. Retry `initialize` on
+the same connection to restore full service after recovery. Without storage,
+initialization fails with -32000 and the diagnostic in `error.message`.
