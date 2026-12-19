@@ -1,4 +1,13 @@
-//! Request-bound webhook turns with no tools. The durable thread is the receipt.
+//! Webhook wake turns, acked early and run in the background.
+//!
+//! The producer is acked (204) as soon as the delivery is durably
+//! claimed and its payload persisted as a job; the turn itself runs in
+//! a background task. A synchronous ack forced every turn under the
+//! producer's delivery timeout: longer turns failed, redelivery
+//! restarted them from scratch, and repeated failures got the
+//! subscription auto-suspended, losing messages. The durable thread
+//! remains the receipt; the persisted job lets a sweep replay a turn
+//! whose worker died after the ack.
 use crate::{events, mcp::Mcp, millis, model::Provider, storage::Store, thread::Thread};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -21,7 +30,18 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 const MAX_BODY: usize = 32 * 1024;
+/// A claim whose heartbeat is older than this may be taken over by the
+/// sweep (the prior worker is presumed dead). Live workers touch their
+/// claim every `CLAIM_HEARTBEAT`, queued or running.
+const CLAIM_STALE_AFTER: u64 = 300;
+const CLAIM_HEARTBEAT: Duration = Duration::from_secs(60);
+/// Background turn budget. Generous: the ack no longer waits on it, and
+/// the thread's own budget/recovery machinery bounds real work.
+const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
+const TURN_ATTEMPTS: u32 = 3;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
 struct Receiver {
     store: Store,
     provider: Provider,
@@ -34,8 +54,8 @@ struct Receiver {
     enable_tools: bool,
     trust_operator: bool,
     operator_filter: Option<Map<String, Value>>,
-    key: hmac::Key,
-    active: Mutex<()>,
+    key: Arc<hmac::Key>,
+    active: Arc<Mutex<()>>,
 }
 
 fn field(value: &Value, limit: usize) -> Option<&str> {
@@ -83,18 +103,10 @@ fn receipt_hash(receipt: &str) -> String {
     digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A duplicate whose turn already committed is acked (204); a duplicate
-/// whose turn is merely in flight must NOT be acked — the producer would
-/// mark it sent, and if the in-flight turn then dies (e.g. Edge
-/// disconnect) the reply is lost silently. 503 makes the producer retry
-/// with backoff until the turn commits or the claim goes stale.
-fn duplicate_status(committed: bool) -> StatusCode {
-    if committed {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
-}
+/// Duplicates are always acked (204): committed, in flight, or queued,
+/// the durable claim plus persisted job make this receiver responsible
+/// for the turn. The old in-flight 503 made the producer redeliver
+/// long turns until it auto-suspended the subscription.
 
 fn turn_id(subscription: &str, receipt: &str) -> String {
     let mut hash = Sha256::new();
@@ -225,7 +237,7 @@ pub(crate) fn configure(
             "invalid webhook event name, source, or dedupe field"
         );
         receivers.push(Receiver {
-            key: hmac::Key::new(hmac::HMAC_SHA256, &decoded),
+            key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &decoded)),
             store: store.clone(),
             thread_id: ThreadId::from_string(&config.thread)?,
             name: config.name,
@@ -237,7 +249,18 @@ pub(crate) fn configure(
             operator_filter: config.operator_filter,
             hooks: hooks.clone(),
             provider: provider.clone(),
-            active: Mutex::new(()),
+            active: Arc::new(Mutex::new(())),
+        });
+    }
+    // Replay sweep: a job acked by a worker that then died (redeploy,
+    // scale-down, crash) is picked up here once its claim goes stale.
+    for receiver in &receivers {
+        let receiver = receiver.clone();
+        tokio::spawn(async move {
+            loop {
+                receiver.sweep().await;
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+            }
         });
     }
     let receivers = Arc::new(receivers);
@@ -315,15 +338,14 @@ impl Receiver {
         };
         // The signature does not cover a subscription header, so it must not
         // affect the receipt key or permit replays under a different ID.
-        let scope = json!([self.source, self.name, self.filter]).to_string();
+        let scope = self.scope();
         if field(&event["timestamp"], 64).is_none() {
             return Some(StatusCode::BAD_REQUEST.into_response());
         }
         // Only operator configuration sets routing, tool selection and privileges.
         let turn = turn_id(&scope, receipt);
         let hash = receipt_hash(receipt);
-        // Committed duplicate: the durable thread already holds this turn,
-        // so acking is safe — the reply is not at risk.
+        // Committed duplicate: the durable thread already holds this turn.
         match self.committed(&turn) {
             Ok(true) => {
                 println!(
@@ -335,55 +357,143 @@ impl Receiver {
             Ok(false) => {}
             Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
         }
-        // Claim durably before sampling: producer retries and concurrent
+        // Claim durably before acking: producer retries and concurrent
         // Edge replicas must not run a second turn (whose tool side
-        // effects would precede the commit race). But an in-flight
-        // duplicate gets 503, not 204: acking it would let the producer
-        // mark the event sent while this turn can still die uncommitted.
-        match self.store.claim_webhook(&turn, millis() / 1000, 120) {
+        // effects would precede the commit race). A duplicate that loses
+        // the claim is still acked — the claim owner (or, if it dies,
+        // the sweep) is responsible for the persisted job.
+        match self
+            .store
+            .claim_webhook(&turn, millis() / 1000, CLAIM_STALE_AFTER)
+        {
             Ok(true) => {}
             Ok(false) => {
-                // Recheck: the competing turn may have committed between
-                // the pre-check and the claim.
-                let committed = self.committed(&turn).unwrap_or(false);
-                if committed {
-                    println!(
-                        "webhook duplicate-committed source={} receipt={hash}",
-                        self.source
-                    );
-                } else {
-                    println!("webhook inflight-503 source={} receipt={hash}", self.source);
-                }
-                return Some(duplicate_status(committed).into_response());
+                println!(
+                    "webhook duplicate-acked source={} receipt={hash}",
+                    self.source
+                );
+                return Some(StatusCode::NO_CONTENT.into_response());
             }
             Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
         }
-        let Ok(_active) = self.active.try_lock() else {
+        // Persist the job before the ack: after 204 the producer will
+        // not redeliver, so the payload must survive this instance.
+        let job = json!({
+            "scope": scope,
+            "trust": trust,
+            "event": event,
+        });
+        if self
+            .store
+            .save_webhook_job(&turn, job.to_string().as_bytes())
+            .is_err()
+        {
             self.store.release_webhook_claim(&turn);
-            println!("webhook inflight-503 source={} receipt={hash}", self.source);
+            println!(
+                "webhook job-save-failed source={} receipt={hash}",
+                self.source
+            );
             return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
-        };
-        println!("webhook accepted source={} receipt={hash}", self.source);
-        Some(
-            match tokio::time::timeout(Duration::from_secs(55), self.run(&turn, event, trust)).await
+        }
+        println!("webhook acked source={} receipt={hash}", self.source);
+        self.spawn_turn(turn, event, trust, hash);
+        Some(StatusCode::NO_CONTENT.into_response())
+    }
+
+    fn scope(&self) -> String {
+        json!([self.source, self.name, self.filter]).to_string()
+    }
+
+    /// Run one claimed job in the background, serialized per receiver
+    /// (turns share one durable thread). Retries transient failures
+    /// with backoff; the claim heartbeat keeps the sweep from taking
+    /// over a live worker. Final failure deletes the job and releases
+    /// the claim — the producer was already acked, so this is logged
+    /// loudly rather than retried forever.
+    fn spawn_turn(&self, turn: String, event: Value, trust: bool, hash: String) {
+        let receiver = self.clone();
+        tokio::spawn(async move {
+            let heartbeat = {
+                let store = receiver.store.clone();
+                let turn = turn.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(CLAIM_HEARTBEAT).await;
+                        store.touch_webhook_claim(&turn, millis() / 1000);
+                    }
+                })
+            };
+            let _active = receiver.active.lock().await;
+            let mut attempt = 0;
+            let outcome = loop {
+                attempt += 1;
+                match tokio::time::timeout(TURN_TIMEOUT, receiver.run(&turn, event.clone(), trust))
+                    .await
+                {
+                    Ok(Ok(())) => break Ok(()),
+                    Ok(Err(error)) if attempt < TURN_ATTEMPTS => {
+                        println!(
+                            "webhook turn-retry source={} receipt={hash} attempt={attempt} error={error:#}",
+                            receiver.source
+                        );
+                    }
+                    Ok(Err(error)) => break Err(format!("{error:#}")),
+                    Err(_) if attempt < TURN_ATTEMPTS => {
+                        println!(
+                            "webhook turn-retry source={} receipt={hash} attempt={attempt} error=timeout",
+                            receiver.source
+                        );
+                    }
+                    Err(_) => break Err("turn timed out".to_string()),
+                }
+                tokio::time::sleep(Duration::from_secs(30 * attempt as u64)).await;
+            };
+            heartbeat.abort();
+            receiver.store.delete_webhook_job(&turn);
+            receiver.store.release_webhook_claim(&turn);
+            match outcome {
+                Ok(()) => println!(
+                    "webhook turn-completed source={} receipt={hash}",
+                    receiver.source
+                ),
+                Err(error) => println!(
+                    "webhook turn-failed source={} receipt={hash} error={error}",
+                    receiver.source
+                ),
+            }
+        });
+    }
+
+    /// Replay persisted jobs for this source whose claim has gone stale
+    /// (worker died after acking) or was never claimed. Jobs belonging
+    /// to another source, already committed, or actively claimed are
+    /// left alone; the claim arbitrates between replicas and sweeps.
+    async fn sweep(&self) {
+        for (turn, bytes) in self.store.webhook_jobs() {
+            let Ok(job) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if job["scope"] != self.scope().as_str() {
+                continue;
+            }
+            if self.committed(&turn).unwrap_or(false) {
+                self.store.delete_webhook_job(&turn);
+                continue;
+            }
+            match self
+                .store
+                .claim_webhook(&turn, millis() / 1000, CLAIM_STALE_AFTER)
             {
-                Ok(Ok(())) => {
-                    println!(
-                        "webhook turn-completed source={} receipt={hash}",
-                        self.source
-                    );
-                    StatusCode::NO_CONTENT.into_response()
+                Ok(true) => {
+                    let trust = job["trust"] == true;
+                    let hash = receipt_hash(&turn);
+                    println!("webhook sweep-replay source={} receipt={hash}", self.source);
+                    self.spawn_turn(turn, job["event"].clone(), trust, hash);
                 }
-                _ => {
-                    // Failed or interrupted: release so a retry can run. On
-                    // timeout the dropped future may still hold the claim in
-                    // another replica; staleness bounds that.
-                    self.store.release_webhook_claim(&turn);
-                    println!("webhook turn-failed source={} receipt={hash}", self.source);
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                }
-            },
-        )
+                Ok(false) => {}
+                Err(_) => {}
+            }
+        }
     }
 
     fn committed(&self, turn: &str) -> Result<bool> {
@@ -488,9 +598,16 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_acks_only_when_committed() {
-        assert_eq!(duplicate_status(true), StatusCode::NO_CONTENT);
-        assert_eq!(duplicate_status(false), StatusCode::SERVICE_UNAVAILABLE);
+    fn job_scope_round_trips_for_sweep_matching() {
+        // The sweep matches persisted jobs to a receiver by scope string;
+        // it must be stable for identical source/name/filter.
+        let a = json!(["irc", "message.created", {"channel_id": "x"}]).to_string();
+        let b = json!(["irc", "message.created", {"channel_id": "x"}]).to_string();
+        assert_eq!(a, b);
+        let job = json!({"scope": a, "trust": true, "event": {"name": "message.created"}});
+        let parsed: Value = serde_json::from_slice(job.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed["scope"], a.as_str());
+        assert_eq!(parsed["trust"], true);
     }
 
     #[test]

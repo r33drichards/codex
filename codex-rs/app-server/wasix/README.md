@@ -338,14 +338,22 @@ The WASIX app can receive a signed Standard Webhooks POST at `/mcp-events/webhoo
 - `CODEX_EVENTS_WEBHOOK_ENABLE_TOOLS=1` opts signed webhook turns into the same model-visible MCP inventory and per-server tool allowlists as interactive remote MCP tooling. By default webhook turns have no tools. The route does not add reply transport, Code Mode, shell, extensions, or collaboration tools. Configure a dedicated deployment with narrowly scoped tools before enabling this for external events.
 
 The payload enters the model as an MCP event with the configured trust
-level. Webhook turns inherit the thread's reasoning effort. A pending
-[Persistent turn](PERSISTENT.md) keeps its claim on the thread, so a new
-webhook delivery receives HTTP 503 and can be retried later.
+level. Webhook turns inherit the thread's reasoning effort.
 
-The endpoint acknowledges a delivery after a durable turn commit or when
-that receipt already exists. A durable claim prevents concurrent replicas
-from starting the same delivery twice. Failed attempts release the claim.
-Another worker may take over a claim older than 120 seconds. For busy,
-interrupted or failed requests, retry with the same stable IDs and a fresh
-signature. Use a dedicated thread without concurrent interactive clients or
-schedules. The webhook producer is responsible for retries.
+The endpoint acknowledges a delivery early: HTTP 204 as soon as the
+delivery is durably claimed and its payload persisted as a job, before
+the turn runs. The turn then runs in the background, serialized per
+source, with retries on transient failure. This keeps long turns from
+exceeding the producer's delivery timeout — under a synchronous ack,
+redelivery restarted long turns from scratch and repeated failures got
+subscriptions auto-suspended. Duplicates (committed, in flight, or
+queued) are acked the same way; the durable claim prevents concurrent
+replicas from starting the same delivery twice, and the committed turn
+remains the final receipt. A live worker heartbeats its claim; a sweep
+replays persisted jobs whose claim heartbeat is older than 300 seconds
+(the acking worker died). A turn that still fails after its retries is
+logged and dropped — the producer was already acked, so it will not
+redeliver. HTTP 503 means the delivery was not accepted (claim or job
+persistence failed) and the producer should retry with the same stable
+IDs and a fresh signature. Use a dedicated thread without concurrent
+interactive clients or schedules.

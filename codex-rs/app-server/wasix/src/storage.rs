@@ -443,6 +443,63 @@ impl Store {
         let _ = fs::remove_dir_all(self.root.join("webhook-claims-v1").join(turn_id));
     }
 
+    /// Refresh a claim's timestamp while its background turn is queued or
+    /// running, so the stale-takeover window only fires for dead workers.
+    pub(crate) fn touch_webhook_claim(&self, turn_id: &str, now: u64) {
+        let path = self
+            .root
+            .join("webhook-claims-v1")
+            .join(turn_id)
+            .join("record");
+        if let Ok(mut file) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.write_all(&now.to_be_bytes());
+            let _ = file.sync_all();
+        }
+    }
+
+    /// Persist an accepted webhook job before acking the producer. The
+    /// ack is early (the turn runs in the background), so the payload
+    /// must survive the instance for a later sweep to replay it.
+    pub(crate) fn save_webhook_job(&self, turn_id: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            !turn_id.is_empty()
+                && turn_id.len() <= 128
+                && turn_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && bytes.len() <= 64 * 1024,
+            "invalid webhook job"
+        );
+        let root = self.root.join("webhook-jobs-v1");
+        fs::create_dir_all(&root)?;
+        // Already persisted (retry after a crash between save and ack).
+        if root.join(turn_id).exists() {
+            return Ok(());
+        }
+        self.publish(&root.join(turn_id), bytes)
+    }
+
+    pub(crate) fn delete_webhook_job(&self, turn_id: &str) {
+        let _ = fs::remove_dir_all(self.root.join("webhook-jobs-v1").join(turn_id));
+    }
+
+    /// All persisted webhook jobs as (turn_id, payload bytes). Unreadable
+    /// entries are skipped; the claim arbitrates who may run each job.
+    pub(crate) fn webhook_jobs(&self) -> Vec<(String, Vec<u8>)> {
+        let root = self.root.join("webhook-jobs-v1");
+        let Ok(entries) = fs::read_dir(&root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let bytes = read_record(&entry.path(), 64 * 1024).ok()?;
+                Some((name, bytes))
+            })
+            .collect()
+    }
+
     pub(crate) fn heartbeat_root(&self) -> PathBuf {
         self.root.join("heartbeats-v1")
     }
