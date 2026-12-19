@@ -14,6 +14,7 @@ pub(crate) enum Notice {
     Completed,
     Failed,
     Stopped,
+    Blocked,
 }
 
 impl Notice {
@@ -24,6 +25,10 @@ impl Notice {
             Self::Completed => "finished",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Blocked => {
+                "blocked: an earlier turn needs recovery cancel; \
+                 this message was dead-lettered, resend after fixing"
+            }
         }
     }
 }
@@ -116,6 +121,13 @@ impl Progress {
         }
     }
 
+    /// One terminal notice without the `Started` notice, for a turn
+    /// that never started (e.g. admission found an earlier turn
+    /// Blocked). Best-effort like every notice here.
+    pub(crate) async fn run_once(mut self, mut mcp: Mcp, notice: Notice) {
+        self.emit(&mut mcp, notice).await;
+    }
+
     async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
         let Some(server) = mcp.unique_server_for_tool(TOOL) else {
             return;
@@ -171,6 +183,20 @@ mod tests {
         assert_eq!(
             progress.arguments(Notice::Completed, now + WORKING_INTERVAL),
             Some(json!({"buffer":"irc.test.#dev","arguments":"[Codex abc] finished"}))
+        );
+    }
+
+    #[test]
+    fn blocked_notice_names_recovery_cancel_and_dead_letter() {
+        let mut progress = Progress::new("irc.test.#dev".into(), "abc").unwrap();
+        assert_eq!(
+            progress.arguments(Notice::Blocked, Instant::now()),
+            Some(json!({
+                "buffer": "irc.test.#dev",
+                "arguments": "[Codex abc] blocked: an earlier turn needs \
+                              recovery cancel; this message was \
+                              dead-lettered, resend after fixing",
+            }))
         );
     }
 
