@@ -675,6 +675,12 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
     );
     // Unsolicited MCP events are intentionally unpaired tool outputs. Never
     // permit an orphaned output from an ordinary tool invocation here.
+    let event_turn = matches!(
+        items.first(),
+        Some(ResponseItem::FunctionCallOutput {
+            call_id: None, namespace: Some(ns), name: Some(name), ..
+        }) if ns == "mcp" && name == "event"
+    );
     match items.first() {
         Some(ResponseItem::Message { role, .. }) if role == "user" => {}
         Some(ResponseItem::FunctionCallOutput {
@@ -698,6 +704,12 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
         match item {
             ResponseItem::Message { role, .. } if role == "assistant" => assistant = true,
             ResponseItem::Message { role, .. } if role == "user" => assistant = false,
+            ResponseItem::FunctionCallOutput {
+                call_id: None,
+                namespace: Some(ns),
+                name: Some(name),
+                ..
+            } if event_turn && ns == "mcp" && name == "event" => assistant = false,
             ResponseItem::Reasoning { .. } => {}
             ResponseItem::FunctionCall { call_id, .. } => {
                 ensure!(
@@ -827,6 +839,23 @@ pub(crate) mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn only_event_turns_can_commit_mid_turn_events() -> Result<()> {
+        let item = ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: None,
+            namespace: Some("mcp".into()),
+            name: Some("event".into()),
+            output: codex_protocol::models::FunctionCallOutputPayload::from_text("event".into()),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let mut items = messages()?;
+        items.insert(1, item.clone());
+        assert!(validate((0, 0), &items, &completed(1)).is_err());
+        items[0] = item;
+        validate((0, 0), &items, &completed(1))
     }
 
     #[test]
