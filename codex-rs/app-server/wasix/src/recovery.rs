@@ -653,21 +653,27 @@ mod tests {
             let ordinary = Guard::Ordinary(store.clone(), id, 0);
             ordinary.check()?;
             let mut journal = Journal::open(store, id)?;
-            journal.write(entry(Phase::Tools), Some(b"checkpoint"))?;
+            // Guard checks use the real clock; reconcile below uses a
+            // future `now` to simulate lease expiry deterministically.
+            let mut active = entry(Phase::Tools);
+            active.lease_until = Utc::now().timestamp() + LEASE_SECS;
+            journal.write(active, Some(b"checkpoint"))?;
             let old = Fence(Arc::new(Mutex::new(journal)));
             let nested = Guard::Persistent(old.clone());
             nested.check()?;
             assert!(ordinary.check().is_err());
             let mut peer = Journal::open(store, id)?;
-            reconcile(&mut peer, store, id, 100)?;
+            reconcile(&mut peer, store, id, Utc::now().timestamp() + 1000)?;
             assert!(nested.check().is_err());
             assert!(old.update(Some(Phase::Tools), None).is_err());
             peer.clear()?;
             ordinary.check()?;
-            peer.write(entry(Phase::Running), Some(b"new turn"))?;
+            let mut running = entry(Phase::Running);
+            running.lease_until = Utc::now().timestamp() + LEASE_SECS;
+            peer.write(running, Some(b"new turn"))?;
             store.append(id, 0, &messages()?, &completed(2))?;
             assert_eq!(
-                reconcile(&mut peer, store, id, 100)?.unwrap().phase,
+                reconcile(&mut peer, store, id, Utc::now().timestamp() + 1000)?.unwrap().phase,
                 Phase::Blocked
             );
             peer.clear()?;
