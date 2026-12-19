@@ -470,6 +470,7 @@ pub struct CodexThread {
 /// or interrupted candidate cannot change the context of the next request.
 pub struct StagedTurn {
     pub public_input: Option<Vec<Value>>,
+    pub event_receipts: Vec<String>,
     history: Vec<ResponseItem>,
     payload: HookPayload,
     pub hooks: Hooks,
@@ -577,7 +578,7 @@ impl CodexThread {
         model: &ModelClient,
         tools: &mut impl RemoteTools,
         item: ResponseItem,
-        steering: mpsc::Receiver<ResponseItem>,
+        steering: mpsc::Receiver<(String, ResponseItem)>,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
         self.stage_event_inner(turn_id, model, tools, item, Some(steering), events)
@@ -590,7 +591,7 @@ impl CodexThread {
         model: &ModelClient,
         tools: &mut impl RemoteTools,
         item: ResponseItem,
-        event_steering: Option<mpsc::Receiver<ResponseItem>>,
+        event_steering: Option<mpsc::Receiver<(String, ResponseItem)>>,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
         ensure!(is_mcp_event(&item), "invalid MCP event");
@@ -634,7 +635,7 @@ impl CodexThread {
         public_input: Option<Vec<Value>>,
         events: mpsc::Sender<TurnEvent>,
         steering: Option<mpsc::Receiver<TurnInput>>,
-        event_steering: Option<mpsc::Receiver<ResponseItem>>,
+        event_steering: Option<mpsc::Receiver<(String, ResponseItem)>>,
     ) -> Result<StagedTurn> {
         let session = self.hooks.lifecycle.session(self.id, &model.model);
         if matches!(item, ResponseItem::Message { .. }) {
@@ -691,9 +692,11 @@ impl CodexThread {
         turn.tools.finish().await?;
         ensure!(!aborted.is_cancelled(), "nested execution stopped");
         session.stop(turn_id, &answer).await?;
+        let event_receipts = turn.progress.event_receipts();
         turn.progress.append_to(&mut turn.history);
         Ok(StagedTurn {
             public_input,
+            event_receipts,
             history: turn.history,
             payload: after_agent_payload(self.id, turn_id, turn.input, answer),
             hooks: self.hooks.clone(),
@@ -727,7 +730,7 @@ struct RemoteTurn<'a, T> {
     events: mpsc::Sender<TurnEvent>,
     progress: TurnProgress,
     steering: Option<mpsc::Receiver<TurnInput>>,
-    event_steering: Option<mpsc::Receiver<ResponseItem>>,
+    event_steering: Option<mpsc::Receiver<(String, ResponseItem)>>,
     input: Vec<String>,
     answer: Option<String>,
     operator_instructions: Option<String>,
@@ -918,16 +921,6 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
                 )?;
             }
         }
-        if let Some(queue) = &mut self.event_steering {
-            while let Ok(item) = queue.try_recv() {
-                ensure!(is_mcp_event(&item), "invalid steering MCP event");
-                if self.progress.requests == 0 {
-                    self.history.push(item);
-                } else {
-                    self.progress.steer(item)?;
-                }
-            }
-        }
         self.progress
             .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
             .await?;
@@ -960,11 +953,22 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         for item in calls {
             answers.push(self.dispatch(item).await?);
         }
+        let completed_tools = !answers.is_empty();
         self.progress.record(output, answers);
+        let mut accepted_follow_up = false;
+        // Keep calls and outputs paired. Admit messages only once this tool
+        // batch completes, before asking the model what to do next.
+        if completed_tools && let Some(queue) = &mut self.event_steering {
+            while let Ok((receipt, item)) = queue.try_recv() {
+                ensure!(is_mcp_event(&item), "invalid steering MCP event");
+                self.progress.steer_event(receipt, item)?;
+                accepted_follow_up = true;
+            }
+        }
         Ok(Step::Sampled(
             SamplingRequestResult {
                 lineage: None,
-                needs_follow_up: state.needs_follow_up,
+                needs_follow_up: state.needs_follow_up || accepted_follow_up,
                 worker_self_stop: false,
                 mailbox_preempted: false,
                 last_agent_message: state.last_agent_message,
@@ -995,24 +999,12 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             // No await between the empty check and closing admission.
             steering.close();
         }
-        if let Some(steering) = &mut self.event_steering
-            && !close_steering_if_empty(steering)
-        {
-            return Ok(ControlFlow::Continue(()));
+        if let Some(steering) = &mut self.event_steering {
+            steering.close();
         }
         queue.closed = true;
         Ok(ControlFlow::Break(self.answer.take()))
     }
-}
-
-// Use direct try_send for admission; any send winning the race with close
-// must still be consumed by the next model step.
-fn close_steering_if_empty<T>(queue: &mut mpsc::Receiver<T>) -> bool {
-    if !queue.is_empty() {
-        return false;
-    }
-    queue.close();
-    queue.is_empty()
 }
 
 #[cfg(test)]
@@ -1022,19 +1014,6 @@ mod tests {
     use std::time::Duration;
 
     const WHEN: &str = "2026-09-23T00:00:00Z";
-
-    #[test]
-    fn event_steering_drains_before_closing_admission() -> Result<()> {
-        let (tx, mut rx) = mpsc::channel(2);
-        assert!(tx.try_send(1).is_ok());
-        assert!(!close_steering_if_empty(&mut rx));
-        assert!(tx.try_send(2).is_ok());
-        assert_eq!(rx.try_recv()?, 1);
-        assert_eq!(rx.try_recv()?, 2);
-        assert!(close_steering_if_empty(&mut rx));
-        assert!(matches!(tx.try_send(3), Err(mpsc::error::TrySendError::Closed(3))));
-        Ok(())
-    }
 
     #[test]
     fn event_steering_rejects_user_input() -> Result<()> {

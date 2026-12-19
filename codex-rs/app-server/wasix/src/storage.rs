@@ -203,6 +203,9 @@ impl Store {
             } else {
                 ensure!(!snapshot.archived, "archived thread");
                 snapshot.receipts.push(delta.turn["id"].clone());
+                if let Some(receipts) = delta.turn["webhookFollowUpReceipts"].as_array() {
+                    snapshot.receipts.extend(receipts.iter().filter(|id| id.is_string()).cloned());
+                }
                 snapshot.retained.push((revision, progress.1));
                 live.push(delta);
             }
@@ -804,6 +807,20 @@ pub(crate) mod tests {
             Ok(())
         }
         clean(&dir).context("test volume cleanup")
+    }
+
+    #[test]
+    fn follow_up_receipt_is_committed_with_the_parent_turn() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut turn = completed(1);
+            turn["webhookFollowUpReceipts"] = json!(["follow-up"]);
+            assert!(store.load(id)?.receipts.is_empty());
+            store.append(id, 0, &messages()?, &turn)?;
+            let reopened = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            assert_eq!(reopened.load(id)?.receipts, vec![turn["id"].clone(), json!("follow-up")]);
+            Ok(())
+        })
     }
 
     #[test]

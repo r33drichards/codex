@@ -9,7 +9,7 @@
 //! remains the receipt; the persisted job lets a sweep replay a turn
 //! whose worker died after the ack.
 use crate::{events, mcp::Mcp, millis, model::Provider, storage::Store, thread::Thread};
-use crate::webhook_control::{self, Command};
+use crate::webhook_control;
 use crate::webhook_progress::{Notice, Progress};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -27,7 +27,7 @@ use codex_protocol::ThreadId;
 use ring::hmac;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, sync::Arc, time::Duration};
+use std::{env, sync::{Arc, Mutex as SyncMutex}, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -55,6 +55,23 @@ struct Receiver {
     operator_filter: Option<Map<String, Value>>,
     key: Arc<hmac::Key>,
     active: Arc<Mutex<()>>,
+    live: Arc<SyncMutex<Option<LiveTurn>>>,
+}
+
+type FollowUp = (String, codex_protocol::models::ResponseItem);
+
+struct LiveTurn {
+    id: String,
+    follow_ups: Option<mpsc::Sender<FollowUp>>,
+}
+
+// Declared after the execution lock so it clears before the next turn starts.
+struct LiveGuard<'a>(&'a SyncMutex<Option<LiveTurn>>);
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().expect("live turn mutex") = None;
+    }
 }
 
 fn field(value: &Value, limit: usize) -> Option<&str> {
@@ -249,6 +266,7 @@ pub(crate) fn configure(
             hooks: hooks.clone(),
             provider: provider.clone(),
             active: Arc::new(Mutex::new(())),
+            live: Arc::new(SyncMutex::new(None)),
         });
     }
     // Replay sweep: a job acked by a worker that then died (redeploy,
@@ -345,9 +363,11 @@ impl Receiver {
         let turn = turn_id(&scope, receipt);
         let hash = receipt_hash(receipt);
         if self.controls_allowed(trust)
-            && let Some(command) = data.get("text").and_then(Value::as_str).and_then(webhook_control::command)
+            && data.get("text").and_then(Value::as_str).is_some_and(webhook_control::is_stop)
         {
-            let status = match self.submit_control(&scope, &turn, &event, command) {
+            let target = self.live.lock().expect("live turn mutex")
+                .as_ref().map(|live| live.id.clone());
+            let status = match webhook_control::stop_delivery(&self.store, &turn, target.as_deref()) {
                 Ok(()) => StatusCode::NO_CONTENT,
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -408,6 +428,16 @@ impl Receiver {
             return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
         println!("webhook acked source={} receipt={hash}", self.source);
+        if self.controls_allowed(trust)
+            && let Some(item) = events::webhook_item(&self.source, &self.name, &event, true)
+            && let Some(sender) = self.live.lock().expect("live turn mutex")
+                .as_ref().and_then(|live| live.follow_ups.clone())
+        {
+            // Leave B's independent job intact until A's commit includes B's
+            // receipt. No tool, a closed/full mailbox, or an aborted A all
+            // leave B eligible to run normally.
+            let _ = sender.try_send((turn.clone(), item));
+        }
         self.spawn_turn(turn, event, trust, hash);
         Some(StatusCode::NO_CONTENT.into_response())
     }
@@ -421,67 +451,12 @@ impl Receiver {
             && Progress::for_route(&self.source, &self.name, &self.filter, "000000000000").is_some()
     }
 
-    fn submit_control(
-        &self,
-        scope: &str,
-        delivery: &str,
-        event: &Value,
-        command: Command<'_>,
-    ) -> Result<()> {
-        let receipt = match command {
-            Command::Steer { receipt, .. } | Command::Stop { receipt } => receipt,
-        };
-        let thread_id = self.thread_id.to_string();
-        let mut targets = self.store.webhook_jobs().into_iter().filter_map(|(id, bytes)| {
-            if receipt_hash(&id) != receipt {
-                return None;
-            }
-            let job: Value = serde_json::from_slice(&bytes).ok()?;
-            (job["scope"] == scope && job["threadId"] == thread_id.as_str() && job["trust"] == true)
-                .then_some(id)
-        });
-        let Some(target) = targets.next() else {
-            // Controls are only valid for an outstanding receipt. Do not turn a
-            // late control into a brand-new turn or retry it via the producer.
-            return Ok(());
-        };
-        if targets.next().is_some() || self.committed(&target)? {
-            return Ok(());
-        }
-        match command {
-            Command::Stop { .. } => webhook_control::stop(&self.store, &target),
-            Command::Steer { text, .. } => {
-                if !webhook_control::stopped(&self.store, &target) {
-                    let mut event = event.clone();
-                    event["data"]["text"] = json!(text);
-                    webhook_control::steer(&self.store, &target, delivery, &event)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn forward_controls(
-        &self,
-        turn: &str,
-        steering: &mpsc::Sender<codex_protocol::models::ResponseItem>,
-    ) {
-        let mut forwarded = std::collections::HashSet::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
+    async fn wait_for_stop(&self, turn: &str) {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
             if webhook_control::stopped(&self.store, turn) {
                 return;
-            }
-            for (receipt, event) in webhook_control::pending(&self.store, turn) {
-                if forwarded.contains(&receipt) {
-                    continue;
-                }
-                if let Some(item) = events::webhook_item(&self.source, &self.name, &event, true)
-                    && steering.try_send(item).is_ok()
-                {
-                    forwarded.insert(receipt);
-                }
             }
         }
     }
@@ -520,6 +495,22 @@ impl Receiver {
                 })
             };
             let _active = receiver.active.lock().await;
+            if receiver.committed(&turn).unwrap_or(false) {
+                heartbeat.abort();
+                receiver.store.delete_webhook_job(&turn);
+                receiver.store.release_webhook_claim(&turn);
+                return;
+            }
+            let controls = receiver.controls_allowed(trust);
+            let _live_guard = if controls {
+                *receiver.live.lock().expect("live turn mutex") = Some(LiveTurn {
+                    id: turn.clone(),
+                    follow_ups: None,
+                });
+                Some(LiveGuard(&receiver.live))
+            } else {
+                None
+            };
             let progress = Progress::for_route(
                 &receiver.source,
                 &receiver.name,
@@ -535,15 +526,18 @@ impl Receiver {
             let outcome = loop {
                 attempt += 1;
                 // The delivery was already acknowledged; do not impose a turn deadline here.
-                let result = if receiver.controls_allowed(trust) {
+                let result = if controls {
                     if webhook_control::stopped(&receiver.store, &turn) {
                         break None;
                     }
                     let (tx, rx) = mpsc::channel(8);
+                    if let Some(live) = receiver.live.lock().expect("live turn mutex").as_mut() {
+                        live.follow_ups = Some(tx);
+                    }
                     tokio::select! {
                         biased;
                         result = receiver.run(&turn, event.clone(), trust, Some(rx)) => result,
-                        () = receiver.forward_controls(&turn, &tx) => break None,
+                        () = receiver.wait_for_stop(&turn) => break None,
                     }
                 } else {
                     receiver.run(&turn, event.clone(), trust, None).await
@@ -561,12 +555,19 @@ impl Receiver {
                     }
                     Err(error) => break Some(Err(format!("{error:#}"))),
                 }
-                tokio::time::sleep(Duration::from_secs(30 * attempt as u64)).await;
+                let backoff = tokio::time::sleep(Duration::from_secs(30 * attempt as u64));
+                if controls {
+                    tokio::select! {
+                        () = backoff => {},
+                        () = receiver.wait_for_stop(&turn) => break None,
+                    }
+                } else {
+                    backoff.await;
+                }
             };
             heartbeat.abort();
             receiver.store.delete_webhook_job(&turn);
             receiver.store.release_webhook_claim(&turn);
-            webhook_control::cleanup_steering(&receiver.store, &turn);
             let outcome = if outcome.is_none() && receiver.committed(&turn).unwrap_or(false) {
                 Some(Ok(()))
             } else {
@@ -645,7 +646,7 @@ impl Receiver {
         id: &str,
         input: Value,
         trust_operator: bool,
-        steering: Option<mpsc::Receiver<codex_protocol::models::ResponseItem>>,
+        steering: Option<mpsc::Receiver<FollowUp>>,
     ) -> Result<()> {
         if self.committed(id)? {
             return Ok(());
@@ -705,14 +706,16 @@ impl Receiver {
             };
             tokio::join!(run, collect)
         };
+        let staged = staged?;
         let completed = json!({
             "id":id,"items":items,"status":"completed",
+            "webhookFollowUpReceipts": &staged.event_receipts,
             "startedAt":started,"completedAt":millis()/1000
         });
         crate::recovery::available(&thread)?;
         ensure!(!webhook_control::stopped(&self.store, id), "webhook turn stopped");
         execution.before_commit(&thread)?;
-        thread.commit(staged?, &completed).await?;
+        thread.commit(staged, &completed).await?;
         execution.finish()
     }
 }

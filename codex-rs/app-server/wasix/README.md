@@ -345,13 +345,14 @@ event. Unpinned routes, private buffers, and ambiguous senders are skipped.
 Notices are best-effort: start, periodic working, completion, or failure, plus
 a short receipt. Model output, reasoning, and tool data are not included.
 
-Trusted WeeChat senders matched by the existing `operatorFilter` can send
-`!steer RECEIPT more context` or `!stop RECEIPT`, using the receipt shown in
-progress. Controls are saved to shared storage, affect only that outstanding
-turn, and need no feature flag. Steering enters at the next model boundary;
-a late control never starts a new turn. Stop cannot undo tool effects already
-sent. Normal messages still start or queue their own turns. The bridge must
-subscribe to messages that include these controls.
+For trusted WeeChat senders matched by the existing `operatorFilter`, a plain
+follow-up on the same worker joins the active turn after the next completed
+tool batch. No command or flag is needed. The follow-up remains a durable job
+until the current turn commits its receipt. If the turn finishes without a
+tool, fails, or cannot take the follow-up, it runs as its own queued turn.
+An exact `,stop` (optionally prefixed by the bot's IRC mention) stops the
+current trusted turn on that worker, without a receipt argument. It cannot
+undo tool effects already sent. The bridge must deliver these messages.
 
 The payload enters the model as an MCP event with the configured trust
 level. Webhook turns inherit the thread's reasoning effort.
