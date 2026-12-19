@@ -13,7 +13,6 @@ pub(crate) enum Notice {
     Working,
     Completed,
     Failed,
-    Stopped,
 }
 
 impl Notice {
@@ -23,7 +22,6 @@ impl Notice {
             Self::Working => "still working",
             Self::Completed => "finished",
             Self::Failed => "failed",
-            Self::Stopped => "stopped",
         }
     }
 }
@@ -36,10 +34,12 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub(crate) fn configured(source: &str, receipt: &str) -> Option<Self> {
+    pub(crate) fn configured(source: &str, thread_id: &str, receipt: &str) -> Option<Self> {
         let allowed_source = std::env::var("CODEX_IRC_PROGRESS_SOURCE")
             .unwrap_or_else(|_| "weechat".into());
-        if source != allowed_source {
+        if source != allowed_source
+            || std::env::var("CODEX_IRC_PROGRESS_THREAD").ok().as_deref() != Some(thread_id)
+        {
             return None;
         }
         Self::new(
@@ -88,7 +88,35 @@ impl Progress {
         }))
     }
 
-    pub(crate) async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
+
+    pub(crate) async fn run(
+        mut self,
+        http: reqwest::Client,
+        mut done: tokio::sync::oneshot::Receiver<Notice>,
+    ) {
+        let Ok(Ok(mut mcp)) = tokio::time::timeout(Duration::from_secs(6), Mcp::open(http)).await
+        else {
+            eprintln!("IRC progress connection failed receipt={}", self.receipt);
+            return;
+        };
+        self.emit(&mut mcp, Notice::Started).await;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut done => {
+                    if let Ok(notice) = result {
+                        self.emit(&mut mcp, notice).await;
+                    }
+                    return;
+                }
+                _ = tokio::time::sleep(WORKING_INTERVAL) => {
+                    self.emit(&mut mcp, Notice::Working).await;
+                }
+            }
+        }
+    }
+
+    async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
         if !mcp.has_tool(&self.server, TOOL) {
             return;
         }
