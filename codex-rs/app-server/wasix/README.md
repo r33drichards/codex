@@ -121,7 +121,8 @@ and choose one authentication method.
 | CODEX_HOOK_TRACE | Set to `1` to print hook event names only. Disabled by default |
 | OIDC_ISSUER | Required HTTPS issuer URL. Must match the JWT `iss` and discovery document exactly |
 | OIDC_AUDIENCE | Required audience for this app. Must match the JWT `aud` string or an entry in its array |
-| OIDC_SUBJECT | Exact allowed `sub`. Required for ChatGPT, optional for other deployments |
+| OIDC_SUBJECT | Exact allowed `sub`. Required for ChatGPT (or OIDC_SUBJECTS), optional for other deployments |
+| OIDC_SUBJECTS | Comma-separated additional exact allowed `sub` values, e.g. a debugging service account. Unioned with OIDC_SUBJECT |
 | MCP_SERVERS | [Named servers](MULTI_MCP.md) with per-server tools, token references and [event settings](EVENTS.md). Use `{}` for none. Omit the three legacy settings below when using this JSON object |
 | MCP_URL | Optional legacy server named `remote`. Requires HTTPS outside loopback |
 | MCP_TOKEN | Optional outbound bearer token, scoped to the remote server |
