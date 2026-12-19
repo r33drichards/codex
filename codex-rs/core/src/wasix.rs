@@ -523,7 +523,7 @@ impl CodexThread {
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
         let item = user_item(&input, UserInputOrigin::User)?;
-        self.stage(turn_id, model, tools, item, input, None, events, None)
+        self.stage(turn_id, model, tools, item, input, None, events, None, None)
             .await
     }
 
@@ -552,6 +552,7 @@ impl CodexThread {
             Some(input.public),
             events,
             steering,
+            None,
         )
         .await
     }
@@ -565,12 +566,34 @@ impl CodexThread {
         item: ResponseItem,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<StagedTurn> {
-        ensure!(
-            matches!(&item, ResponseItem::FunctionCallOutput {
-            call_id: None, namespace: Some(ns), name: Some(name), ..
-        } if ns == "mcp" && name == "event"),
-            "invalid MCP event"
-        );
+        self.stage_event_inner(turn_id, model, tools, item, None, events)
+            .await
+    }
+
+    /// Like stage_event, with additional events from the same source and trust domain.
+    pub async fn stage_event_with_steering(
+        &self,
+        turn_id: &str,
+        model: &ModelClient,
+        tools: &mut impl RemoteTools,
+        item: ResponseItem,
+        steering: mpsc::Receiver<ResponseItem>,
+        events: mpsc::Sender<TurnEvent>,
+    ) -> Result<StagedTurn> {
+        self.stage_event_inner(turn_id, model, tools, item, Some(steering), events)
+            .await
+    }
+
+    async fn stage_event_inner(
+        &self,
+        turn_id: &str,
+        model: &ModelClient,
+        tools: &mut impl RemoteTools,
+        item: ResponseItem,
+        event_steering: Option<mpsc::Receiver<ResponseItem>>,
+        events: mpsc::Sender<TurnEvent>,
+    ) -> Result<StagedTurn> {
+        ensure!(is_mcp_event(&item), "invalid MCP event");
         self.stage(
             turn_id,
             model,
@@ -580,6 +603,7 @@ impl CodexThread {
             Some(vec![]),
             events,
             None,
+            event_steering,
         )
         .await
     }
@@ -596,7 +620,7 @@ impl CodexThread {
         let origin = UserInputOrigin::from_turn_trigger(Some(HEARTBEAT_TRIGGER));
         let input = vec![envelope];
         let item = user_item(&input, origin)?;
-        self.stage(turn_id, model, tools, item, input, None, events, None)
+        self.stage(turn_id, model, tools, item, input, None, events, None, None)
             .await
     }
 
@@ -610,6 +634,7 @@ impl CodexThread {
         public_input: Option<Vec<Value>>,
         events: mpsc::Sender<TurnEvent>,
         steering: Option<mpsc::Receiver<TurnInput>>,
+        event_steering: Option<mpsc::Receiver<ResponseItem>>,
     ) -> Result<StagedTurn> {
         let session = self.hooks.lifecycle.session(self.id, &model.model);
         if matches!(item, ResponseItem::Message { .. }) {
@@ -650,6 +675,7 @@ impl CodexThread {
             events,
             progress,
             steering,
+            event_steering,
             input,
             answer: None,
             operator_instructions: self.operator_instructions.clone(),
@@ -701,10 +727,17 @@ struct RemoteTurn<'a, T> {
     events: mpsc::Sender<TurnEvent>,
     progress: TurnProgress,
     steering: Option<mpsc::Receiver<TurnInput>>,
+    event_steering: Option<mpsc::Receiver<ResponseItem>>,
     input: Vec<String>,
     answer: Option<String>,
     operator_instructions: Option<String>,
     trusted_events: bool,
+}
+
+fn is_mcp_event(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::FunctionCallOutput {
+        call_id: None, namespace: Some(ns), name: Some(name), ..
+    } if ns == "mcp" && name == "event")
 }
 
 fn instructions_text(trusted_events: bool, operator_instructions: Option<&str>) -> String {
@@ -885,6 +918,16 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
                 )?;
             }
         }
+        if let Some(queue) = &mut self.event_steering {
+            while let Ok(item) = queue.try_recv() {
+                ensure!(is_mcp_event(&item), "invalid steering MCP event");
+                if self.progress.requests == 0 {
+                    self.history.push(item);
+                } else {
+                    self.progress.steer(item)?;
+                }
+            }
+        }
         self.progress
             .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
             .await?;
@@ -952,9 +995,24 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             // No await between the empty check and closing admission.
             steering.close();
         }
+        if let Some(steering) = &mut self.event_steering
+            && !close_steering_if_empty(steering)
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
         queue.closed = true;
         Ok(ControlFlow::Break(self.answer.take()))
     }
+}
+
+// Use direct try_send for admission; any send winning the race with close
+// must still be consumed by the next model step.
+fn close_steering_if_empty<T>(queue: &mut mpsc::Receiver<T>) -> bool {
+    if !queue.is_empty() {
+        return false;
+    }
+    queue.close();
+    queue.is_empty()
 }
 
 #[cfg(test)]
@@ -964,6 +1022,26 @@ mod tests {
     use std::time::Duration;
 
     const WHEN: &str = "2026-09-23T00:00:00Z";
+
+    #[test]
+    fn event_steering_drains_before_closing_admission() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.try_send(1).is_ok());
+        assert!(!close_steering_if_empty(&mut rx));
+        assert!(tx.try_send(2).is_ok());
+        assert_eq!(rx.try_recv()?, 1);
+        assert_eq!(rx.try_recv()?, 2);
+        assert!(close_steering_if_empty(&mut rx));
+        assert!(matches!(tx.try_send(3), Err(mpsc::error::TrySendError::Closed(3))));
+        Ok(())
+    }
+
+    #[test]
+    fn event_steering_rejects_user_input() -> Result<()> {
+        let input = user_item(&["text".into()], UserInputOrigin::User)?;
+        assert!(!is_mcp_event(&input));
+        Ok(())
+    }
 
     #[derive(Default)]
     struct TestMcp {
