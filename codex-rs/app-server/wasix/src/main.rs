@@ -3,6 +3,7 @@ mod account;
 mod agents;
 mod code_mode;
 mod compact;
+mod db;
 mod events;
 mod extensions;
 mod input;
@@ -393,6 +394,24 @@ async fn serve_requests(
             (method, params)
         };
         let reply = match method {
+            // Unrestricted raw read/query of the durable store. Auth is
+            // the connection itself: JWT subject-pinned WebSocket, or the
+            // in-guest pipe (equally trusted). See db.rs.
+            "db/query" => {
+                let Some(store) = storage else {
+                    send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                    continue;
+                };
+                let store = store.clone();
+                let p = params.clone();
+                match tokio::task::spawn_blocking(move || db::query(&store, &p)).await? {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        send(&mut ws, error(id, -32602, &format!("db/query: {e}"))).await?;
+                        continue;
+                    }
+                }
+            }
             "mcpServerStatus/list" => m.status(),
             "mcpServer/oauth/login" if oauth.is_none() => match mcp::oauth::Login::start(params) {
                 Ok((flow, reply)) => {

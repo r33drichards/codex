@@ -273,6 +273,11 @@ impl Store {
         Ok(target)
     }
 
+    /// Store root (`<CODEX_STATE_DIR>/codex-threads-v1`), for db/query.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn ids(&self) -> Result<Vec<ThreadId>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root)? {

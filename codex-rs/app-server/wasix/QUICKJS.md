@@ -206,3 +206,35 @@ through the script source and its output.
   Review the license and [third-party notices](licenses/mcp-js-runtime-notices.txt)
   when distributing the binary or serving it over a network. Disabling
   execution at runtime leaves the dependency linked.
+
+## Session store query (`codex.db.query`)
+
+The durable store is not a database: immutable record directories under
+`<CODEX_STATE_DIR>/codex-threads-v1/` — one directory per thread (header
+`record` is bare JSON; each `<revision>/record` is a 20-byte SHA1 prefix
+plus a JSON tuple of thread id, revision, metadata, model items, output
+flags, public turn, optional Code Mode snapshot), plus `webhook-claims-v1/`,
+`webhook-jobs-v1/`, `heartbeats-v1/`, `recovery-v1/` and `children/`.
+
+Both an authenticated WebSocket client and guest code (via the pipe) can
+query it raw, with no redaction or filtering beyond connection auth:
+
+```jsonl
+{"id":2,"method":"db/query","params":{"op":"list"}}
+{"id":3,"method":"db/query","params":{"op":"read","path":"THREAD_ID/1"}}
+{"id":4,"method":"db/query","params":{"op":"search","query":"minecraft"}}
+```
+
+```js
+const root = await codex.db.query({op: "list"});
+const turn = await codex.db.query({op: "read", path: `${threadId}/1`});
+const hits = await codex.db.query({op: "search", query: "minecraft", limit: 20});
+```
+
+`list` takes an optional `path`; `read` decodes header JSON and
+SHA1+JSON turn records (other records parse as JSON or return base64)
+and accepts `offset`/`maxBytes` (4 MiB cap per call); `search` is a
+case-insensitive substring scan over every `record` file, returning
+paths and snippets. Paths cannot escape the store root. Read-only by
+design: records are immutable and checksum-sealed, so raw writes could
+only corrupt history — mutation goes through `thread/*` methods.
