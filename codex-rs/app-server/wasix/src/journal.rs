@@ -28,7 +28,12 @@ pub(crate) struct Entry {
     pub phase: Phase,
     pub lease_until: i64,
     pub attempts: u32,
+    // Missing in journals written before ordinary turn admission.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub admission_only: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Blob {
@@ -283,6 +288,7 @@ mod tests {
 
     fn pending() -> Entry {
         Entry {
+            admission_only: false,
             turn_id: uuid::Uuid::new_v4().to_string(),
             revision: 7,
             phase: Phase::Running,

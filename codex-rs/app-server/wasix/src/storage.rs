@@ -520,6 +520,20 @@ impl Store {
         self.publish(&root.join(turn_id), bytes)
     }
 
+    pub(crate) fn read_webhook_job(&self, id: &str) -> Result<Option<Value>> {
+        // Only UUIDs from the thread journal or the authenticated router.
+        ensure!(uuid::Uuid::parse_str(id)?.to_string() == id, "invalid webhook job ID");
+        let path = self.root.join("webhook-jobs-v1").join(id);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        match read_record(&path, 64 * 1024) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(_) if !path.try_exists()? => Ok(None), // job completed during the lookup
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn delete_webhook_job(&self, turn_id: &str) {
         let _ = fs::remove_dir_all(self.root.join("webhook-jobs-v1").join(turn_id));
     }

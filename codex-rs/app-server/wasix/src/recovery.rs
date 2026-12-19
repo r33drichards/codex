@@ -98,6 +98,7 @@ impl Fence {
         let mut journal = self.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
         journal.check_revision()?;
         let mut entry = journal.active().context("inactive recovery")?.clone();
+        ensure!(entry.lease_until > Utc::now().timestamp(), "expired turn lease");
         if let Some(p) = phase {
             entry.phase = p;
         }
@@ -132,11 +133,12 @@ impl Guard {
 
     pub(crate) fn check(&self) -> Result<()> {
         match self {
-            Self::Persistent(fence) => fence
-                .0
-                .lock()
-                .map_err(|_| anyhow::anyhow!("journal lock"))?
-                .check_tools(),
+            Self::Persistent(fence) => {
+                let journal = fence.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
+                ensure!(journal.active().is_some_and(|e| e.lease_until > Utc::now().timestamp()),
+                    "expired turn lease");
+                journal.check_tools()
+            }
             Self::Ordinary(store, id, revision) => {
                 ensure!(
                     Journal::open(store, *id)?.active().is_none(),
@@ -178,6 +180,10 @@ impl Drop for Lease {
         if let Ok(mut journal) = self.fence.0.lock()
             && let Some(mut entry) = journal.active().cloned()
         {
+            if entry.admission_only && entry.phase != Phase::Tools {
+                let _ = journal.clear();
+                return;
+            }
             entry.phase = if entry.phase == Phase::Tools || entry.attempts >= MAX_RECOVERIES {
                 Phase::Blocked
             } else {
@@ -189,11 +195,40 @@ impl Drop for Lease {
     }
 }
 
-/// The inference policy also applies to ephemeral turns and other turn sources.
-/// Only a durable persistent client request has an outstanding recovery claim.
+/// Every durable turn claims the same journal slot. Persistent client turns
+/// additionally keep enough state for checkpoint recovery.
 pub(crate) struct Execution {
     reasoning: Reasoning,
     recovery: Option<(Lease, Saved)>,
+    admission: Option<Lease>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TurnBusy;
+
+impl std::fmt::Display for TurnBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another turn already owns this thread")
+    }
+}
+impl std::error::Error for TurnBusy {}
+
+#[derive(Debug)]
+pub(crate) struct UncertainWebhook;
+impl std::fmt::Display for UncertainWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("webhook tool outcome uncertain; check thread recovery")
+    }
+}
+impl std::error::Error for UncertainWebhook {}
+
+/// Snapshot the active thread owner for out-of-band controls. The caller
+/// must still verify that it is an authorized delivery for its own route.
+pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>> {
+    let journal = Journal::open(store, id)?;
+    let now = Utc::now().timestamp();
+    Ok(journal.active().filter(|e| e.lease_until > now && e.phase != Phase::Blocked)
+        .map(|e| e.turn_id.clone()))
 }
 
 impl Execution {
@@ -201,6 +236,7 @@ impl Execution {
         Ok(Self {
             reasoning: Reasoning::new(effort, started)?,
             recovery: None,
+            admission: None,
         })
     }
 
@@ -241,9 +277,40 @@ impl Execution {
             phase: Phase::Running,
             attempts: 0,
             lease_until: Utc::now().timestamp() + LEASE_SECS,
+            admission_only: false,
         };
         journal.write(entry, Some(&serde_json::to_vec(&saved)?))?;
         self.recovery = Some((Lease::start(journal), saved));
+        Ok(())
+    }
+
+    pub(crate) fn start_ordinary(&mut self, thread: &Thread, turn_id: &str) -> Result<()> {
+        let Some(store) = thread.store() else { return Ok(()) };
+        let now = Utc::now().timestamp();
+        let mut journal = Journal::open(store, thread.core.id)?;
+        if let Some(entry) = reconcile(&mut journal, store, thread.core.id, now)? {
+            if entry.phase == Phase::Blocked && entry.turn_id == turn_id {
+                return Err(UncertainWebhook.into());
+            }
+            return Err(TurnBusy.into());
+        }
+        thread.check_writable()?;
+        let entry = Entry {
+            turn_id: turn_id.into(),
+            revision: thread.revision(),
+            phase: Phase::Running,
+            attempts: 0,
+            lease_until: now + LEASE_SECS,
+            admission_only: true,
+        };
+        if let Err(error) = journal.write(entry, Some(b"{}")) {
+            // If a peer won publication, this delivery can wait, not fail.
+            if Journal::open(store, thread.core.id)?.active().is_some() {
+                return Err(TurnBusy.into());
+            }
+            return Err(error);
+        }
+        self.admission = Some(Lease::start(journal));
         Ok(())
     }
 
@@ -252,6 +319,7 @@ impl Execution {
     }
     pub(crate) fn fence(&self) -> Option<Fence> {
         self.recovery.as_ref().map(|(l, _)| l.fence.clone())
+            .or_else(|| self.admission.as_ref().map(|l| l.fence.clone()))
     }
     pub(crate) fn guard(&self, thread: &Thread) -> Option<Guard> {
         self.fence()
@@ -292,23 +360,32 @@ impl Execution {
             .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))
     }
 
+    pub(crate) fn ordinary_effects_started(&self) -> bool {
+        self.admission.as_ref().is_some_and(|lease| {
+            // Poisoning makes the outcome uncertain as well.
+            lease.fence.0.lock().map_or(true, |journal| {
+                journal.active().is_some_and(|entry| entry.phase == Phase::Tools)
+            })
+        })
+    }
+
     pub(crate) fn before_effects(&self) -> Result<()> {
-        if let Some((lease, _)) = &self.recovery {
-            lease.fence.update(Some(Phase::Tools), None)?;
+        if let Some(fence) = self.fence() {
+            fence.update(Some(Phase::Tools), None)?;
         }
         Ok(())
     }
 
     pub(crate) fn before_commit(&self, thread: &Thread) -> Result<()> {
-        if !self.durable() {
+        if self.fence().is_none() {
             available(thread)?;
         }
         self.before_effects()
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
-        if let Some((lease, _)) = &self.recovery {
-            lease.fence.clear()?;
+        if let Some(fence) = self.fence() {
+            fence.clear()?;
         }
         Ok(())
     }
@@ -346,6 +423,12 @@ fn reconcile(
     {
         entry.phase = Phase::Blocked;
         journal.write(entry.clone(), None)?;
+    }
+    if entry.admission_only && entry.phase != Phase::Blocked {
+        // Admission-only turns can be retried from their durable producer only
+        // if no tool batch could have been in flight at lease expiry.
+        journal.clear()?;
+        return Ok(None);
     }
     Ok(Some(entry))
 }
@@ -397,7 +480,7 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
     let Some(mut entry) = reconcile(&mut journal, store, id, now)? else {
         return Ok(());
     };
-    if entry.phase == Phase::Blocked || entry.lease_until > now {
+    if entry.admission_only || entry.phase == Phase::Blocked || entry.lease_until > now {
         return Ok(());
     }
     let saved: Saved = serde_json::from_slice(&journal.payload()?)?;
@@ -419,6 +502,7 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
     let mut run = Execution {
         reasoning: saved.reasoning.clone(),
         recovery: Some((Lease::start(journal), saved)),
+        admission: None,
     };
     let (_, saved) = run.recovery.as_ref().context("missing checkpoint")?;
     let input = input?;
@@ -493,12 +577,52 @@ mod tests {
 
     fn entry(phase: Phase) -> Entry {
         Entry {
+            admission_only: false,
             turn_id: Uuid::from_u128(1).to_string(),
             revision: 0,
             phase,
             lease_until: 100,
             attempts: 0,
         }
+    }
+
+    #[test]
+    fn ordinary_admission_is_visible_across_workers_and_conflicts() -> Result<()> {
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let peer = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            let mut a = Journal::open(store, id)?;
+            let mut b = Journal::open(&peer, id)?;
+            let mut first = entry(Phase::Running);
+            first.admission_only = true;
+            first.lease_until = Utc::now().timestamp() + LEASE_SECS;
+            a.write(first.clone(), Some(b"{}"))?;
+            let mut second = first.clone();
+            second.turn_id = uuid::Uuid::new_v4().to_string();
+            assert!(b.write(second, Some(b"{}")).is_err());
+            assert_eq!(active_turn(&peer, id)?, Some(first.turn_id));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ordinary_expired_sampling_releases_but_uncertain_tools_block() -> Result<()> {
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let mut run = entry(Phase::Running);
+            run.admission_only = true;
+            run.lease_until = 100;
+            journal.write(run.clone(), Some(b"{}"))?;
+            assert!(reconcile(&mut journal, store, id, 101)?.is_none());
+
+            run.phase = Phase::Tools;
+            journal.write(run, Some(b"{}"))?;
+            let blocked = reconcile(&mut journal, store, id, 101)?.context("lost active turn")?;
+            assert_eq!(blocked.phase, Phase::Blocked);
+            assert!(blocked.admission_only);
+            Ok(())
+        })
     }
 
     #[test]
