@@ -22,6 +22,7 @@ mod reasoning;
 mod recovery;
 mod recurrence;
 mod scheduler;
+mod settings;
 mod storage;
 mod thread;
 mod tools;
@@ -353,6 +354,21 @@ async fn serve_requests(
             send(&mut ws, error(id, -32600, "Initialize first")).await?;
             continue;
         };
+        if method == "thread/settings/update" {
+            let Some(store) = storage.cloned() else {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            };
+            let p = params.clone();
+            let model = provider.model.clone();
+            match tokio::task::spawn_blocking(move || settings::update(&store, &p, &model)).await? {
+                Ok(reply) => send(&mut ws, json!({"id":id,"result":reply})).await?,
+                Err(_) => {
+                    send(&mut ws, error(id, -32602, "Invalid or unsupported thread settings")).await?
+                }
+            }
+            continue;
+        }
         if worker.is_none() {
             if hub.route(&mut ws, id, method, params, &text).await? {
                 continue;
@@ -799,6 +815,7 @@ async fn serve_requests(
                     .await?;
                     continue;
                 };
+                active.refresh_pending_settings();
                 let effort = effort.or(active.effort);
                 turn::run(
                     &mut ws,

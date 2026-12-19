@@ -37,6 +37,8 @@ pub struct Thread {
     pub core: CodexThread,
     pub(crate) opened_at: u64,
     pub(crate) effort: Option<Effort>,
+    pub(crate) settings_generation: u64,
+    pub(crate) pending_generation: u64,
     pub(crate) children: crate::agents::Parked,
     pub(crate) store: Option<Store>,
     pub(crate) revision: usize,
@@ -230,7 +232,16 @@ impl Thread {
         if params["excludeTurns"] != true {
             metadata["turns"] = Value::Array(std::mem::take(&mut snapshot.turns));
         }
-        let effort = snapshot.effort.or(default_effort);
+        let mut effort = snapshot.effort.or(default_effort);
+        let mut pending_generation = snapshot.settings_generation;
+        if resume
+            && let Some(store) = store
+            && let Some((generation, pending)) =
+                store.pending_settings(id, snapshot.settings_generation)?
+        {
+            effort = Some(pending);
+            pending_generation = generation;
+        }
         let mut reply = json!({
             "thread":metadata,
             "model":model, "modelProvider":"openai", "cwd":"/", "approvalPolicy":approval,
@@ -251,6 +262,8 @@ impl Thread {
                 core,
                 opened_at: snapshot.created_at.unwrap_or_else(|| millis() / 1000),
                 effort,
+                settings_generation: snapshot.settings_generation,
+                pending_generation,
                 children: Default::default(),
                 store: store.cloned(),
                 revision: snapshot.revision,
@@ -267,6 +280,8 @@ impl Thread {
             opened_at: millis() / 1000,
             core: CodexThread::new(id, vec![], hooks),
             effort: None,
+            settings_generation: 0,
+            pending_generation: 0,
             restored_code_mode: None,
             store,
             revision: 0,
@@ -284,10 +299,33 @@ impl Thread {
         self.core
             .set_operator_instructions(crate::plugin_hooks::instructions());
         self.effort = s.effort.or_else(|| Effort::configured().ok().flatten());
+        self.settings_generation = s.settings_generation;
+        self.pending_generation = s.settings_generation;
+        if let Some(store) = &self.store
+            && let Ok(Some((generation, pending))) =
+                store.pending_settings(self.core.id, s.settings_generation)
+        {
+            self.effort = Some(pending);
+            self.pending_generation = generation;
+        }
         self.restored_code_mode = None;
         self.revision = s.revision;
         self.code_mode = s.code_mode.map(Arc::new);
         self.active_code_mode = Mutex::default();
+    }
+
+    /// Pick up a pending-settings overlay published while this thread
+    /// was loaded (idle update from another connection). Explicit
+    /// turn/start effort still wins at admission in main.
+    pub(crate) fn refresh_pending_settings(&mut self) {
+        if let Some(store) = &self.store
+            && let Ok(Some((generation, pending))) =
+                store.pending_settings(self.core.id, self.settings_generation)
+            && generation > self.pending_generation
+        {
+            self.effort = Some(pending);
+            self.pending_generation = generation;
+        }
     }
 
     pub async fn compact(&mut self, model: &ModelClient, completed: &mut Value) -> Result<()> {
@@ -323,6 +361,7 @@ impl Thread {
             let snapshot = next.clone();
             let store = store.clone();
             let effort = self.effort;
+            let settings_generation = self.pending_generation;
             let revision = self.revision;
             let offset = self.core.history_len();
             // Preserve validated multimodal input in the public transcript.
@@ -350,13 +389,14 @@ impl Thread {
                         .get(offset..)
                         .context("invalid history offset")
                         .and_then(|items| {
-                            store.append_with_state(
+                            store.append_with_settings(
                                 payload.session_id,
                                 revision,
                                 items,
                                 &turn,
                                 snapshot.as_deref(),
                                 effort,
+                                settings_generation,
                             )
                         });
                     Box::pin(async move {
@@ -372,6 +412,16 @@ impl Thread {
             crate::storage::encode_snapshot(snapshot)?;
         }
         self.core.commit(staged).await?;
+        self.settings_generation = self.pending_generation;
+        // A settings update that arrived mid-turn stays pending for the
+        // next turn; surface it as the thread default now.
+        if let Some(store) = &self.store
+            && let Ok(Some((generation, pending))) =
+                store.pending_settings(self.core.id, self.settings_generation)
+        {
+            self.effort = Some(pending);
+            self.pending_generation = generation;
+        }
         if let Some(next) = next {
             self.code_mode = Some(next);
         }
@@ -412,6 +462,8 @@ mod tests {
             opened_at: millis() / 1000,
             core: CodexThread::new(ThreadId::new(), vec![], Hooks::default()),
             effort: None,
+            settings_generation: 0,
+            pending_generation: 0,
             store: None,
             revision: 0,
             code_mode: None,

@@ -59,6 +59,12 @@ To switch back to ordinary reasoning on the next turn, send an explicit effort.
 - `turn/start.effort` applies immediately. A successful commit makes it the
   thread default. Failed or interrupted overrides leave the prior selection
   intact. Omitted or `null` effort inherits the current setting.
+- `thread/settings/update` with `{"threadId": "...", "effort": "persistent"}`
+  durably records a next-turn default for an existing durable thread and
+  acknowledges immediately, including mid-turn; the running turn is
+  unchanged and the overlay is consumed by the next successful turn
+  commit (explicit `turn/start.effort` still wins). `model` must equal
+  the configured model; other substantive settings return `-32602`.
 - `thread/start` and `thread/resume` report the selection in
   `result.reasoningEffort` when set.
   Resume takes `threadId` and optional `excludeTurns` only.
