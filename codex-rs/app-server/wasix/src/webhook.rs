@@ -35,9 +35,6 @@ const MAX_BODY: usize = 32 * 1024;
 /// claim every `CLAIM_HEARTBEAT`, queued or running.
 const CLAIM_STALE_AFTER: u64 = 150;
 const CLAIM_HEARTBEAT: Duration = Duration::from_secs(30);
-/// Background turn budget. Generous: the ack no longer waits on it, and
-/// the thread's own budget/recovery machinery bounds real work.
-const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const TURN_ATTEMPTS: u32 = 3;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -441,24 +438,16 @@ impl Receiver {
             let mut attempt = 0;
             let outcome = loop {
                 attempt += 1;
-                match tokio::time::timeout(TURN_TIMEOUT, receiver.run(&turn, event.clone(), trust))
-                    .await
-                {
-                    Ok(Ok(())) => break Ok(()),
-                    Ok(Err(error)) if attempt < TURN_ATTEMPTS => {
+                // The delivery was already acknowledged; do not impose a turn deadline here.
+                match receiver.run(&turn, event.clone(), trust).await {
+                    Ok(()) => break Ok(()),
+                    Err(error) if attempt < TURN_ATTEMPTS => {
                         println!(
                             "webhook turn-retry source={} receipt={hash} attempt={attempt} error={error:#}",
                             receiver.source
                         );
                     }
-                    Ok(Err(error)) => break Err(format!("{error:#}")),
-                    Err(_) if attempt < TURN_ATTEMPTS => {
-                        println!(
-                            "webhook turn-retry source={} receipt={hash} attempt={attempt} error=timeout",
-                            receiver.source
-                        );
-                    }
-                    Err(_) => break Err("turn timed out".to_string()),
+                    Err(error) => break Err(format!("{error:#}")),
                 }
                 tokio::time::sleep(Duration::from_secs(30 * attempt as u64)).await;
             };
