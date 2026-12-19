@@ -529,31 +529,42 @@ impl Receiver {
         let item = events::webhook_item(&self.source, &self.name, &input, trust_operator)
             .context("invalid webhook event")?;
         let started = chrono::Utc::now().timestamp();
-        let mut tools = if self.enable_tools {
+        let mut remote = if self.enable_tools {
             Mcp::open(self.provider.http.clone()).await?
         } else {
             Mcp::empty()
         };
-        tools.set_guard(crate::recovery::Guard::ordinary(&thread));
-        tools.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
+        remote.set_guard(crate::recovery::Guard::ordinary(&thread));
+        remote.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
+        // Same local tool set as interactive/background turns (run_js,
+        // Code Mode exec, agents, extensions, QuickJS pipe when opted
+        // in); enable_tools only gates the remote MCP inventory. Passing
+        // raw Mcp here left webhook turns with no QuickJS at all.
+        let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
         let (tx, mut rx) = mpsc::channel(16);
-        let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
-        let collect = async {
-            let mut items = Vec::new();
-            while let Some(evt) = rx.recv().await {
-                if let TurnEvent::Completed(item) = evt {
-                    items.push(item);
+        let (staged, items) = {
+            let mut tools =
+                crate::tools::Tools::new(&remote, &self.provider, &thread, &mut execution)?;
+            let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
+            let collect = async {
+                let mut items = Vec::new();
+                while let Some(evt) = rx.recv().await {
+                    if let TurnEvent::Completed(item) = evt {
+                        items.push(item);
+                    }
                 }
-            }
-            items
+                items
+            };
+            tokio::join!(run, collect)
         };
-        let (staged, items) = tokio::join!(run, collect);
         let completed = json!({
             "id":id,"items":items,"status":"completed",
             "startedAt":started,"completedAt":millis()/1000
         });
         crate::recovery::available(&thread)?;
-        thread.commit(staged?, &completed).await
+        execution.before_commit(&thread)?;
+        thread.commit(staged?, &completed).await?;
+        execution.finish()
     }
 }
 
