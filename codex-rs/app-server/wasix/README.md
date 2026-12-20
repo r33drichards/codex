@@ -51,7 +51,7 @@ python3 -m pip install 'websockets>=14' jsonschema 'pydantic>=2.12' 'packaging>=
 WASM=target/codex-mcp.webc python3 test.py
 WASM=target/codex-mcp.webc python3 test_resume.py
 WASM=target/codex-mcp.webc python3 test_heartbeat.py
-for suite in quickjs code_mode multi_mcp events compact agents workflows multiplex sessions queue history discovery elicitation scripts extensions multimodal persistent recovery; do
+for suite in quickjs code_mode multi_mcp events compact agents workflows multiplex sessions organization queue history discovery elicitation scripts extensions multimodal persistent recovery; do
   WASM=target/codex-mcp.webc python3 "test_${suite}.py" || exit 1
 done
 WASM=target/codex-mcp.webc python3 test_chatgpt.py --check-release
@@ -101,13 +101,17 @@ and choose one authentication method.
 | CODEX_PERSISTENT_REFRESH_SECONDS | Minimum interval between deadline renewals. Defaults to `43200`. Zero keeps the original deadline |
 | CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable `run_js`, `exec`, `wait` and skill scripts |
 | CODEX_CODE_MODE | Defaults to `1`. Set `0` to disable `exec` and `wait` if the provider lacks custom tool support |
+| CODEX_CODE_MODE_TIMEOUT_SECS | [Code Mode](QUICKJS.md) execution deadline per cell, 1–300 seconds. Leave unset for no deadline |
 | CODEX_QUICKJS_PIPE | Defaults to `0`. Set `1` to give QuickJS guest code a dumb text-frame pipe to this app server (`codex.open()`), as trusted as an authenticated client. See [QUICKJS.md](QUICKJS.md#self-pipe) |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
+| CODEX_CHATGPT_SAVED_ACCOUNTS | Set to `1` for [two saved device logins](CHATGPT.md#saved-account-switching) on a private app with an encrypted vault |
 | CODEX_CHATGPT_AUTH_KEY | Required when ChatGPT login and `CODEX_STATE_DIR` are both enabled. Otherwise leave unset. Use a separate random secret of 32 bytes encoded as 64 hexadecimal characters |
 | CODEX_HEARTBEAT_TOKEN | Optional separate bearer for [scheduled turns](HEARTBEATS.md). Requires durable storage |
 | CODEX_AUTO_COMPACT_BYTES | [Context compaction](COMPACTION.md) threshold in bytes. Defaults to 1048576. Zero disables automatic compaction |
 | CODEX_SUBAGENTS | Defaults to `1`. Set `0` to disable [subagents](AGENTS_WASIX.md), including durable children |
+| CODEX_SUBAGENT_MAX_DEPTH | Maximum [delegation depth](AGENTS_WASIX.md) from 0 to 8. Defaults to 2. At most eight workers run at once |
 | CODEX_PERSISTENT_SUBAGENTS | Defaults to `1` for durable threads. Set `0` to limit [child agents](AGENTS_WASIX.md#durable-children) to the current turn |
+| CODEX_PROVIDER_GATEWAYS | Optional [gateway allowlist](DISCOVERY.md#editing-the-responses-gateway) for API-key mode. Requires config writes and private storage |
 | CODEX_CONFIG_WRITES | Enable [reasoning default writes](DISCOVERY.md) with `1` and private storage |
 | CODEX_EXTENSION_MANAGEMENT | Set `1` to allow authenticated clients to install, remove and update mounted bundles |
 | CODEX_SKILL_SCRIPTS | Defaults to `1` with QuickJS. Set `0` to disable [JavaScript and TypeScript skill scripts](SCRIPTS.md) while retaining skill instructions |
@@ -223,9 +227,9 @@ once per loaded thread, so opening multiple threads can generate multiple turns.
 - `thread/resume` on an already loaded thread returns its current state,
   including the active turn. It does not allocate another worker.
 - `thread/unsubscribe` releases a thread and emits `thread/closed`. The
-  connection loses its pending submissions, live cells, subscriptions and
-  ephemeral history for that thread. Durable threads can resume on the
-  same socket. To stop a Persistent turn, interrupt it and wait for
+  connection loses live cells, subscriptions and ephemeral history for
+  that thread. Durable threads and their pending queues can resume on
+  the same socket. To stop a Persistent turn, interrupt it and wait for
   completion before unsubscribing.
 - `thread/status/changed` reports active and idle transitions. The initialize
   capability `optOutNotificationMethods` suppresses exact notification names
@@ -294,9 +298,19 @@ pauses dispatch. Use `thread/queue/start` to start the first message or
 specify a `queuedSubmissionId`. Use that ID with `thread/queue/update` or
 `thread/queue/delete`. Pass all IDs in `queuedSubmissionIds` to
 `thread/queue/reorder`. Watch for `thread/queue/changed` and refresh the
-list. Closing the session discards unstarted input. Once a turn starts,
-the usual [recovery rules](PERSISTENT.md#check-recovery-after-a-disconnect)
-apply.
+list. Notifications are connection-local. All clients share the durable
+queue. If a concurrent write fails, list the current queue before retrying.
+
+Queued messages, their order and the interrupted state survive disconnects
+and restarts on the same volume. After resuming the thread, list the queue
+and use `thread/queue/start` to continue. Reconnecting alone does not send
+input to the model. Deleting a thread deletes its queue.
+
+A queued message leaves the queue when the server durably claims its turn,
+even if the client never receives the start response. Before admission a
+crash leaves the message available to start. After admission the usual
+[recovery rules](PERSISTENT.md#check-recovery-after-a-disconnect) apply.
+An ordinary interrupted or failed turn is never automatically requeued.
 
 ## Python SDK
 
@@ -323,7 +337,10 @@ with Codex(config) as codex:
 [The integration test](test_multiplex.py) exercises the SDK's account,
 thread, turn, rename, list, read and resume flows. The bridge preserves the
 server's version. SDK features that require a newer CLI version, a local
-process or an unsupported RPC remain unavailable. See [coverage](FEATURES.md).
+process or an unsupported RPC remain unavailable. See the
+[protocol and SDK inventory](COMPATIBILITY.md) for field differences,
+missing RPCs and instructions for running the same SDK checks against
+native and WASIX servers.
 
 ## Resuming a thread
 

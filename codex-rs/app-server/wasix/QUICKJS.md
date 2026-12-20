@@ -191,18 +191,12 @@ Semantics are deliberately naive:
   A single server frame over 4 MiB closes the pipe with an error instead
   of being delivered.
 
-Two host limits shape how much a pipe can move per execution. Host tool
-results are capped at 1 MiB, so the host splits larger frames and the
-wrapper reassembles them; JS still sees whole frames. Discovery and host
-calls also share a budget of 16 operations per execution, and pipe
-operations count against it. One host receive drains every frame already
-queued, so bursts of notifications cost one operation, but a trickle of
-frames can still exhaust the budget. Raising that budget for pipe
-operations needs a change in mcp-js-runtime.
+Host tool results are capped at 1 MiB. The host splits larger frames and
+the wrapper reassembles them so JS sees whole frames. One host receive
+drains the frames already queued up to the result size limit.
 
-Pipe operations are host-local. They do not appear in `ALL_TOOLS`, do not
-emit `mcpToolCall` items, do not run tool hooks, and do not count toward
-the nested MCP tool-call budget. The frames themselves, including anything
+Pipe operations are host-local. They do not appear in `ALL_TOOLS`, emit
+`mcpToolCall` items or run tool hooks. The frames themselves, including anything
 the guest sends or receives, can still appear in the parent transcript
 through the script source and its output.
 
@@ -227,16 +221,15 @@ through the script source and its output.
   Choose narrow MCP allowlists. Allowed remote actions can have side effects.
 - Both paths share two worker slots per process. Each call allows 32 KiB
   of source, a 16 MiB QuickJS heap and 256 KiB of output. By default, the app
-  waits until the script finishes. A Code
-  Mode cell allows 4096 events. Output, notifications and private writes
+  waits until the script finishes. A Code Mode cell allows 4096 events.
+  Output, notifications and private writes
   share this event and byte budget. Each explicit yield costs two events
   including its private boundary marker. A thread can store up to 1024 keys
   in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
 - QuickJS accepts a catalog of up to 256 tools and 1 MiB in total.
-  Each tool result is limited to 1 MiB. Discovery and calls share a budget
-  of 16 operations. There is no per-step tool-call limit. A timeout or
-  invalid result can follow a successful
-  remote action. Check its state before retrying.
+  Each tool result is limited to 1 MiB. There is no per-step tool-call
+  limit. A timeout or invalid result can follow a successful remote
+  action. Check its state before retrying.
 - When quoted JSON and source together exceed the runtime's 256 KiB request
   limit, the adapter supplies the map through a local, read-only callback.
   This uses one catalog slot and a local call. It sends no state to any
@@ -244,7 +237,7 @@ through the script source and its output.
   cell can still read its state but cannot discover or call remote tools.
 - Interrupting the turn closes the dispatch channel. An already-started
   remote action may complete. A running guest can occupy its slot until
-  the interpreter deadline. The engine, TypeScript compiler and app share
+  it finishes or reaches a configured deadline. The engine, TypeScript compiler and app share
   a process. The JS heap limit does not cap total process memory.
   A fatal interpreter error can stop the app server.
 - This dependency is [AGPL-3.0-only](licenses/mcp-js-runtime-AGPL-3.0-only.txt).
