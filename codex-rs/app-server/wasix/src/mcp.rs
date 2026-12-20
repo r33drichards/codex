@@ -172,7 +172,7 @@ impl Connection {
         let uris = std::mem::take(&mut config.resources);
         let plugin = config.plugin.take();
         let mut server = EventServer::new(client, config);
-        let hello = server.handshake().await?;
+        let hello = server.handshake().await.context("handshake")?;
         let info = &hello["serverInfo"];
         let server_info = if info["name"].is_string() && info["version"].is_string() {
             info.clone()
@@ -226,7 +226,7 @@ impl Connection {
             if seen_cursors.is_empty() {
                 connection.tool_list_meta = page["_meta"].clone();
             }
-            collect_tools(&mut connection.tools, &page, &allowed)?;
+            collect_tools(&mut connection.tools, &page, &allowed).context("tools/list")?;
             ensure!(
                 serde_json::to_vec(&connection.tools)?.len() <= MAX_BODY,
                 "catalog too large"
@@ -336,7 +336,9 @@ impl Mcp {
     async fn discover(client: Client, previous: Option<&Self>) -> Result<Self> {
         let mut pending = JoinSet::new();
         let mut browser = BTreeMap::new();
-        for mut config in config::load()? {
+        for mut config in
+            config::load().map_err(|_| anyhow::anyhow!("invalid MCP configuration"))?
+        {
             if let Some(auth) = &config.oauth
                 && auth.interactive()
             {
@@ -350,17 +352,23 @@ impl Mcp {
                 };
                 config.oauth = Some(grant.clone());
             }
-            pending.spawn(Connection::open(client.clone(), config));
+            let client = client.clone();
+            pending.spawn(async move {
+                let name = config.name.clone();
+                Connection::open(client, config)
+                    .await
+                    .with_context(|| format!("server {name}"))
+            });
         }
         // Avoid a partial catalog. A missing server could change the mapping
         // of a colliding tool name retained in a resumed thread.
         let mut servers = BTreeMap::new();
 
         while let Some(result) = pending.join_next().await {
-            let connection = result??;
+            let connection = result.map_err(|_| anyhow::anyhow!("discovery task failed"))??;
             servers.insert(connection.server.name.clone(), Arc::new(connection));
         }
-        Self::catalog(servers, Arc::new(browser))
+        Self::catalog(servers, Arc::new(browser)).context("combined catalog")
     }
 
     pub async fn login(
