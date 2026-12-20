@@ -84,7 +84,7 @@ class Agents(test.Mock):
             return [
                 call("a", "spawn_agent", message="stall"),
                 call("b", "spawn_agent", message="echo-task"),
-                call("bad", "spawn_agent", message="blocked", fork_context=True),
+                call("bad", "spawn_agent", message="blocked", model="not-in-allowlist"),
             ]
         a, b = (outputs[key]["agent_id"] for key in ("a", "b"))
         assert UUID(a) != UUID(b) and "error" in outputs["bad"]
@@ -235,6 +235,99 @@ def check_recursive():
             client.turn(tid, "continue", "tree resumed")
 
 
+class Forked(test.Mock):
+    def do_POST(self):
+        if self.path != "/responses":
+            return super().do_POST()
+        assert self.headers["Authorization"] == "Bearer model-test"
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        history = request["input"]
+        tools = {tool["name"]: tool for tool in request["tools"]}
+        messages = [
+            item["content"][0]["text"] for item in history if item.get("role") == "user"
+        ]
+        outputs = {
+            item["call_id"]: item["output"]
+            for item in history
+            if item.get("type") == "function_call_output"
+        }
+        if request["model"] == "fixture-fork":
+            assert messages[:3] == ["seed", "delegate", "child task"], messages
+            assert "prior answer" in json.dumps(history)
+            assert "context lookup" in json.dumps(outputs["lookup"])
+            assert not any(item.get("call_id") == "spawn" for item in history)
+            if messages[-1] == "continue":
+                assert "child answer" in json.dumps(history)
+                assert "parent answer" not in json.dumps(history)
+                items = [test.message("child resumed")]
+            elif messages[-1] == "great-grandchild":
+                assert messages[-2] == "grandchild"
+                assert set(tools) == {test.MODEL_TOOL}
+                items = [test.message("delegated")]
+            else:
+                # Test a third generation, beyond the default depth, and
+                # ensure descendant forks preserve the chosen child model.
+                assert "spawn_agent" in tools
+                direct = messages[-1] == "child task"
+                task = "grandchild" if direct else "great-grandchild"
+                if "nested" not in outputs:
+                    items = [call("nested", "spawn_agent", message=task, fork_context=True)]
+                else:
+                    target = json.loads(outputs["nested"])["agent_id"]
+                    if "joined" not in outputs:
+                        items = [call("joined", "wait_agent", targets=[target])]
+                    else:
+                        status = json.loads(outputs["joined"])["status"]
+                        assert status[target]["completed"] == "delegated"
+                        items = [test.message("child answer" if direct else "delegated")]
+        else:
+            assert request["model"] == "fixture"
+            spec = tools["spawn_agent"]["parameters"]["properties"]
+            assert spec["model"]["enum"] == ["fixture", "fixture-fork"]
+            assert spec["fork_context"]["type"] == "boolean"
+            if messages == ["seed"]:
+                items = [test.message("prior answer")]
+            elif "lookup" not in outputs:
+                items = [test.call("lookup", "context lookup")]
+            elif "spawn" not in outputs:
+                items = [call("spawn", "spawn_agent", message="child task",
+                              model="fixture-fork", fork_context=True)]
+            else:
+                child = json.loads(outputs["spawn"])["agent_id"]
+                if "wait" not in outputs:
+                    items = [call("wait", "wait_agent", targets=[child])]
+                elif messages[-1] == "delegate":
+                    assert json.loads(outputs["wait"])["status"][child]["completed"] == "child answer"
+                    items = [test.message("parent answer")]
+                elif "again" not in outputs:
+                    items = [
+                        call("restore", "resume_agent", target=child),
+                        call("next", "send_input", target=child, message="continue"),
+                        call("again", "wait_agent", targets=[child]),
+                    ]
+                else:
+                    assert json.loads(outputs["again"])["status"][child]["completed"] == "child resumed"
+                    items = [test.message("parent resumed")]
+        self.start()
+        result = {"id": str(uuid4()), "output": [dict(item, id=str(uuid4())) for item in items]}
+        self.wfile.write(json.dumps(result).encode())
+
+
+def check_forked():
+    env = {"CODEX_AVAILABLE_MODELS": "fixture-fork", "CODEX_SUBAGENT_MAX_DEPTH": "3"}
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        server.RequestHandlerClass = Forked
+        with test.host(server, volume, extra_env=env) as url, session(url) as client:
+            tid = start(client)
+            client.turn(tid, "seed", "prior answer")
+            turn = client.turn(tid, "delegate", "parent answer", calls=("lookup",))
+            spawn = next(item for item in turn["items"] if item["id"] == "spawn")
+            assert spawn["model"] == "fixture-fork"
+        with test.host(server, volume, extra_env=env) as url, session(url) as client:
+            client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            client.turn(tid, "resume", "parent resumed")
+
+
 class OptOut(test.Mock):
     def respond(self, step):
         request = self.server.samples[-1]
@@ -272,6 +365,7 @@ def check_opt_out():
 def main():
     check_parent_interrupt()
     check_recursive()
+    check_forked()
     check_opt_out()
     with test.fixture() as server:
         server.RequestHandlerClass = Agents

@@ -21,6 +21,27 @@ pub use transport::EventServer;
 #[path = "../../../codex-mcp/src/mcp/tool_names.rs"]
 mod tool_names;
 
+/// A rejected or unavailable approval happens before the RPC can be sent.
+/// Recovery may safely report a failed call without operator reconciliation.
+#[derive(Debug)]
+pub(crate) struct ApprovalMissing;
+
+impl std::fmt::Display for ApprovalMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP call was not approved")
+    }
+}
+
+/// The RPC was attempted but no valid tool result was received.
+#[derive(Debug)]
+pub(crate) struct UnconfirmedCall;
+
+impl std::fmt::Display for UnconfirmedCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP call unconfirmed")
+    }
+}
+
 const LEGACY_VERSION: &str = "2025-06-18";
 const MODERN_VERSION: &str = "2026-07-28";
 const FLAT_NAME_LIMIT: usize = 64;
@@ -51,7 +72,7 @@ pub fn endpoint(key: &str) -> Result<Url> {
     checked_url(&env::var(key).ok().context("missing endpoint")?)
 }
 
-fn checked_url(raw: &str) -> Result<Url> {
+pub(crate) fn checked_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw)?;
     ensure!(
         url.host_str().is_some()
@@ -540,7 +561,9 @@ impl Mcp {
                 limit = std::time::Duration::from_millis(ms);
             }
         }
-        elicitation::approve(self.gate.as_ref(), server, raw, &args).await?;
+        elicitation::approve(self.gate.as_ref(), server, raw, &args)
+            .await
+            .context(ApprovalMissing)?;
         // Plugin configuration can change while the user reviews this call.
         ensure!(connection.enabled(), "MCP server disabled");
         let params = json!({"name":raw,"arguments":args});
@@ -557,6 +580,7 @@ impl Mcp {
                 .rpc_with_gate(id, "tools/call", params, self.gate.as_ref()),
         )
         .await
+        .context(UnconfirmedCall)
     }
 }
 

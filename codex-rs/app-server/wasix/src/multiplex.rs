@@ -37,6 +37,7 @@ struct Subscription {
 struct Inbox {
     sender: mpsc::Sender<String>,
     queue: Option<Queue>,
+    durable: bool,
     // Do not enqueue requests behind an operation that can end the worker.
     // A failed archive or delete reopens the inbox when its reply arrives.
     closing: Option<Value>,
@@ -99,6 +100,10 @@ impl Hub {
         }
     }
 
+    pub fn has_threads(&self) -> bool {
+        !self.threads.is_empty()
+    }
+
     pub fn room(&self) -> bool {
         self.threads.len() < MAX_THREADS
     }
@@ -109,6 +114,7 @@ impl Hub {
             sender,
             queue: Some(queue),
             closing: None,
+            ..
         }) = self.threads.get_mut(target)
         else {
             return vec![error(id, -32602, "Open the durable thread first")];
@@ -126,7 +132,10 @@ impl Hub {
         experimental: bool,
     ) {
         let id = thread.core.id.to_string();
-        let queue = thread.is_durable().then(|| Queue::new(thread.core.id));
+        let queue = thread
+            .store()
+            .filter(|_| experimental)
+            .map(|store| Queue::new(thread.core.id, store.clone()));
         let hooks = thread.core.hooks.clone();
         let updates = self
             .updates
@@ -138,6 +147,7 @@ impl Hub {
             Inbox {
                 sender: tx,
                 queue,
+                durable: thread.is_durable(),
                 closing: None,
             },
         );
@@ -242,7 +252,7 @@ impl Hub {
             _ if (crate::management::is_read(method) || method == "thread/attachment/list")
                 && !target
                     .and_then(|id| self.threads.get(id))
-                    .is_some_and(|inbox| inbox.queue.is_none()) =>
+                    .is_some_and(|inbox| !inbox.durable) =>
             {
                 return Ok(false);
             }
@@ -380,6 +390,7 @@ impl Hub {
                             sender,
                             queue: Some(queue),
                             closing: None,
+                            ..
                         }) = self.threads.get_mut(&source)
                         && let Some(warning) =
                             queue.completed(completed.as_deref().unwrap_or_default(), sender)

@@ -17,6 +17,8 @@ pub struct TurnProgress {
     /// The next request consumes a slot before sending, including on recovery.
     pub requests: usize,
     pub public: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) compacted: Option<Vec<ResponseItem>>,
     steps: Vec<CompletedStep>,
 }
 
@@ -54,12 +56,10 @@ impl TurnProgress {
         }
     }
 
-    /// Fold completed steps into a mid-turn compaction summary held by the
-    /// caller. Requests, public transcript and event receipts survive so
-    /// recovery and follow-up dedupe keep working; the summary itself lives
-    /// in the turn history, and a crash before commit replays the old
-    /// checkpoint and simply compacts again.
-    pub(super) fn fold_compacted(&mut self) {
+    /// Keep the new prefix and the steps it replaces in sync. Otherwise an
+    /// MCP checkpoint after compaction would resume with stale history.
+    pub(super) fn fold_compacted(&mut self, replacement: &[ResponseItem]) {
+        self.compacted = Some(replacement.to_vec());
         let receipts = self.event_receipts();
         self.steps = vec![CompletedStep {
             model: vec![],
@@ -81,7 +81,10 @@ impl TurnProgress {
     }
 
     pub(super) fn steer_event(&mut self, receipt: String, item: ResponseItem) -> Result<()> {
-        let step = self.steps.last_mut().context("follow-up before tool completion")?;
+        let step = self
+            .steps
+            .last_mut()
+            .context("follow-up before tool completion")?;
         ensure!(!step.answers.is_empty(), "follow-up before tool completion");
         step.steering.push(item);
         step.event_receipts.push(receipt);
@@ -89,7 +92,44 @@ impl TurnProgress {
     }
 
     pub(super) fn event_receipts(&self) -> Vec<String> {
-        self.steps.iter().flat_map(|step| step.event_receipts.iter().cloned()).collect()
+        self.steps
+            .iter()
+            .flat_map(|step| step.event_receipts.iter().cloned())
+            .collect()
+    }
+
+    /// Rebuild the next inference boundary using recorded results only. Use the
+    /// same output conversion and call ordering as live MCP dispatch.
+    pub fn resolve_mcp_step(
+        &mut self,
+        model: Vec<ResponseItem>,
+        results: Vec<codex_protocol::mcp::CallToolResult>,
+    ) -> Result<()> {
+        let mut results = results.into_iter();
+        let mut answers = Vec::new();
+        for item in &model {
+            match item {
+                ResponseItem::Reasoning { .. } => continue,
+                ResponseItem::Message { role, .. } if role == "assistant" => continue,
+                ResponseItem::FunctionCall { call_id, .. } => {
+                    let output = codex_protocol::models::ResponseInputItem::McpToolCallOutput {
+                        call_id: call_id.clone(),
+                        output: results.next().context("missing MCP result")?,
+                    };
+                    answers.push(
+                        super::turn_loop::response_input_to_response_item(&output)
+                            .context("invalid MCP result")?,
+                    );
+                }
+                _ => bail!("unexpected recovered model output"),
+            }
+        }
+        ensure!(
+            !answers.is_empty() && results.next().is_none(),
+            "unmatched MCP results"
+        );
+        self.record(model, answers);
+        Ok(())
     }
 
     pub(super) fn record(&mut self, model: Vec<ResponseItem>, answers: Vec<ResponseItem>) {
@@ -140,9 +180,17 @@ impl TurnProgress {
         call_ids: &mut HashSet<String>,
     ) -> Result<()> {
         ensure!(
-            self.steps.is_empty() || self.steps.len() < self.requests,
+            // A reconciled batch precedes the reservation for the next
+            // request. Each completed step still needs its own sampled slot.
+            self.steps.len() <= self.requests,
             "invalid checkpoint request count"
         );
+        if let Some(replacement) = &self.compacted {
+            ensure!(
+                super::CodexThread::is_compaction_checkpoint(replacement),
+                "invalid compacted history"
+            );
+        }
         if self.steps.is_empty() {
             return Ok(());
         }
@@ -371,12 +419,21 @@ mod tests {
             }))?,
         )?;
         progress.requests = 7;
-        progress.fold_compacted();
+        let summary = crate::wasix_compact::replacement(&[], "tool effects already committed");
+        progress.fold_compacted(&summary);
         assert_eq!(progress.requests, 7);
         assert_eq!(progress.event_receipts(), vec![String::from("receipt-1")]);
         assert_eq!(progress.items().count(), 0);
         let mut resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
         resumed.restore(&mut nested, &mut HashSet::new()).await?;
+        assert_eq!(resumed.compacted, Some(summary));
+        resumed.compacted = Some(vec![]);
+        assert!(
+            resumed
+                .restore(&mut nested, &mut HashSet::new())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

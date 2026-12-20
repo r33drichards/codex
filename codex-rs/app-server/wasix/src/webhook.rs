@@ -953,10 +953,8 @@ impl Receiver {
             self.hooks.clone(),
         )
         .await?;
-        let model = self
-            .provider
-            .client_for(thread.effective_model())
-            .await?;
+        let provider = self.provider.for_turn()?;
+        let model = provider.client_for(thread.effective_model()).await?;
         // Recheck after opening so a replica that loaded the thread after a
         // competing commit cannot append the same receipt at the next revision.
         if self.committed(id)? {
@@ -1051,7 +1049,7 @@ impl Receiver {
         let (staged, items) = {
             let mut tools = crate::tools::Tools::new(
                 &remote,
-                &self.provider,
+                &provider,
                 &thread,
                 &model.model,
                 &mut execution,

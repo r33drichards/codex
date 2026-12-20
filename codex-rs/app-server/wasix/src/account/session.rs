@@ -25,17 +25,17 @@ use token_data::{parse_chatgpt_jwt_claims, parse_jwt_expiration};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Login {
-    generation: Uuid,
+    pub(super) generation: Uuid,
     pub(super) revision: Uuid,
-    owner: [u8; 32],
+    pub(super) owner: [u8; 32],
     pub(super) account_id: String,
-    user_id: Option<String>,
-    email: Option<String>,
+    pub(super) user_id: Option<String>,
+    pub(super) email: Option<String>,
     plan: PlanType,
     pub(super) access_token: String,
     pub(super) refresh_token: String,
     expiry: Option<i64>,
-    rotated_at: i64,
+    pub(super) rotated_at: i64,
 }
 
 impl Login {
@@ -145,19 +145,13 @@ enum Refresh {
 
 impl Account {
     pub(crate) async fn current_login(&self) -> Result<Option<Uuid>> {
-        Ok(self
-            .vault
-            .lock()
-            .await?
-            .state
-            .active
-            .as_ref()
-            .map(|login| login.generation))
+        let guard = self.vault.lock().await?;
+        Ok(self.bound(&guard.state).map(|login| login.generation))
     }
 
     pub(crate) async fn session(self: &Arc<Self>) -> Result<Session> {
         let guard = self.vault.lock().await?;
-        let login = guard.state.active.as_ref().context("signed out")?;
+        let login = self.bound(&guard.state).context("signed out")?;
         Ok(Session {
             account: self.clone(),
             generation: login.generation,
@@ -195,7 +189,7 @@ impl Account {
         refresh: Refresh,
     ) -> Result<Option<Login>> {
         let mut guard = self.vault.lock().await?;
-        let Some(login) = &guard.state.active else {
+        let Some(login) = self.bound(&guard.state) else {
             return Ok(None);
         };
         ensure!(
@@ -210,17 +204,32 @@ impl Account {
             }
         };
         if let Some(reason) = reason {
-            match self.transport.refresh(&login.refresh_token, reason).await {
-                Ok(reply) => {
-                    let next = Login::from_tokens(reply, Some(login))?;
-                    guard.state.install(next)?;
-                }
-                Err(RefreshError::Invalid) => guard.state.active = None,
+            let next = match self.transport.refresh(&login.refresh_token, reason).await {
+                Ok(reply) => Some(Login::from_tokens(reply, Some(login))?),
+                Err(RefreshError::Invalid) => None,
                 Err(RefreshError::Transient) => bail!("unable to refresh ChatGPT authorization"),
+            };
+            if self.secondary.is_some() {
+                if next.is_none() {
+                    guard.state.selected_other = false;
+                }
+                guard.state.other = next;
+            } else {
+                if next.is_none() {
+                    guard.state.pending = None;
+                }
+                guard.state.active = next;
             }
             guard.save()?;
         }
-        Ok(guard.state.active.take())
+        Ok(self.bound(&guard.state).cloned())
+    }
+
+    pub(super) async fn validate_selection(self: &Arc<Self>, id: Uuid) -> Result<()> {
+        self.login(Some(id), Refresh::IfDue)
+            .await?
+            .context("signed out")?;
+        Ok(())
     }
 
     pub(super) async fn read(self: &Arc<Self>, force: bool) -> Result<Value> {
@@ -305,12 +314,7 @@ impl Session {
         // during that request must take effect before we submit a new prompt.
         ensure!(
             self.account
-                .vault
-                .lock()
-                .await?
-                .state
-                .active
-                .as_ref()
+                .bound(&self.account.vault.lock().await?.state)
                 .is_some_and(|current| current.revision == login.revision),
             "login changed"
         );
@@ -405,6 +409,32 @@ mod tests {
         assert_eq!(next.generation, login.generation);
         assert_ne!(next.revision, login.revision);
         assert_eq!(next.refresh_token, login.refresh_token);
+        Ok(())
+    }
+
+    #[test]
+    fn additional_logins_preserve_the_original_owner_and_vault_format() -> Result<()> {
+        // Legacy records have neither a saved grant nor a selection.
+        let mut state: State = serde_json::from_value(json!({
+            "owner":null,"active":null,"pending":null
+        }))?;
+        let first = Login::from_tokens(grant("alice", "work"), None)?;
+        let second = Login::from_tokens(grant("bob", "home"), None)?;
+        assert!(state.add(second.clone()).is_err());
+        state.install(first.clone())?;
+        assert!(state.add(first.clone()).is_err());
+        state.add(second.clone())?;
+        assert!(
+            state
+                .add(Login::from_tokens(grant("charlie", "school"), None)?)
+                .is_err()
+        );
+        state.selected_other = true;
+        let reopened: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+        assert_eq!(reopened.owner, Some(first.owner));
+        assert_eq!(reopened.active.unwrap().generation, first.generation);
+        assert!(reopened.selected_other);
+        assert_eq!(reopened.other.unwrap().generation, second.generation);
         Ok(())
     }
 

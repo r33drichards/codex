@@ -181,7 +181,7 @@ volume and pin `OIDC_SUBJECT` for a single owner.
 | `thread/list` | Returns thread metadata and read receipts. Filter by `includedThreadIds`, `excludedThreadIds`, `sourceKinds`, `modelProviders` or `cwd`. The optional `searchTerm` matches the name or opening prompt preview. |
 | `thread/read` | Send `threadId` to read metadata without opening a session. Set `includeTurns` to retrieve all committed public turns. See [history pages](HISTORY.md). |
 | `thread/name/set` | Set a nonempty `name`. Emits `thread/name/updated`. |
-| `thread/metadata/update` | Patch `gitInfo` fields `sha`, `branch` and `originUrl`. Omit fields to keep their value or send null to clear them. WASIX has no project registry. |
+| `thread/metadata/update` | Patch `gitInfo` fields `sha`, `branch` and `originUrl`. Omit fields to keep their value or send null to clear them. Assign or clear [project membership](ORGANIZATION.md#projects) with `projectId`. |
 | `thread/readState/update` | Send `operation` as `{"type":"read"}` or `{"type":"unread"}` with `expectedRevision` from the last read receipt. Stale revisions fail. The receipt is shared by the deployment, like its history. |
 | `thread/search` | Requires `searchTerm`. Case-insensitive substring search over public text returns a thread and snippet per match. |
 | `thread/fork` | Send `threadId` and optionally `lastTurnId` (inclusive) or `beforeTurnId` (exclusive). Opens an independent copy of a stored thread. Set `ephemeral: true` to keep the branch only in memory. Paginated ephemeral forks require `excludeTurns: true`. Schedules, child stores and live subscriptions are separate. |
@@ -189,7 +189,7 @@ volume and pin `OIDC_SUBJECT` for a single owner.
 | `thread/unarchive` | Send `threadId` to restore visibility. Resume separately. |
 | `thread/revert` | On the open thread, send `threadId` and `beforeTurnId` to remove that turn and later turns from active history. Retrieve the retained transcript with `thread/read` or `thread/turns/list`. |
 | `thread/rollback` | Send `threadId` and a positive `numTurns` to remove that many trailing records, including compactions. Returns the retained transcript. |
-| `thread/delete` | Permanently remove the durable thread, its child stores, pending settings, schedule and recovery journal. Independent forks and external effects remain. The server rejects nonempty `savedSideChatIds`. |
+| `thread/delete` | Permanently remove the durable thread, its child stores, pending settings, schedule and recovery journal. Independent forks and external effects remain. [Saved side chats](ORGANIZATION.md#saved-side-chats) survive unless explicitly included in `savedSideChatIds`. |
 
 List and search scan the volume. Both accept `archived` (default false),
 `sortKey` (`created_at`, `updated_at` or `recency_at`), `sortDirection` (`desc` or `asc`),

@@ -1,14 +1,19 @@
 //! Durable thread operations. Every mutation competes for the next immutable revision.
 mod attachments;
+pub(crate) mod catalog;
 pub(crate) mod records;
 mod scans;
 pub(crate) mod search;
 pub(crate) use crate::history::is_read;
-use crate::storage::{Snapshot, Store};
-use anyhow::{Context, Result, ensure};
+use crate::storage::Snapshot;
+use crate::storage::Store;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
 use codex_protocol::ThreadId;
 pub(crate) use scans::Scans;
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 
 pub fn metadata(id: ThreadId, s: &Snapshot, ephemeral: bool) -> Value {
     let created = s.created_at.unwrap_or_else(|| crate::millis() / 1000);
@@ -29,7 +34,9 @@ pub fn metadata(id: ThreadId, s: &Snapshot, ephemeral: bool) -> Value {
         "name":s.info.name,"gitInfo":s.info.git_info,"forkedFromId":s.info.forked_from,
         "historyMode":if s.paginated {"paginated"} else {"legacy"}, "daybreakEnabled":s.info.daybreak_enabled,"recencyAt":updated, "reasoningEffort":s.effort,
         "model":s.model,
-        "projectId":null,"modelProvider":"openai","createdAt":created,"updatedAt":updated,
+        "section":s.section,"sectionEnteredAt":s.section_entered_at,
+        "threadSource":s.info.side_chat.then_some("tui_side_chat"),"attachedToThreadId":s.attached_to,
+        "projectId":s.info.project_id,"modelProvider":"openai","createdAt":created,"updatedAt":updated,
         "status":{"type":"idle"},"cwd":"/","cliVersion":"0.1.0","source":"appServer","turns":[]})
 }
 
@@ -92,6 +99,7 @@ fn scan(
     let key = match p["sortKey"].as_str().unwrap_or("created_at") {
         "created_at" => "createdAt",
         "updated_at" | "recency_at" => "updatedAt",
+        "section_position" if p["sectionId"].is_string() => "sectionPosition",
         _ => anyhow::bail!("unknown sort"),
     };
     let included = id_filter(&p["includedThreadIds"])?;
@@ -112,32 +120,45 @@ fn scan(
         }
         _ => anyhow::bail!("invalid cwd filter"),
     };
+    let ascending =
+        p["sortDirection"] == "asc" || (p["sortDirection"].is_null() && key == "sectionPosition");
+    for field in ["sectionId", "projectId", "attachedToThreadId"] {
+        ensure!(p[field].is_null() || p[field].is_string(), "invalid filter");
+    }
     if !cwd
-        || [
-            "sectionId",
-            "projectId",
-            "ancestorThreadId",
-            "parentThreadId",
-            "attachedToThreadId",
-        ]
-        .iter()
-        .any(|key| !p[*key].is_null())
+        || ["ancestorThreadId", "parentThreadId"]
+            .iter()
+            .any(|key| !p[*key].is_null())
         || !filter("modelProviders", "openai")?
         || !filter("sourceKinds", "appServer")?
     {
         return Ok(json!({"data":[],"nextCursor":null,"backwardsCursor":null}));
     }
+    let catalog = catalog::Catalog::load(store)?;
     let mut rows = Vec::new();
     for id in store.ids()? {
         progress(None)?;
         if included.as_ref().is_some_and(|ids| !ids.contains(&id)) || excluded.contains(&id) {
             continue;
         }
-        let s = store.load(id)?;
+        let mut s = store.load(id)?;
         if s.archived != (p["archived"] == true) {
             continue;
         }
+        let position = catalog.apply(store, id, &mut s)?;
         let thread = metadata(id, &s, false);
+        if p.get("projectId")
+            .is_some_and(|v| *v != thread["projectId"])
+            || p.get("sectionId")
+                .is_some_and(|v| *v != thread["section"]["id"])
+            || if p["attachedToThreadId"].is_null() {
+                s.attached_to.is_some() && p["includeAttachedThreads"] != true
+            } else {
+                p["attachedToThreadId"] != thread["attachedToThreadId"]
+            }
+        {
+            continue;
+        }
         let row = if search {
             let Some(snippet) = search::snippet(&s, &term) else {
                 continue;
@@ -157,13 +178,16 @@ fn scan(
             progress(Some(&row))?;
         }
         rows.push((
-            (thread[key].as_u64().unwrap_or_default(), id.to_string()),
+            (
+                thread[key].as_u64().unwrap_or(position as u64),
+                id.to_string(),
+            ),
             row,
             read_state(id, &s),
         ));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    if p["sortDirection"] != "asc" {
+    if !ascending {
         rows.reverse();
     }
     let start = if p["cursor"].is_null() {
@@ -173,7 +197,7 @@ fn scan(
         // opened in the same second. Preserve the full ordering key.
         let anchor: (u64, String) = serde_json::from_str(raw)?;
         rows.partition_point(|r| {
-            if p["sortDirection"] == "asc" {
+            if ascending {
                 r.0 < anchor
             } else {
                 r.0 > anchor
@@ -260,7 +284,7 @@ pub fn request(
     }
     let id = ThreadId::from_string(p["threadId"].as_str().context("thread ID")?)?;
     ensure!(p["threadId"] == id.to_string(), "invalid ID");
-    let s = store.load(id)?;
+    let s = catalog::Catalog::snapshot(store, id)?;
     if method == "thread/attachment/list" {
         return Ok(Change::Reply(attachments::list(id, &s, p)?));
     }
@@ -279,9 +303,18 @@ pub fn request(
         ensure!(
             (p["ephemeral"].is_null() || p["ephemeral"].is_boolean())
                 && p["path"].is_null()
-                && p["attachToSource"] != true
+                && (p["attachToSource"].is_null() || p["attachToSource"].is_boolean())
                 && p["experimentalPredictionMode"] != true,
             "unsupported fork options"
+        );
+        let side_chat = p["attachToSource"] == true;
+        ensure!(
+            !side_chat
+                || (s.paginated
+                    && p["threadSource"] == "tui_side_chat"
+                    && p["ephemeral"] != true
+                    && p["deferGoalContinuation"] != true),
+            "invalid side chat"
         );
         let keep = if !p["beforeTurnId"].is_null() {
             ensure!(p["lastTurnId"].is_null(), "ambiguous boundary");
@@ -299,7 +332,7 @@ pub fn request(
             ensure!(p["deferGoalContinuation"] != true, "no deferred goals");
             return Ok(Change::EphemeralFork(store.ephemeral_fork(id, &s, keep)?));
         }
-        return Ok(Change::Fork(store.change(id, &s, keep, false, true)?));
+        return Ok(Change::Fork(store.fork_thread(id, &s, keep, side_chat)?));
     }
     ensure!(
         crate::journal::Journal::open(store, id)?.active().is_none(),
@@ -312,12 +345,29 @@ pub fn request(
         return attachments::edit(store, id, &s, method, p);
     }
     if method == "thread/delete" {
-        ensure!(
-            p["savedSideChatIds"].is_null()
-                || p["savedSideChatIds"].as_array().is_some_and(Vec::is_empty),
-            "unsupported side chats"
-        );
-        store.delete(id, s.revision)?;
+        // A fork is an independent durable thread. Only explicitly named,
+        // verified attached TUI forks can be included in this deletion.
+        let mut children = Vec::new();
+        for child in id_filter(&p["savedSideChatIds"])?.unwrap_or_default() {
+            let snapshot = store.load(child)?;
+            ensure!(
+                snapshot.info.side_chat
+                    && snapshot.info.forked_from == Some(id.to_string())
+                    && child != id
+                    && !children.iter().any(|(other, _)| *other == child)
+                    && crate::journal::Journal::open(store, child)?
+                        .active()
+                        .is_none(),
+                "invalid saved side chat"
+            );
+            children.push((child, snapshot.revision));
+        }
+        if children.is_empty() {
+            store.delete(id, s.revision)?;
+        } else {
+            children.push((id, s.revision));
+            store.delete_group(&children)?;
+        }
         return Ok(Change::Reply(json!({})));
     }
     if method == "thread/readState/update" {
@@ -360,7 +410,7 @@ pub fn request(
         n - count as usize
     };
     store.change(id, &s, keep, false, false)?;
-    let restored = store.load(id)?;
+    let restored = catalog::Catalog::snapshot(store, id)?;
     let mut thread = metadata(id, &restored, false);
     if method == "thread/rollback" {
         thread["turns"] = json!(restored.turns);
@@ -373,8 +423,11 @@ pub fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{read, turns};
-    use crate::storage::tests::{completed, messages, with_store};
+    use crate::history::read;
+    use crate::history::turns;
+    use crate::storage::tests::completed;
+    use crate::storage::tests::messages;
+    use crate::storage::tests::with_store;
 
     #[test]
     fn metadata_updates_are_persistent_and_do_not_change_history() -> Result<()> {

@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use codex_core::{ModelClient, RemoteTools, TurnProgress};
 use codex_hooks::Hooks;
-use codex_protocol::{ThreadId, protocol::AgentStatus};
+use codex_protocol::{ThreadId, models::ResponseItem, protocol::AgentStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -23,32 +23,51 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const MAX_CHILDREN: usize = 8;
-// The interactive thread is depth 0. Grandchildren can use MCP but cannot delegate.
-const MAX_DEPTH: usize = 2;
+// The root thread is depth 0. Active ancestors keep their worker slots.
+const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_MESSAGES: usize = 8;
 const MAX_BYTES: usize = 16 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(MAX_CHILDREN);
 
 struct Settings {
-    enabled: bool,
+    max_depth: usize,
     persistent: bool,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
+fn parse_max_depth(value: Option<&str>) -> Result<usize> {
+    let depth = value
+        .map(str::parse::<usize>)
+        .transpose()
+        .context("invalid CODEX_SUBAGENT_MAX_DEPTH")?
+        .unwrap_or(DEFAULT_MAX_DEPTH);
+    ensure!(
+        depth <= MAX_CHILDREN,
+        "CODEX_SUBAGENT_MAX_DEPTH must be between 0 and {MAX_CHILDREN}"
+    );
+    Ok(depth)
+}
+
 pub fn init() -> Result<()> {
-    let enabled = crate::flag("CODEX_SUBAGENTS", true)?;
+    let depth = std::env::var("CODEX_SUBAGENT_MAX_DEPTH").ok();
+    let max_depth = parse_max_depth(depth.as_deref())?;
+    let enabled = crate::flag("CODEX_SUBAGENTS", true)? && max_depth != 0;
     let persistent = crate::flag("CODEX_PERSISTENT_SUBAGENTS", true)? && enabled;
     SETTINGS
         .set(Settings {
-            enabled,
+            max_depth: if enabled { max_depth } else { 0 },
             persistent,
         })
         .map_err(|_| anyhow::anyhow!("subagents already configured"))
 }
 
 pub fn enabled() -> bool {
-    SETTINGS.get().is_some_and(|s| s.enabled)
+    max_depth() != 0
+}
+
+fn max_depth() -> usize {
+    SETTINGS.get().map_or(0, |s| s.max_depth)
 }
 
 pub fn persistent() -> bool {
@@ -60,7 +79,7 @@ pub(crate) struct Parked(Arc<std::sync::Mutex<Option<(BTreeMap<String, Child>, A
 
 pub struct Agents {
     parent: Option<(Store, ThreadId, Parked)>,
-    /// Children inherit their immediate parent's effective model.
+    /// Default for children without an explicit model.
     parent_model: String,
     depth: usize,
     enabled: bool,
@@ -93,7 +112,7 @@ impl Agents {
         remote: &Mcp,
         depth: usize,
     ) -> Self {
-        let enabled = depth < MAX_DEPTH && enabled();
+        let enabled = depth < max_depth();
         let parent = thread
             .store
             .clone()
@@ -133,11 +152,14 @@ impl Agents {
             .transpose()
     }
 
-    async fn start_child(&self, id: ThreadId, resume: bool) -> Result<Child> {
-        ensure!(
-            self.enabled && self.depth < MAX_DEPTH,
-            "delegation disabled"
-        );
+    async fn start_child(
+        &self,
+        id: ThreadId,
+        resume: bool,
+        requested: Option<&str>,
+        fork: Option<Vec<ResponseItem>>,
+    ) -> Result<Child> {
+        ensure!(self.enabled, "delegation disabled");
         ensure!(self.children.len() < MAX_CHILDREN, "too many children");
         // Never wait on a slot here. All live parents could be holding slots
         // while trying to delegate to the next level.
@@ -151,9 +173,26 @@ impl Agents {
         let selected = previous
             .as_ref()
             .and_then(|snapshot| snapshot.model.as_deref())
+            .or(requested)
             .unwrap_or(&self.parent_model);
+        ensure!(
+            self.provider
+                .available_models()
+                .iter()
+                .any(|model| model == selected),
+            "child model unavailable"
+        );
         let model = self.provider.client_for(selected).await?;
-        Child::start(self, id, store, previous, model, slot)
+        let mut snapshot = previous.unwrap_or_default();
+        if !resume {
+            snapshot.history = fork.unwrap_or_default();
+            if let Some(store) = &store {
+                store.create_child(id, model.model.clone(), &snapshot.history)?;
+            }
+        }
+        // Legacy records without a selection inherit the model until their first commit.
+        snapshot.model = Some(model.model.clone());
+        Ok(Child::start(self, id, store, snapshot, resume, model, slot))
     }
 
     pub fn handles(&self, name: &str) -> bool {
@@ -196,12 +235,15 @@ impl Agents {
             }})
         };
         let mut delegate = format!(
-            "Delegate a task to an isolated child with your remote tools. It only sees your message. Up to {MAX_CHILDREN} live agents across all delegations and {MAX_MESSAGES} submissions per turn."
+            "Delegate a task to an isolated child with your remote tools. It sees only your message unless you request fork_context. Up to {MAX_CHILDREN} live agents across all delegations and {MAX_MESSAGES} submissions per turn."
         );
-        if self.depth + 1 == MAX_DEPTH {
+        if self.depth + 1 >= max_depth() {
             delegate.push_str(" Your children cannot delegate further.");
         } else {
-            delegate.push_str(" Children can delegate one more level.");
+            delegate.push_str(&format!(
+                " Children can delegate up to {} more level(s).",
+                max_depth() - self.depth - 1
+            ));
         }
         if self.parent.is_some() {
             delegate.push_str(" Live children continue between turns on this socket. Use list_agents and resume_agent after reconnect. Close idle children to free slots.");
@@ -212,7 +254,10 @@ impl Agents {
             tool(
                 "spawn_agent",
                 &delegate,
-                json!({"message":message,"timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Optional child turn timeout; omit for no timeout. Timeout is reported as an error status, not a crash."}}),
+                json!({"message":message,
+                       "timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Optional child turn timeout. Omit for no timeout. Expiration returns an error status."},
+                       "model":{"type":"string","enum":self.provider.available_models(),"description":"Optional child model. Defaults to your model."},
+                       "fork_context":{"type":"boolean","description":"Copy your current conversation, including completed tool results, before the task. Defaults to false."}}),
                 &["message"],
             ),
             tool(
@@ -247,7 +292,12 @@ impl Agents {
         tools
     }
 
-    pub async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
+    pub async fn call(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        fork: Option<Vec<ResponseItem>>,
+    ) -> Result<Value> {
         ensure!(self.handles(name), "unavailable agent tool");
         match name {
             "list_agents" => {
@@ -261,17 +311,29 @@ impl Agents {
                 let id = ThreadId::from_string(&target)?;
                 ensure!(id.to_string() == target, "invalid ID");
                 if !self.children.contains_key(&target) {
-                    let child = self.start_child(id, true).await?;
+                    let child = self.start_child(id, true, None, None).await?;
                     self.children.insert(target.clone(), child);
                 }
                 Ok(json!({"agent_id":target,"status":self.children[&target].status()}))
             }
             "spawn_agent" => {
-                let Spawn { message, timeout_ms } = serde_json::from_value(arguments)?;
-                self.check_message(&message)?;
+                let Spawn {
+                    message,
+                    timeout_ms,
+                    model,
+                    fork_context,
+                } = serde_json::from_value(arguments)?;
+                self.check_message(&message, timeout_ms)?;
+                ensure!(fork_context == fork.is_some(), "missing parent context");
                 let id = ThreadId::new();
-                let mut child = self.start_child(id, false).await?;
-                child.submit(message, false, self.guard.clone(), timeout_ms)?;
+                let mut child = self.start_child(id, false, model.as_deref(), fork).await?;
+                child.submit(
+                    message,
+                    false,
+                    self.guard.clone(),
+                    &self.provider,
+                    timeout_ms,
+                )?;
                 let key = id.to_string();
                 self.children.insert(key.clone(), child);
                 self.spawned = Some(key.clone());
@@ -285,9 +347,15 @@ impl Agents {
                     interrupt,
                     timeout_ms,
                 } = serde_json::from_value(arguments)?;
-                self.check_message(&message)?;
+                self.check_message(&message, timeout_ms)?;
                 let child = self.children.get_mut(&target).context("unknown child")?;
-                let id = child.submit(message, interrupt, self.guard.clone(), timeout_ms)?;
+                let id = child.submit(
+                    message,
+                    interrupt,
+                    self.guard.clone(),
+                    &self.provider,
+                    timeout_ms,
+                )?;
                 self.messages += 1;
                 Ok(json!({"submission_id":id}))
             }
@@ -322,7 +390,11 @@ impl Agents {
         }
     }
 
-    fn check_message(&self, message: &str) -> Result<()> {
+    fn check_message(&self, message: &str, timeout_ms: Option<u64>) -> Result<()> {
+        ensure!(
+            timeout_ms.is_none_or(|ms| (1..=86_400_000).contains(&ms)),
+            "invalid timeout_ms"
+        );
         ensure!(self.messages < MAX_MESSAGES, "submission limit");
         ensure!(
             !message.trim().is_empty() && message.len() <= MAX_BYTES,
@@ -422,9 +494,11 @@ impl Agents {
             Some(true) => "completed",
             Some(false) => "failed",
         };
+        let model = (name == "spawn_agent" && done != Some(false))
+            .then(|| args["model"].as_str().unwrap_or(&self.parent_model));
         json!({"id":call_id,"type":"collabAgentToolCall","tool":tool,"status":status,
                "senderThreadId":sender,"receiverThreadIds":states.keys().collect::<Vec<_>>(),
-               "agentsStates":states,"prompt":null,"model":null,"reasoningEffort":null})
+               "agentsStates":states,"prompt":null,"model":model,"reasoningEffort":null})
     }
 }
 
@@ -434,6 +508,9 @@ struct Spawn {
     message: String,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    model: Option<String>,
+    #[serde(default)]
+    fork_context: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -459,6 +536,7 @@ struct Close {
 
 struct Submission {
     timeout_ms: Option<u64>,
+    provider: Provider,
     guard: Option<Guard>,
     id: Uuid,
     epoch: usize,
@@ -478,11 +556,12 @@ impl Child {
         parent: &Agents,
         id: ThreadId,
         store: Option<Store>,
-        previous: Option<Snapshot>,
+        snapshot: Snapshot,
+        resume: bool,
         model: ModelClient,
         slot: SemaphorePermit<'static>,
-    ) -> Result<Self> {
-        let provider = parent.provider.clone();
+    ) -> Self {
+        let mut provider = parent.provider.clone();
         let hooks = parent.hooks.clone();
         let changed = parent.changed.clone();
         let depth = parent.depth + 1;
@@ -491,21 +570,6 @@ impl Child {
         let allow_remote = parent.allow_remote;
         let (queue, mut jobs) = mpsc::channel::<Submission>(MAX_MESSAGES);
         let (epoch, mut cancel) = watch::channel(0);
-        let resume = previous.is_some();
-        let snapshot = if let Some(mut snapshot) = previous {
-            // Legacy records have no selection. Persist the inherited model
-            // on the next commit, just as for a newly spawned worker.
-            snapshot.model.get_or_insert_with(|| model.model.clone());
-            snapshot
-        } else {
-            if let Some(s) = &store {
-                s.create_with_settings(id, None, Some(model.model.clone()))?;
-            }
-            Snapshot {
-                model: Some(model.model.clone()),
-                ..Snapshot::default()
-            }
-        };
         let initial = if resume {
             snapshot
                 .turns
@@ -520,7 +584,9 @@ impl Child {
         let (report, progress) = watch::channel((Uuid::nil(), initial));
         let task = tokio::spawn(async move {
             let _slot = slot;
-            let session = hooks.lifecycle.session(id, &model.model);
+            let selected = model.model.clone();
+            let session = hooks.lifecycle.session(id, &selected);
+            let mut model = model;
             if session.start(resume).await.is_ok() {
                 let mut thread = Thread::child(id, store, snapshot, &provider.model, hooks.clone());
                 let mut remote = (!allow_remote).then(Mcp::empty);
@@ -531,6 +597,12 @@ impl Child {
                     let turn = job.id.to_string();
                     let running = async {
                         thread.check_writable()?;
+                        // A parked worker can outlive a gateway edit. Pin each job
+                        // and its descendants to the submitting turn's route.
+                        if job.provider.routing_fingerprint() != provider.routing_fingerprint() {
+                            model = job.provider.client_for(&selected).await?;
+                            provider = job.provider;
+                        }
                         if remote.is_none() {
                             remote = Some(Mcp::open(provider.http.clone()).await?);
                         }
@@ -589,17 +661,23 @@ impl Child {
             jobs.close();
             changed.notify_one();
         });
-        Ok(Self {
+        Self {
             queue,
             epoch,
             latest: Uuid::nil(),
             progress,
             task,
-        })
+        }
     }
 
-    fn submit(&mut self, message: String, interrupt: bool, guard: Option<Guard>, timeout_ms: Option<u64>) -> Result<Uuid> {
-        ensure!(timeout_ms.is_none_or(|ms| (1..=86_400_000).contains(&ms)), "invalid timeout_ms");
+    fn submit(
+        &mut self,
+        message: String,
+        interrupt: bool,
+        guard: Option<Guard>,
+        provider: &Provider,
+        timeout_ms: Option<u64>,
+    ) -> Result<Uuid> {
         let slot = self.queue.try_reserve()?;
         let mut epoch = *self.epoch.borrow();
         if interrupt {
@@ -609,6 +687,7 @@ impl Child {
         self.latest = Uuid::new_v4();
         slot.send(Submission {
             timeout_ms,
+            provider: provider.clone(),
             guard,
             id: self.latest,
             epoch,
@@ -673,7 +752,29 @@ impl RemoteTools for ChildTools<'_> {
             .then(|| self.agents.item(self.id, id, name, args, done))
     }
 
+    async fn call_host(
+        &mut self,
+        _id: &str,
+        name: &str,
+        args: Value,
+        _nested: &mut codex_core::NestedTools,
+        fork: Option<Vec<ResponseItem>>,
+    ) -> Result<Value> {
+        self.dispatch(name, args, fork).await
+    }
+
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        self.dispatch(name, args, None).await
+    }
+}
+
+impl ChildTools<'_> {
+    async fn dispatch(
+        &mut self,
+        name: &str,
+        args: Value,
+        fork: Option<Vec<ResponseItem>>,
+    ) -> Result<Value> {
         if self.agents.handles(name) {
             // After the root turn commits, durable children can still collect
             // results and release workers. Starting work requires a current
@@ -683,7 +784,7 @@ impl RemoteTools for ChildTools<'_> {
             {
                 guard.check()?;
             }
-            self.agents.call(name, args).await
+            self.agents.call(name, args, fork).await
         } else {
             RemoteTools::call(self.remote, name, args).await
         }
@@ -720,6 +821,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegation_depth_defaults_to_two_and_respects_the_worker_budget() -> Result<()> {
+        assert_eq!(parse_max_depth(None)?, 2);
+        assert_eq!(parse_max_depth(Some("0"))?, 0);
+        assert_eq!(parse_max_depth(Some("8"))?, 8);
+        for bad in ["9", "-1", "", "three"] {
+            assert!(parse_max_depth(Some(bad)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_accepts_a_timeout_alongside_model_and_context() -> Result<()> {
+        let spawn: Spawn = serde_json::from_value(json!({
+            "message": "work", "timeout_ms": 2000, "model": "child", "fork_context": true
+        }))?;
+        assert_eq!(spawn.timeout_ms, Some(2000));
+        assert_eq!(spawn.model.as_deref(), Some("child"));
+        assert!(spawn.fork_context);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_prefix_survives_resume_and_does_not_create_a_public_turn() -> Result<()> {
+        use crate::storage::tests::{completed, messages, with_store};
+
+        with_store(|store, parent| {
+            let children = store.child_store(parent)?;
+            let child = ThreadId::new();
+            let prefix = messages()?;
+            children.create_child(child, "child-model".into(), &prefix)?;
+            let initial = children.load(child)?;
+            assert!(initial.turns.is_empty());
+            assert_eq!(initial.history, prefix);
+            children.append(child, 0, &messages()?, &completed(1))?;
+            let restored = children.load(child)?;
+            assert_eq!(restored.history, [prefix, messages()?].concat());
+            assert_eq!(restored.turns.len(), 1);
+            assert_eq!(restored.model.as_deref(), Some("child-model"));
+            let context = children
+                .root()
+                .join(child.to_string())
+                .join("context/record");
+            std::fs::write(context, b"[]")?;
+            assert!(children.load(child).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn parked_child_can_collect_results_but_cannot_submit_more_work() -> Result<()> {
         use crate::storage::tests::{completed, messages, with_store};
 
@@ -731,6 +881,7 @@ mod tests {
                 store.create(root)?;
                 let guard = Guard::Ordinary(store.clone(), root, 0);
                 let provider = Provider {
+                    gateway: None,
                     http: reqwest::Client::new(),
                     account: None,
                     model: "fixture".into(),
@@ -787,6 +938,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_does_not_reset_the_child_submission_limit() -> Result<()> {
         let provider = Provider {
+            gateway: None,
             http: reqwest::Client::new(),
             account: None,
             model: "fixture".into(),
@@ -803,7 +955,7 @@ mod tests {
         assert!(agents.restore_submissions(MAX_MESSAGES + 1).is_err());
         agents.restore_submissions(MAX_MESSAGES)?;
         assert_eq!(agents.submission_count(), MAX_MESSAGES);
-        assert!(agents.check_message("more work").is_err());
+        assert!(agents.check_message("more work", None).is_err());
         assert!(agents.restore_submissions(0).is_err());
         Ok(())
     }

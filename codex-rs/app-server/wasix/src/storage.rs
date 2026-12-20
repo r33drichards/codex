@@ -41,6 +41,9 @@ pub(crate) struct ThreadInfo {
     #[serde(alias = "gitInfo")]
     pub git_info: Value,
     pub forked_from: Option<String>,
+    pub project_id: Option<String>,
+    pub project_revision: usize,
+    pub side_chat: bool,
     #[serde(alias = "daybreakEnabled")]
     pub daybreak_enabled: Option<bool>,
     #[serde(alias = "readThrough")]
@@ -64,6 +67,10 @@ pub struct Snapshot {
     pub(crate) attachments: Vec<Attachment>,
     pub(crate) paginated: bool,
     pub(crate) info: ThreadInfo,
+    // Project / section metadata is projected only for app-server display reads.
+    pub(crate) section: Value,
+    pub(crate) section_entered_at: Option<u64>,
+    pub(crate) attached_to: Option<ThreadId>,
     pub revision: usize,
     pub archived: bool,
     pub receipts: Vec<Value>,
@@ -99,6 +106,18 @@ struct ThreadHeader {
     paginated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forked_from: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_context: Option<ForkContext>,
+}
+
+// The inherited prefix is immutable and private to this child. It consumes
+// the usual history budget without inventing a completed child turn.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ForkContext {
+    checkpoint: Checkpoint,
+    checksum: [u8; CHECKSUM_BYTES],
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -219,6 +238,7 @@ impl ThreadInfo {
     fn for_fork(&self, id: ThreadId) -> Self {
         Self {
             forked_from: Some(id.to_string()),
+            project_id: self.project_id.clone(),
             name: self.name.clone(),
             git_info: self.git_info.clone(),
             daybreak_enabled: self.daybreak_enabled,
@@ -274,6 +294,17 @@ impl Store {
         model: Option<String>,
         paginated: bool,
     ) -> Result<()> {
+        self.create_in_project(id, effort, model, paginated, None)
+    }
+
+    pub(crate) fn create_in_project(
+        &self,
+        id: ThreadId,
+        effort: Option<Effort>,
+        model: Option<String>,
+        paginated: bool,
+        project_id: Option<String>,
+    ) -> Result<()> {
         let key = id.to_string();
         self.publish(
             &self.root.join(&key),
@@ -284,7 +315,43 @@ impl Store {
                 model,
                 paginated,
                 forked_from: None,
+                project_id,
+                fork_context: None,
             })?,
+        )
+    }
+
+    pub(crate) fn create_child(
+        &self,
+        id: ThreadId,
+        model: String,
+        history: &[ResponseItem],
+    ) -> Result<()> {
+        if history.is_empty() {
+            return self.create_with_settings(id, None, Some(model));
+        }
+        let bytes = serde_json::to_vec(&(history, output_flags(history)))?;
+        ensure!(
+            bytes.len() < MAX_BYTES && history.len() <= MAX_ITEMS - 2,
+            "fork context too large"
+        );
+        let header = ThreadHeader {
+            id: id.to_string(),
+            created_at: crate::millis() / 1000,
+            model: Some(model),
+            effort: None,
+            paginated: false,
+            project_id: None,
+            forked_from: None,
+            fork_context: Some(ForkContext {
+                checkpoint: (bytes.len(), history.len()),
+                checksum: Sha1::digest(&bytes).into(),
+            }),
+        };
+        self.publish_with_context(
+            &self.root.join(id.to_string()),
+            &serde_json::to_vec(&header)?,
+            Some(&bytes),
         )
     }
 
@@ -295,9 +362,12 @@ impl Store {
         // gap must fail the resume, never silently truncate the conversation.
         let mut latest = 0;
         for (index, entry) in fs::read_dir(&path)?.enumerate() {
-            ensure!(index <= MAX_TURNS, "too many thread entries");
+            ensure!(
+                index <= MAX_TURNS + usize::from(header.fork_context.is_some()),
+                "too many thread entries"
+            );
             let name = entry?.file_name();
-            if name == "record" {
+            if name == "record" || (name == "context" && header.fork_context.is_some()) {
                 continue;
             }
             let revision = positive_id(name.to_str().context("invalid revision name")?)?;
@@ -309,6 +379,7 @@ impl Store {
             paginated: header.paginated,
             info: ThreadInfo {
                 forked_from: header.forked_from.map(|v| v.to_string()),
+                project_id: header.project_id,
                 ..Default::default()
             },
             effort,
@@ -317,6 +388,22 @@ impl Store {
         };
         let mut live: Vec<Delta> = Vec::new();
         let mut progress = (0, 0);
+        if let Some(prefix) = header.fork_context {
+            let bytes = read_record(&path.join("context"), MAX_BYTES)?;
+            ensure!(
+                prefix.checksum[..] == Sha1::digest(&bytes)[..],
+                "corrupt fork context"
+            );
+            let (mut history, flags): (Vec<ResponseItem>, Vec<Option<bool>>) =
+                serde_json::from_slice(&bytes)?;
+            restore_flags(&mut history, flags)?;
+            ensure!(
+                (bytes.len(), history.len()) == prefix.checkpoint,
+                "invalid fork context"
+            );
+            snapshot.history = history;
+            progress = prefix.checkpoint;
+        }
         for revision in 1..=latest {
             let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
             ensure!(delta.before == progress, "inconsistent thread history");
@@ -426,8 +513,6 @@ impl Store {
         fork: bool,
     ) -> Result<ThreadId> {
         ensure!(keep <= snapshot.turns.len(), "invalid boundary");
-        let (path, header) = self.thread_path(id)?;
-        let (initial_effort, initial_model) = (header.effort, header.model);
         let revisions = &snapshot.retained[..keep];
         if !fork {
             let active = revisions.last().map_or(0, |r| r.1);
@@ -435,6 +520,19 @@ impl Store {
             self.append(id, snapshot.revision, &[], &control)?;
             return Ok(id);
         }
+        self.fork_thread(id, snapshot, keep, false)
+    }
+
+    pub(crate) fn fork_thread(
+        &self,
+        id: ThreadId,
+        snapshot: &Snapshot,
+        keep: usize,
+        side_chat: bool,
+    ) -> Result<ThreadId> {
+        let (path, header) = self.thread_path(id)?;
+        let (initial_effort, initial_model) = (header.effort, header.model);
+        let revisions = snapshot.retained.get(..keep).context("bad fork boundary")?;
         let target = ThreadId::new();
         let stage = Store {
             root: self.root.join(format!(".fork-{target}")),
@@ -457,7 +555,8 @@ impl Store {
                     d.model,
                 )?;
             }
-            let info = snapshot.info.for_fork(id);
+            let mut info = snapshot.info.for_fork(id);
+            info.side_chat = side_chat;
             let mut copy = snapshot.attachments.clone();
             for a in &mut copy {
                 a.id = uuid::Uuid::now_v7().to_string();
@@ -477,40 +576,55 @@ impl Store {
         Ok(target)
     }
 
-    /// An atomic rename removes the thread from discovery and fences future
-    /// commits. If another writer won just before the rename, put it back.
     pub(crate) fn delete(&self, id: ThreadId, revision: usize) -> Result<()> {
-        let key = id.to_string();
-        let path = self.root.join(&key);
+        self.delete_group(&[(id, revision)])
+    }
+
+    // Fence each member with a rename. If a concurrent writer won any
+    // revision, restore all previously staged threads before returning.
+    pub(crate) fn delete_group(&self, members: &[(ThreadId, usize)]) -> Result<()> {
+        let mut retired = Vec::new();
         let mut dependents = Vec::new();
-        for root in [
-            self.heartbeat_root(),
-            self.recovery_root(),
-            self.root.join("children"),
-            self.root.join("pending-settings-v1"),
-        ] {
-            if root.try_exists()? {
-                directory(&root)?;
-                let child = root.join(&key);
-                if child.try_exists()? {
-                    directory(&child)?;
-                    dependents.push(child);
+        let result = (|| -> Result<()> {
+            for &(id, revision) in members {
+                let key = id.to_string();
+                let path = self.root.join(&key);
+                let stage = self.root.join(format!(".delete-{}", ThreadId::new()));
+                fs::rename(&path, &stage)?;
+                let next = stage.join((revision + 1).to_string());
+                retired.push((path, stage));
+                ensure!(!next.try_exists()?, "stale thread revision");
+                for root in [
+                    self.heartbeat_root(),
+                    self.recovery_root(),
+                    self.root.join("children"),
+                    self.root.join("pending-settings-v1"),
+                    self.root.join("queues-v1"),
+                ] {
+                    if root.try_exists()? {
+                        directory(&root)?;
+                        let child = root.join(&key);
+                        if child.try_exists()? {
+                            directory(&child)?;
+                            dependents.push(child);
+                        }
+                    }
                 }
             }
-        }
-        let retired = self.root.join(format!(".delete-{}", ThreadId::new()));
-        fs::rename(&path, &retired)?;
-        if !matches!(
-            retired.join((revision + 1).to_string()).try_exists(),
-            Ok(false)
-        ) {
-            fs::rename(&retired, &path)?;
-            anyhow::bail!("stale thread revision")
+            Ok(())
+        })();
+        if let Err(err) = result {
+            for (path, stage) in retired.iter().rev() {
+                fs::rename(stage, path)?;
+            }
+            return Err(err);
         }
         for child in dependents {
             remove_tree(&child)?;
         }
-        remove_tree(&retired)?;
+        for (_, stage) in retired {
+            remove_tree(&stage)?;
+        }
         Ok(())
     }
 
@@ -583,12 +697,14 @@ impl Store {
         model: Option<String>,
     ) -> Result<()> {
         ensure!(expected_revision < MAX_TURNS, "thread turn limit reached");
-        let (path, _) = self.thread_path(id)?;
+        let (path, header) = self.thread_path(id)?;
         let revision = expected_revision + 1;
         let destination = path.join(revision.to_string());
         // One read of the prior turn suffices, regardless of thread length.
         let before = if expected_revision == 0 {
-            (0, 0)
+            header
+                .fork_context
+                .map_or((0, 0), |prefix| prefix.checkpoint)
         } else {
             let prior = read_delta(&path, id, expected_revision, MAX_BYTES)?;
             ensure!(
@@ -609,14 +725,7 @@ impl Store {
             settings_generation,
             model,
         };
-        let success: Vec<_> = items
-            .iter()
-            .filter_map(|item| match item {
-                ResponseItem::FunctionCallOutput { output, .. }
-                | ResponseItem::CustomToolCallOutput { output, .. } => Some(output.success),
-                _ => None,
-            })
-            .collect();
+        let success = output_flags(items);
         let mut bytes = vec![0; CHECKSUM_BYTES];
         if let Some(snapshot) = code_mode {
             ensure!(!is_compaction(turn), "unexpected compaction state");
@@ -679,11 +788,20 @@ impl Store {
                     effort,
                     paginated,
                     forked_from,
+                    project_id: None,
+                    fork_context: None,
                     model: None,
                 }
             }
         };
         ensure!(header.id == id.to_string(), "wrong thread header");
+        if let Some(prefix) = &header.fork_context {
+            let (bytes, items) = prefix.checkpoint;
+            ensure!(
+                bytes < MAX_BYTES && items <= MAX_ITEMS - 2,
+                "invalid fork checkpoint"
+            );
+        }
         Ok((path, header))
     }
 
@@ -1104,6 +1222,15 @@ impl Store {
     }
 
     pub(crate) fn publish(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
+        self.publish_with_context(destination, bytes, None)
+    }
+
+    fn publish_with_context(
+        &self,
+        destination: &Path,
+        bytes: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<()> {
         // Also reject a pre-existing empty directory or dangling symlink.
         match fs::symlink_metadata(destination) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1120,16 +1247,42 @@ impl Store {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
+            if let Some(context) = context {
+                self.publish(&stage.join("context"), context)?;
+            }
             // The rename arbitrates simultaneous writers to the same slot.
             fs::rename(&stage, destination).context("thread revision conflict or volume error")?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_dir(&stage);
+            let _ = remove_tree(&stage);
         }
         result
     }
+}
+
+fn output_flags(items: &[ResponseItem]) -> Vec<Option<bool>> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. } => Some(output.success),
+            _ => None,
+        })
+        .collect()
+}
+
+fn restore_flags(items: &mut [ResponseItem], flags: Vec<Option<bool>>) -> Result<()> {
+    let mut flags = flags.into_iter();
+    for item in items {
+        if let ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } = item
+        {
+            output.success = flags.next().context("missing output metadata")?;
+        }
+    }
+    ensure!(flags.next().is_none(), "extra output metadata");
+    Ok(())
 }
 
 fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Result<Delta> {
@@ -1149,15 +1302,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
         "misplaced thread record"
     );
     ensure!(before.0 <= MAX_BYTES - bytes.len(), "invalid thread size");
-    let mut flags = flags.into_iter();
-    for item in &mut items {
-        if let ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } = item
-        {
-            output.success = flags.next().context("missing output metadata")?;
-        }
-    }
-    ensure!(flags.next().is_none(), "extra output metadata");
+    restore_flags(&mut items, flags)?;
     validate(before, &items, &turn)?;
     ensure!(
         snapshot.is_none() || !is_compaction(&turn),
@@ -1573,7 +1718,10 @@ pub(crate) mod tests {
             reopened.save_webhook_job("turn-1", &serde_json::to_vec(&job)?)?;
             reopened.dead_letter_webhook_job("turn-1", "turn_failed", None);
             assert!(reopened.webhook_jobs().is_empty());
-            assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?,
+                record
+            );
             assert!(reopened.record_webhook_spawn("../escape").is_err());
             Ok(())
         })

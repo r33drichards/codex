@@ -1,6 +1,6 @@
 //! Native picker and configuration RPCs for a deployment with one provider.
 //! Only allowlisted settings cross the socket. Deployment credentials, host
-//! instructions, endpoint URLs and arbitrary file paths are never returned.
+//! instructions, private endpoint URLs and arbitrary file paths are never returned.
 use crate::{extensions, model::Provider, quickjs, reasoning::Effort};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -174,18 +174,6 @@ fn permission_profiles(params: &Value) -> Result<Value> {
     })])
 }
 
-fn provider_list() -> Value {
-    let custom = env::var_os("RESPONSES_URL").is_some();
-    let settings = if custom {
-        json!({"type":"customGateway","auth":{"mode":"externallyConfigured","envKey":null}})
-    } else {
-        json!({"type":"openai"})
-    };
-    json!({"data":[{"id":"openai","name":if custom {"Responses gateway"} else {"OpenAI"},
-        "settings":settings,"canEdit":false,"baseUrl":null}],
-        "defaultProviderId":"openai","canChangeDefault":false})
-}
-
 fn state_file(name: &str) -> PathBuf {
     env::var_os("CODEX_STATE_DIR")
         .map_or_else(|| PathBuf::from("/"), PathBuf::from)
@@ -221,7 +209,7 @@ pub(crate) fn saved_effort() -> Result<Option<Effort>> {
     Effort::parse(value.get(EFFORT).context("invalid defaults file")?)
 }
 
-fn save(path: &Path, config: &Value) -> Result<()> {
+pub(crate) fn save(path: &Path, config: &Value) -> Result<()> {
     let stage = path.with_file_name(format!(".defaults-{}", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&stage)?;
     let result = (|| -> Result<()> {
@@ -396,13 +384,20 @@ pub(crate) fn handle(
         "permissionProfile/list" => permission_profiles(params),
         "app/list" => apps(params, false),
         "app/installed" => apps(params, true),
-        "modelProvider/list" => Ok(provider_list()),
+        "modelProvider/list" => provider.provider_list(),
+        "modelProvider/config/write" => WRITER
+            .lock()
+            .map_err(|_| anyhow::anyhow!("configuration unavailable"))
+            .and_then(|_lock| provider.edit_provider(params)),
         "modelProvider/capabilities/read" => Ok(json!({"webSearch":false,"imageGeneration":false})),
         "account/read" if provider.account.is_none() => {
             if !params["refreshToken"].is_null() && !params["refreshToken"].is_boolean() {
                 return Some(crate::error(id, -32602, "Invalid refreshToken"));
             }
-            let configured = env::var("OPENAI_API_KEY").is_ok_and(|s| !s.is_empty());
+            let configured = provider
+                .for_turn()
+                .is_ok_and(|p| !p.routing_fingerprint().is_empty())
+                || env::var("OPENAI_API_KEY").is_ok_and(|s| !s.is_empty());
             Ok(
                 json!({"account":configured.then(|| json!({"type":"apiKey"})), "requiresOpenaiAuth":true,"userId":null}),
             )

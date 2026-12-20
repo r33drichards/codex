@@ -1,7 +1,7 @@
 # Sign in to a private WASIX server with ChatGPT
 
-Use a dedicated app for one owner. **The configured OIDC subject can
-use the ChatGPT account, manage its login, call allowed tools and access
+Use a dedicated app for one owner. **Every allowed OIDC subject can
+use saved ChatGPT accounts, manage their logins, call allowed tools and access
 stored threads.** Use a fresh, private volume and
 restrict access to the app, deployment settings and backups. Keep the
 automated Edge test app on its synthetic provider.
@@ -118,6 +118,44 @@ A new attempt supersedes a pending one. Sign out before starting another
 login for an active account. Disconnecting stops the initiating socket's
 poller. Other sockets can read the current state with `account/read`.
 
+## Saved account switching
+
+For a private deployment with one operator, set
+`CODEX_CHATGPT_SAVED_ACCOUNTS=1` and initialize a WebSocket with
+`capabilities.experimentalApi=true`. This feature is off by default. Anyone
+allowed by `OIDC_SUBJECT` or `OIDC_SUBJECTS` can use both saved logins. They share
+deployment settings, extensions and MCP credentials. Keep separate deployments
+for separate operators.
+
+1. Sign in to the primary account as above. Call `accountSession/add` with
+   `{}`. Open the returned `authUrl` and enter the private `userCode` to
+   authorize the second account. Wait for `account/login/completed`.
+   Adding a login keeps the primary selected. Only two distinct grants
+   are supported. Browser SSO and workspace discovery are unavailable.
+2. Call `accountSession/list` with `{}`. Each entry includes an opaque
+   `sessionId` and the `selectedWorkspaceAccountId` authorized at login.
+3. Unsubscribe all threads on this socket and finish any searches or login.
+   Send the matching pair from the list.
+
+```json
+{"id":4,"method":"accountSession/switch","params":{"sessionId":"<sessionId>","accountId":"<selectedWorkspaceAccountId>"}}
+```
+
+A successful switch returns the updated list and sends `account/updated`.
+Subsequent requests on this connection and new connections use that account.
+Other open connections keep their original selection. A failed switch leaves
+the previous credential selected. Device login grants access to one workspace
+at a time. An operator can switch back using the primary session's pair.
+
+On durable deployments both grants and the default selection are in the
+encrypted vault. Primary thread history, webhooks and scheduled heartbeats
+stay on the original account. The additional account has a separate thread
+store under `CODEX_STATE_DIR/codex-saved-<owner digest>/` and supports
+Persistent recovery. Heartbeat management is available on the primary only.
+Without a volume, credentials and selection last for this process only.
+`account/logout` signs out both accounts. Reconnect after logout to start
+a fresh primary login.
+
 ## Routing, storage and recovery
 
 - The server checks the selected account through `/backend-api/wham/accounts/check`
@@ -125,7 +163,7 @@ poller. Other sockets can read the current state with `account/read`.
   the standard ChatGPT backend is supported. The server honors `us` and
   `us_cr` routing headers and omits the header for `NO_CONSTRAINT`.
   Missing or ambiguous routing, government workspaces, alternate origins
-  and workspace switching are unsupported.
+  and switching workspaces within a single grant are unsupported.
 - A model HTTP 401 can trigger one retry before any response is consumed.
   Refresh runs independently of turn interruption so a rotated credential
   can be saved. A permanently invalid grant requires signing in again.

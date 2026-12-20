@@ -125,7 +125,7 @@ fn fit_history(history: &[ResponseItem], budget: usize) -> Result<Vec<ResponseIt
     Ok(input)
 }
 
-fn replacement(history: &[ResponseItem], summary: &str) -> Vec<ResponseItem> {
+pub(super) fn replacement(history: &[ResponseItem], summary: &str) -> Vec<ResponseItem> {
     let mut retained = recent_text(history);
     let mut checkpoint = user_text(format!("{}\n{summary}", native::SUMMARY_PREFIX));
     if let ResponseItem::Message {

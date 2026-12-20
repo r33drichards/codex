@@ -311,7 +311,10 @@ impl Thread {
                 self.effort,
             );
         };
-        let snapshot = tokio::task::spawn_blocking(move || store.load(id)).await??;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            crate::management::catalog::Catalog::snapshot(&store, id)
+        })
+        .await??;
         ensure!(!snapshot.archived, "thread archived");
         if self.revision == snapshot.revision {
             self.refresh_pending_settings();
@@ -356,7 +359,10 @@ impl Thread {
             let id = ThreadId::from_string(raw)?;
             ensure!(id.to_string() == raw, "noncanonical ID");
             let reader = store.clone();
-            let snapshot = tokio::task::spawn_blocking(move || reader.load(id)).await??;
+            let snapshot = tokio::task::spawn_blocking(move || {
+                crate::management::catalog::Catalog::snapshot(&reader, id)
+            })
+            .await??;
             ensure!(!snapshot.archived, "thread archived");
             (id, Some(store), snapshot)
         } else {
@@ -390,8 +396,20 @@ impl Thread {
             );
             let paginated = params["historyMode"] == "paginated";
             let store = storage.filter(|_| params["ephemeral"] != true);
+            let project_id = if params["projectId"].is_null() {
+                None
+            } else {
+                crate::management::catalog::Catalog::load(storage.context("no project storage")?)?
+                    .project_id(&params["projectId"])?
+            };
             if let Some(store) = store {
-                store.create_with_mode(id, effort, selected.clone(), paginated)?;
+                store.create_in_project(
+                    id,
+                    effort,
+                    selected.clone(),
+                    paginated,
+                    project_id.clone(),
+                )?;
             }
             (
                 id,
@@ -400,6 +418,10 @@ impl Thread {
                     effort,
                     model: selected,
                     paginated,
+                    info: crate::storage::ThreadInfo {
+                        project_id,
+                        ..Default::default()
+                    },
                     created_at: Some(millis() / 1000),
                     ..Snapshot::default()
                 },

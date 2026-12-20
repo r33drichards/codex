@@ -178,6 +178,40 @@ Success returns an empty `result` object. Cancellation can fail if the turn chan
 tool may be running or a commit is underway. Check status again. Neither
 cancellation method undoes remote actions or charges.
 
+## Resolve a lost MCP acknowledgement
+
+A durable Persistent turn records each direct MCP dispatch and its result.
+If the last result was saved, recovery continues from it automatically.
+If the process stops before recording the result or the call times out
+without an acknowledgement, `thread/recovery/get`
+returns a blocked turn with `pendingCall`. Use its `server`, `tool`, `arguments`
+and `id` to check the external service's actual outcome. Keep the turn
+blocked while the outcome is unknown. A lost acknowledgement alone cannot
+tell you if a write took effect.
+
+Once verified, an authenticated WebSocket operator can supply the outcome.
+The QuickJS pipe cannot attest to it. Use the exact thread, turn and pending
+call IDs and a short, nonempty explanation (up to 64 KiB). This text is
+recorded in history and sent to the model. Do not include credentials.
+
+```jsonl
+{"id":5,"method":"thread/recovery/resolve","params":{"threadId":"THREAD_ID","turnId":"TURN_ID","callId":"CALL_ID","status":"completed","text":"Order 123 was created."}}
+```
+
+Use `completed` for confirmed success or `failed` for a confirmed error.
+The server records this as an operator-confirmed tool result and returns
+`{}`. The recovery worker then rechecks the saved account, configuration,
+history and remaining attempt budget. Check status again after a race
+or error. This RPC never dispatches a tool or resets the retry budget.
+Later calls in the interrupted batch that had not started are marked as
+skipped for the model. The model can still request new actions.
+
+This path covers batches consisting entirely of direct MCP calls, starting
+at a safe checkpoint. Mixed batches with host tools, active child agents,
+live JavaScript cells, exhausted retries, and older recovery records without
+call information can still require cancellation. The generic MCP transport
+provides no universal lookup by request ID.
+
 ## What the server can recover
 
 - After any automatic compaction, the server saves the validated input,
@@ -187,7 +221,7 @@ cancellation method undoes remote actions or charges.
   12 MiB. Protect the volume like the transcript.
 - A running server scans on startup and waits three seconds between scans.
   A killed worker's lease expires after 15 seconds. The server allows up to
-  three automatic recovery attempts, each capped at 180 seconds. A suspended
+  three automatic recovery attempts, each capped at 1,800 seconds. A suspended
   Edge instance needs traffic to wake it. The [authenticated heartbeat job](HEARTBEATS.md#configure-the-clock)
   allows up to 60 seconds for a recovery scan even without a thread schedule.
 - Recovery reopens the model and MCP clients. It checks the saved thread
@@ -217,5 +251,5 @@ a ten-second budget with two-second renewal, and heartbeat inheritance.
 The restart test kills Wasmer during a follow-up model request, starts two
 workers on the same local volume and checks that the original turn completes
 once without repeating the saved tool call. It also covers interruption,
-cancellation of a blocked turn after an uncertain MCP call, and recovery of
+cancellation and operator resolution of blocked calls without duplicate writes, and recovery of
 Code Mode JSON state after a WebSocket disconnect.

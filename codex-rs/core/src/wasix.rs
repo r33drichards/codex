@@ -216,6 +216,23 @@ pub trait RemoteTools: Send {
         Ok(())
     }
 
+    /// A recoverable host may retain the accepted model output and its public
+    /// prefix so interrupted calls can be resolved without re-dispatch.
+    fn prepare_mcp_batch(&mut self, _output: &[ResponseItem], _public: Vec<Value>) {}
+
+    fn before_tool_item(&mut self, _item: &Value) -> Result<()> {
+        self.before_tools()
+    }
+
+    /// An unconfirmed dispatch may need reconciliation before the next sample.
+    fn mcp_outcome_unknown(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
+
+    fn record_mcp_result(&mut self, _id: &str, _result: Option<&CallToolResult>) -> Result<()> {
+        Ok(())
+    }
+
     /// Check the claim before each dispatch. A failed write must abort the batch.
     fn before_tools(&mut self) -> Result<()> {
         Ok(())
@@ -238,6 +255,7 @@ pub trait RemoteTools: Send {
         name: &str,
         arguments: Value,
         _nested: &mut NestedTools,
+        _fork: Option<Vec<ResponseItem>>,
     ) -> impl Future<Output = Result<Value>> + Send {
         self.call(name, arguments)
     }
@@ -430,7 +448,7 @@ impl NestedTools {
         // another wait. A rejected call must not emit an item/started event.
         let events = self.turn.events.upgrade().context("turn closed")?;
         let permit = events.reserve().await?;
-        tools.before_tools()?;
+        tools.before_tool_item(&item)?;
         permit.send(TurnEvent::Started(item));
         Ok(())
     }
@@ -470,6 +488,9 @@ impl NestedTools {
                 // dead letter. Only hook/claim errors abort via `?` above.
                 Some(match tools.call(name, args).await {
                     Ok(value) => value,
+                    // A synthetic error cannot stand in for an acknowledgement
+                    // when a persistent batch has an outstanding dispatch.
+                    Err(err) if tools.mcp_outcome_unknown(&err) => return None,
                     Err(err) => serde_json::to_value(CallToolResult {
                         content: vec![json!({"type":"text","text":format!("Tool error: {err:#}")})],
                         structured_content: None,
@@ -502,6 +523,7 @@ impl NestedTools {
             item["status"] = json!("failed");
             item["error"] = json!({"message":"MCP request failed"});
         }
+        tools.record_mcp_result(call_id, result.as_ref())?;
         self.send(TurnEvent::Completed(item)).await?;
         Ok(result)
     }
@@ -762,6 +784,11 @@ impl CodexThread {
         );
         let mut progress = tools.resume_progress().unwrap_or_default();
         progress.restore(&mut nested, &mut call_ids).await?;
+        let history_replaced = progress.compacted.is_some();
+        if let Some(replacement) = &progress.compacted {
+            // The compacted prefix already accounts for the original input.
+            history.clone_from(replacement);
+        }
         if let Some(parts) = &public_input {
             tools.select_skills(parts);
             // Restore any selections from earlier steering in this turn only.
@@ -793,7 +820,7 @@ impl CodexThread {
             answer: None,
             operator_instructions: self.operator_instructions.clone(),
             trusted_events: self.trusted_events,
-            history_replaced: false,
+            history_replaced,
         };
         // Drop the staged history on cancellation or failure. Never put half a
         // tool-call/output pair into a subsequent prompt.
@@ -991,9 +1018,18 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                         .pre_tool_use(self.turn_id, call_id, name, &args)
                         .await?;
                     self.nested.start_call(self.tools, item).await?;
+                    // Fork this sample's input, including steering and completed
+                    // tool batches. Never copy a call without its matching output.
+                    let fork = (name == "spawn_agent" && args["fork_context"] == true).then(|| {
+                        self.history
+                            .iter()
+                            .chain(self.progress.items())
+                            .cloned()
+                            .collect()
+                    });
                     let result = self
                         .tools
-                        .call_host(call_id, name, args.clone(), &mut self.nested)
+                        .call_host(call_id, name, args.clone(), &mut self.nested, fork)
                         .await;
                     ensure!(
                         !self.nested.turn.aborted.is_cancelled(),
@@ -1111,7 +1147,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
                 Ok(replacement) => {
                     self.history = replacement;
                     self.history_replaced = true;
-                    self.progress.fold_compacted();
+                    self.progress.fold_compacted(&self.history);
                 }
                 Err(error) => {
                     // Only fail if the uncompacted prompt cannot be sent
@@ -1145,6 +1181,22 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             )
         });
         self.nested.seed(self.call_ids.len());
+        if self.tools.needs_checkpoint()
+            && calls.clone().next().is_some()
+            && calls.clone().all(|item| {
+                matches!(
+                    item, ResponseItem::FunctionCall { name, arguments, .. }
+                    if self.tools.server(name).is_some()
+                        && serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
+                )
+            })
+        {
+            // Nested or mixed host calls can carry unsaved child/VM state.
+            // Only a batch of direct MCP calls admits result-only recovery.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.events.send(TurnEvent::Checkpoint(tx)).await?;
+            self.tools.prepare_mcp_batch(&output, rx.await?);
+        }
         let mut answers = vec![];
         for item in calls {
             answers.push(self.dispatch(item).await.context(FailureStage::ToolDispatch)?);
