@@ -307,6 +307,15 @@ pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>>
         .map(|e| e.turn_id.clone()))
 }
 
+// Admission-only turns do not need a resumable checkpoint. Keep just
+// the last dispatch name across process loss, never arguments or results.
+fn last_dispatch(journal: &Journal) -> String {
+    journal.payload().ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|data| data["lastTool"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 impl Execution {
     pub(crate) fn new(effort: Option<Effort>, started: i64) -> Result<Self> {
         Ok(Self {
@@ -371,7 +380,16 @@ impl Execution {
         admission(
             reconcile(&mut journal, store, thread.core.id, now)?,
             turn_id,
-        )?;
+        ).map_err(|error| {
+            if error.is::<UncertainWebhook>() {
+                error.context(format!(
+                    "blocked journal on re-admission; previous execution ended without a recorded outcome; last tool={}",
+                    last_dispatch(&journal)
+                ))
+            } else {
+                error
+            }
+        })?;
         thread.check_writable()?;
         let entry = Entry {
             turn_id: turn_id.into(),
@@ -441,6 +459,23 @@ impl Execution {
         lease
             .fence
             .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))
+    }
+
+    pub(crate) fn record_dispatch(&self, name: &str) -> Result<()> {
+        if let Some(lease) = &self.admission {
+            let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+            let data = serde_json::to_vec(&json!({"lastTool":name}))?;
+            lease.fence.update(Some(Phase::Tools), Some(&data))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn uncertain(&self, error: anyhow::Error) -> anyhow::Error {
+        let tool = self.admission.as_ref()
+            .and_then(|lease| lease.fence.0.lock().ok())
+            .map(|journal| last_dispatch(&journal))
+            .unwrap_or_else(|| "unknown".into());
+        error.context(format!("last tool={tool}")).context(UncertainWebhook)
     }
 
     pub(crate) fn ordinary_effects_started(&self) -> bool {
@@ -674,6 +709,21 @@ mod tests {
             lease_until: 100,
             attempts: 0,
         }
+    }
+
+    #[test]
+    fn dispatch_survives_expired_tools_reconciliation() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let mut tools = entry(Phase::Tools);
+            tools.admission_only = true;
+            journal.write(tools, Some(br#"{"lastTool":"example"}"#))?;
+            let blocked = reconcile(&mut journal, store, id, 101)?.context("missing turn")?;
+            assert_eq!(blocked.phase, Phase::Blocked);
+            assert_eq!(last_dispatch(&Journal::open(store, id)?), "example");
+            Ok(())
+        })
     }
 
     #[test]
