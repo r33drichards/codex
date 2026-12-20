@@ -10,9 +10,15 @@ No JavaScript service, native V8 binary or gRPC host is required.
 | Output | One JSON report with console output | Ordered text, inline image and audio output, plus progress via `notify()` |
 | Allowed MCP tools | `mcp.listTools('host')` and `mcp.callTool` | `ALL_TOOLS` and `tools.<name>(args)` through the same MCP bridge |
 | Values between calls | None | Explicit JSON values in the thread store |
-| Guest execution limit | none | none; yield/observation timing only, like stock Code Mode |
+| Guest execution limit | none | none by default, optional per-cell deadline |
 
 ## Code Mode
+
+By default, cells run without an execution deadline. Set
+`CODEX_CODE_MODE_TIMEOUT_SECS` to 1–300 to limit each cell's total runtime
+in seconds, including time between observations. Invalid values prevent
+startup. Waiting again does not renew the deadline. The setting leaves
+observation timing, `run_js` and skill scripts unchanged.
 
 Parent turns use the native [session traits](../../code-mode-protocol/src/session.rs)
 through the [QuickJS adapter](src/code_mode/session.rs). Both paths use
@@ -74,8 +80,8 @@ ID. Background computation keeps running and finished output stays
 buffered until collected. Up to eight cells per thread can have pending
 observations. After 64 submissions without draining all pending cells,
 collect them with `wait` before starting another cell. This protects
-unread output from the runtime's history eviction. Cells have no execution
-deadline, like stock Code Mode.
+unread output from the runtime's history eviction. A configured cell
+deadline still applies.
 MCP calls use the launching turn's permissions and hooks.
 Complete them before that turn ends. Later notifications fall back to the
 cell's buffered output. Interrupting a turn discards its runtime, as does
@@ -167,7 +173,7 @@ Semantics are deliberately naive:
 - `recv(timeoutMs)` returns the next whole frame unchanged, in order, or
   `null` once the server has closed and queued frames are drained. It
   throws on timeout. Without a timeout it waits until the execution
-  deadline (none by default; only an explicit `timeoutMs`). `ws.closed`
+  deadline, if configured. `ws.closed`
   holds `{code, reason}` after a server close; code 1006 means the server
   task ended without a close frame.
 - The host does not parse JSON-RPC, assign IDs, initialize, retry, or
@@ -176,7 +182,7 @@ Semantics are deliberately naive:
 - A pipe multiplexes threads like a WebSocket. Match replies by ID and
   handle lifecycle notices or opt out during initialization. A `turn/start` on a pipe runs a
   real turn whose own guest code can open further pipes; the shared
-  two-worker QuickJS limit and each execution's deadline bound recursion.
+  two-worker QuickJS limit bounds recursion.
 - Each execution can hold four pipes. Pipes close when the execution ends.
   Abandoning a pipe mid-turn is a disconnect: that turn is not committed.
   Finish and close pipes before ending a cell.
@@ -220,8 +226,8 @@ through the script source and its output.
   The catalog excludes `run_js` itself, other host functions and subagents.
   Choose narrow MCP allowlists. Allowed remote actions can have side effects.
 - Both paths share two worker slots per process. Each call allows 32 KiB
-  of source, a 16 MiB QuickJS heap and 256 KiB of output. The app waits up
-  until the script finishes; there is no execution deadline. A Code
+  of source, a 16 MiB QuickJS heap and 256 KiB of output. By default, the app
+  waits until the script finishes. A Code
   Mode cell allows 4096 events. Output, notifications and private writes
   share this event and byte budget. Each explicit yield costs two events
   including its private boundary marker. A thread can store up to 1024 keys
