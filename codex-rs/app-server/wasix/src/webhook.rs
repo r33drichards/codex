@@ -357,6 +357,10 @@ fn disposition(outcome: &Option<Result<(), String>>) -> Disposition<'_> {
     }
 }
 
+fn queued_delivery(store: &Store, turn: &str) -> Result<bool> {
+    Ok(store.read_webhook_job(turn)?.is_some_and(|job| job["queuedBehind"].is_string()))
+}
+
 fn queued_for_recovery(store: &Store, thread: ThreadId, turn: &str) -> Result<bool> {
     let Some(job) = store.read_webhook_job(turn)? else {
         return Ok(false);
@@ -725,6 +729,16 @@ impl Receiver {
                     continue;
                 }
                 if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::BlockedTurn>()) {
+                    // The parent can block after the initial check (including
+                    // during busy backoff), or be cancelled before we handle
+                    // the error. Use durable queue membership, not another
+                    // snapshot of the current owner. The sweep retries it.
+                    if queued_delivery(&receiver.store, &turn).unwrap_or(true)
+                    {
+                        heartbeat.abort();
+                        receiver.store.release_webhook_claim(&turn);
+                        return;
+                    }
                     failure_reason = "blocked_admission";
                     // A Blocked journal entry never clears by waiting.
                     // Terminal: disposition dead-letters the job (never
@@ -994,7 +1008,7 @@ impl Receiver {
                     "webhook post-tool failure source={} receipt={hash} error={error:#}",
                     self.source
                 );
-                return Err(error.context(crate::recovery::UncertainWebhook));
+                return Err(execution.uncertain(error));
             }
             result => result?,
         };
@@ -1004,9 +1018,15 @@ impl Receiver {
             "startedAt":started,"completedAt":millis()/1000
         });
         ensure!(!webhook_control::stopped(&self.store, id), "webhook turn stopped");
-        execution.before_commit(&thread)?;
-        thread.commit(staged, &completed).await?;
-        execution.finish()
+        let result = async {
+            execution.before_commit(&thread)?;
+            thread.commit(staged, &completed).await?;
+            execution.finish()
+        }.await;
+        match result {
+            Err(error) if execution.ordinary_effects_started() => Err(execution.uncertain(error)),
+            result => result,
+        }
     }
 }
 
@@ -1056,6 +1076,9 @@ mod tests {
             assert!(!queued_for_recovery(store, id, &later)?);
             journal.clear()?;
             assert!(!queued_for_recovery(store, id, &child)?);
+            // A late BlockedTurn from before cancellation must still park.
+            assert!(queued_delivery(store, &child)?);
+            assert!(!queued_delivery(store, &later)?);
             assert!(store.read_webhook_job(&child)?.is_some());
             Ok(())
         })

@@ -168,6 +168,7 @@ impl RemoteTools for Tools<'_> {
         args: Value,
         nested: &mut NestedTools,
     ) -> Result<Value> {
+        self.run.record_dispatch(name)?;
         if CodeMode::handles(name) && quickjs::cells_enabled() {
             return self
                 .code_mode
@@ -199,6 +200,7 @@ impl RemoteTools for Tools<'_> {
             );
             Ok(result["content"][0]["text"].clone())
         } else {
+            self.run.record_dispatch(name)?;
             RemoteTools::call(&mut self.remote, name, args).await
         }
     }
