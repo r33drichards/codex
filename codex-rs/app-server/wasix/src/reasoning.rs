@@ -196,7 +196,7 @@ impl Reasoning {
             .insert("effort".into(), effort.wire());
         ensure!(
             serde_json::to_vec(prompt)?.len() <= 4 * 1024 * 1024,
-            "context full"
+            codex_core::SampleLimit::Context
         );
         Ok(())
     }

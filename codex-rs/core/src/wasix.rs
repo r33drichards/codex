@@ -18,6 +18,24 @@ mod wasix_compact;
 mod wasix_progress;
 mod wasix_response;
 
+/// Local limits reached between completed tool batches, before another inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleLimit {
+    Context,
+    Requests,
+}
+
+impl std::fmt::Display for SampleLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Context => "context full",
+            Self::Requests => "turn exceeded model request limit",
+        })
+    }
+}
+
+impl std::error::Error for SampleLimit {}
+
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -850,7 +868,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
         self.tools.prepare_sample(&mut body, &self.progress)?;
         ensure!(
             serde_json::to_vec(&body)?.len() <= 4 * 1024 * 1024,
-            "context full"
+            SampleLimit::Context
         );
         Ok(body)
     }

@@ -65,6 +65,12 @@ pub async fn start(
         .as_str()
         .context("invalid compaction ID")?
         .to_owned();
+    // Keep the same renewable admission lease as ordinary turns through
+    // checkpoint publication. A preflight alone races the webhook sweep.
+    let mut admission = crate::recovery::Execution::new(thread.effort, chrono::Utc::now().timestamp())?;
+    if admission.start_ordinary(thread, &turn_id).is_err() {
+        return send(ws, error(request_id, -32000, "Thread changed or busy. Retry compaction.")).await;
+    }
     let item = turn["items"][0].clone();
     send(ws, json!({"id":request_id,"result":{}})).await?;
     let mut starting = turn.clone();
@@ -98,6 +104,7 @@ pub async fn start(
             }
         }
     };
+    admission.finish()?;
     match result {
         Some(Ok(())) => {
             send(

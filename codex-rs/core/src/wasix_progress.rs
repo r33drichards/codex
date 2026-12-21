@@ -102,7 +102,7 @@ impl TurnProgress {
     ) -> Result<()> {
         ensure!(
             self.requests < MAX_REQUESTS,
-            "turn exceeded model request limit"
+            crate::SampleLimit::Requests
         );
         if let Some(last) = self.steps.last_mut() {
             nested.flush(&mut last.notifications).await;

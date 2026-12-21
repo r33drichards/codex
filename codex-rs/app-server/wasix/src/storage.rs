@@ -220,6 +220,17 @@ impl ThreadInfo {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct StaleThread;
+
+impl std::fmt::Display for StaleThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stale thread")
+    }
+}
+
+impl std::error::Error for StaleThread {}
+
 impl Store {
     /// Require the mount itself to exist. A typo must not create a new store
     /// in the ephemeral filesystem when persistence was requested.
@@ -682,7 +693,7 @@ impl Store {
         directory(&path)?;
         ensure!(
             !path.join((revision + 1).to_string()).try_exists()?,
-            "stale thread"
+            StaleThread
         );
         Ok(())
     }
@@ -841,7 +852,7 @@ impl Store {
     /// Move a job out of the replay set after terminal failure. The
     /// payload is retained under webhook-dead-letter-v1 for operator
     /// inspection, enriched with `failureReason` (a stable category:
-    /// blocked_admission, uncertain_tool_outcome, turn_failed or
+    /// blocked_admission, uncertain_tool_outcome, context_full, model_request_limit, turn_failed or
     /// spawn_limit), `failureDetail` (the full error chain, when the
     /// caller has one; capped so the record stays readable) and
     /// `failedAt`/`deadLetteredAt` (the same Unix-millisecond

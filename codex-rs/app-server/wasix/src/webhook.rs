@@ -21,7 +21,7 @@ use axum::{
     routing::post,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use codex_core::TurnEvent;
+use codex_core::{SampleLimit, TurnEvent};
 use codex_hooks::Hooks;
 use codex_protocol::ThreadId;
 use ring::hmac;
@@ -357,6 +357,29 @@ fn disposition(outcome: &Option<Result<(), String>>) -> Disposition<'_> {
     }
 }
 
+#[derive(Debug)]
+struct SpawnLimit;
+
+impl std::fmt::Display for SpawnLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("webhook spawn limit")
+    }
+}
+
+impl std::error::Error for SpawnLimit {}
+
+fn limit_reason(limit: SampleLimit) -> &'static str {
+    match limit {
+        SampleLimit::Context => "context_full",
+        SampleLimit::Requests => "model_request_limit",
+    }
+}
+
+fn retry_contention(error: &anyhow::Error) -> bool {
+    !error.is::<crate::recovery::UncertainWebhook>()
+        && (error.is::<crate::recovery::TurnBusy>() || error.is::<crate::storage::StaleThread>())
+}
+
 fn queued_delivery(store: &Store, turn: &str) -> Result<bool> {
     Ok(store.read_webhook_job(turn)?.is_some_and(|job| job["queuedBehind"].is_string()))
 }
@@ -365,12 +388,12 @@ fn queued_for_recovery(store: &Store, thread: ThreadId, turn: &str) -> Result<bo
     let Some(job) = store.read_webhook_job(turn)? else {
         return Ok(false);
     };
-    let Some(parent) = job["queuedBehind"].as_str() else {
+    if !job["queuedBehind"].is_string() {
         return Ok(false);
     };
     let journal = crate::journal::Journal::open(store, thread)?;
     Ok(journal.active().is_some_and(|entry| {
-        entry.phase == crate::journal::Phase::Blocked && entry.turn_id == parent
+        entry.phase == crate::journal::Phase::Blocked && entry.turn_id != turn
     }))
 }
 
@@ -681,14 +704,7 @@ impl Receiver {
                 receiver.store.release_webhook_claim(&turn);
                 return;
             }
-            let spawns = receiver.store.record_webhook_spawn(&turn).unwrap_or(1);
-            println!("webhook stage=spawn source={} receipt={hash} spawns={spawns}", receiver.source);
-            if spawns > MAX_JOB_SPAWNS {
-                println!("webhook dead-letter source={} receipt={hash} spawns={spawns}", receiver.source);
-                heartbeat.abort();
-                receiver.store.dead_letter_webhook_job(&turn, "spawn_limit", None);
-                return;
-            }
+            let mut counted = false;
             let controls = receiver.controls_allowed(trust);
             let mut failure_reason = "turn_failed";
             let mut progress = None;
@@ -704,13 +720,25 @@ impl Receiver {
                     }
                     tokio::select! {
                         biased;
-                        result = receiver.run(&turn, event.clone(), trust, &hash, &mut progress) => result,
+                        result = receiver.run(&turn, event.clone(), trust, &hash, &mut progress, &mut counted) => result,
                         () = receiver.wait_for_stop(&turn) => break None,
                     }
                 } else {
-                    receiver.run(&turn, event.clone(), trust, &hash, &mut progress).await
+                    receiver.run(&turn, event.clone(), trust, &hash, &mut progress, &mut counted).await
                 };
-                if result.as_ref().err().is_some_and(|e| e.is::<crate::recovery::TurnBusy>()) {
+                if let Err(error) = &result {
+                    if error.is::<SpawnLimit>() {
+                        failure_reason = "spawn_limit";
+                        break Some(Err(format!("{error:#}")));
+                    }
+                    if !error.is::<crate::recovery::UncertainWebhook>()
+                        && let Some(limit) = error.downcast_ref::<SampleLimit>()
+                    {
+                        failure_reason = limit_reason(*limit);
+                        break Some(Err(format!("{error:#}")));
+                    }
+                }
+                if result.as_ref().err().is_some_and(retry_contention) {
                     // Contention is not an execution failure. Keep the durable
                     // delivery claimed while waiting, without burning retries.
                     // The admission pre-check in run() keeps these retries
@@ -785,6 +813,8 @@ impl Receiver {
                 outcome
             };
             match disposition(&outcome) {
+                // Sample limits are retired under the admission fence in run.
+                Disposition::DeadLetter(_) if matches!(failure_reason, "context_full" | "model_request_limit") => {}
                 Disposition::DeadLetter(detail) => {
                     println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
                     receiver
@@ -799,7 +829,9 @@ impl Receiver {
             if let Some(progress) = progress {
                 let notice = match &outcome {
                     Some(Ok(())) => Notice::Completed,
-                    Some(Err(_)) if failure_reason != "turn_failed" => Notice::Blocked,
+                    Some(Err(_)) if failure_reason == "context_full" => Notice::ContextFull,
+                    Some(Err(_)) if failure_reason == "model_request_limit" => Notice::RequestLimit,
+                    Some(Err(_)) if matches!(failure_reason, "blocked_admission" | "uncertain_tool_outcome") => Notice::Blocked,
                     Some(Err(_)) => Notice::Failed,
                     None => Notice::Stopped,
                 };
@@ -827,10 +859,14 @@ impl Receiver {
     /// to another source, already committed, or actively claimed are
     /// left alone; the claim arbitrates between replicas and sweeps.
     async fn sweep(&self) {
-        for (turn, bytes) in self.store.webhook_jobs() {
-            let Ok(job) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
+        // Prefer acceptance order within this sweep. Cross-replica claims
+        // and live deliveries can still race; this is not a global FIFO.
+        let mut jobs: Vec<_> = self.store.webhook_jobs().into_iter().filter_map(|(turn, bytes)| {
+            let job = serde_json::from_slice::<Value>(&bytes).ok()?;
+            Some((job["acceptedAt"].as_u64().unwrap_or_default(), turn, job))
+        }).collect();
+        jobs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, turn, job) in jobs {
             if job["scope"] != self.scope().as_str() {
                 continue;
             }
@@ -882,6 +918,7 @@ impl Receiver {
         trust_operator: bool,
         hash: &str,
         progress: &mut Option<tokio::sync::oneshot::Sender<Notice>>,
+        counted: &mut bool,
     ) -> Result<()> {
         if self.committed(id)? {
             return Ok(());
@@ -973,6 +1010,12 @@ impl Receiver {
             }
             return Err(error);
         }
+        // Only charge an admitted execution, once across transient retries.
+        if !*counted {
+            let spawns = self.store.record_webhook_spawn(id)?;
+            ensure!(spawns <= MAX_JOB_SPAWNS, SpawnLimit);
+            *counted = true;
+        }
         if let Some(progress_route) = progress_route {
             let (done, terminal) = tokio::sync::oneshot::channel();
             tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
@@ -1003,6 +1046,16 @@ impl Receiver {
             tokio::join!(run, collect)
         };
         let staged = match staged {
+            Err(error) if error.is::<SampleLimit>() => {
+                // Retire the durable job before releasing the fence. Never
+                // retry completed tools, even if journal cleanup fails.
+                let limit = error.downcast_ref::<SampleLimit>().context("missing sample limit")?;
+                self.store.dead_letter_webhook_job(id, limit_reason(*limit), Some(&format!("{error:#}")));
+                if !matches!(self.store.read_webhook_job(id), Ok(None)) || execution.finish().is_err() {
+                    return Err(execution.uncertain(error));
+                }
+                return Err(error);
+            }
             Err(error) if execution.ordinary_effects_started() => {
                 println!(
                     "webhook post-tool failure source={} receipt={hash} error={error:#}",
@@ -1054,7 +1107,26 @@ mod tests {
     }
 
     #[test]
-    fn only_follow_ups_of_the_blocked_owner_wait_for_cancel() -> Result<()> {
+    fn stale_is_contention_only_before_uncertain_effects() {
+        let stale = anyhow::Error::new(crate::storage::StaleThread);
+        assert!(retry_contention(&stale));
+        assert!(!retry_contention(&stale.context(crate::recovery::UncertainWebhook)));
+    }
+
+    #[test]
+    fn sample_limits_are_distinct_from_untrusted_tool_text() {
+        for (limit, reason) in [
+            (SampleLimit::Context, "context_full"),
+            (SampleLimit::Requests, "model_request_limit"),
+        ] {
+            let error = anyhow::Error::new(limit).context("sampling");
+            assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));
+            assert!(!anyhow::anyhow!("{}", limit).is::<SampleLimit>());
+        }
+    }
+
+    #[test]
+    fn queued_follow_ups_wait_across_blocked_owner_changes() -> Result<()> {
         use crate::journal::{Entry, Journal, Phase};
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
@@ -1076,6 +1148,19 @@ mod tests {
             assert!(!queued_for_recovery(store, id, &later)?);
             journal.clear()?;
             assert!(!queued_for_recovery(store, id, &child)?);
+            journal.write(Entry {
+                admission_only: true,
+                turn_id: later.clone(),
+                revision: 0,
+                phase: Phase::Blocked,
+                lease_until: 0,
+                attempts: 0,
+            }, Some(b"{}"))?;
+            for _ in 0..=MAX_JOB_SPAWNS {
+                assert!(queued_for_recovery(store, id, &child)?);
+            }
+            assert_eq!(store.webhook_spawn_count(&child), 0);
+            journal.clear()?;
             // A late BlockedTurn from before cancellation must still park.
             assert!(queued_delivery(store, &child)?);
             assert!(!queued_delivery(store, &later)?);

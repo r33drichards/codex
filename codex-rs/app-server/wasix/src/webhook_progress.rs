@@ -15,6 +15,8 @@ pub(crate) enum Notice {
     Failed,
     Stopped,
     Blocked,
+    ContextFull,
+    RequestLimit,
 }
 
 impl Notice {
@@ -25,6 +27,8 @@ impl Notice {
             Self::Completed => "finished",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
+            Self::RequestLimit => "model request limit: check tool effects and resend only unfinished work in a smaller task",
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
             }
