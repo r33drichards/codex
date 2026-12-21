@@ -522,13 +522,19 @@ Do not manually resend queued jobs. A committed receipt suppresses replay.
 Deliveries accepted after the block still fail with a best-effort IRC recovery
 notice on eligible routes. Resend only unfinished dead-lettered work.
 
-Each spawn past the queue check (initial plus sweep replays) is counted
+Each spawn after turn admission (initial plus sweep replays) is counted
 durably; after 4 spawns a job is dead-lettered to `webhook-dead-letter-v1/`.
 Final failures retain the original job fields with `failedAt`/`deadLetteredAt`
 (the same Unix-millisecond timestamp), `failureReason` (`blocked_admission`,
-`uncertain_tool_outcome`, `turn_failed`, or `spawn_limit`) and, when available,
-`failureDetail` with the full error chain (capped at 2 KiB) so post-tool
-failures stay distinguishable. The dead letter is published before the job is
+`uncertain_tool_outcome`, `context_full`, `model_request_limit`, `turn_failed`, or
+`spawn_limit`) and, when available, `failureDetail` with the full error chain
+(capped at 2 KiB). Terminal driver errors also carry `failureStage`
+(`model_request`, `model_response`, or `tool_dispatch`), a fixed `failureKind`
+(e.g. `server_overloaded` or `unknown`), and numeric `failureHttpStatus` when
+available. These optional fields never copy upstream messages. Tool dispatch
+includes local tools and hooks; a handled MCP failure returned to the model
+is not a terminal dispatch error. Stage does not establish whether previous
+tool effects committed. Never infer replay safety from it or from `last tool`. The dead letter is published before the job is
 deleted; a failed publication retains the job for the sweep. HTTP 503 means the delivery was not accepted (claim or job
 persistence failed) and the producer should retry with the same stable
 IDs and a fresh signature. Use a dedicated thread without concurrent

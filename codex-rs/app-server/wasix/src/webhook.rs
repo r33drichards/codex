@@ -707,6 +707,7 @@ impl Receiver {
             let mut counted = false;
             let controls = receiver.controls_allowed(trust);
             let mut failure_reason = "turn_failed";
+            let mut terminal_error = None;
             let mut progress = None;
             let mut attempt = 0;
             let mut busy_waits = 0;
@@ -777,11 +778,10 @@ impl Receiver {
                             .into(),
                     ));
                 }
-                if let Some(error) = result.as_ref().err().filter(|e| e.is::<crate::recovery::UncertainWebhook>()) {
+                if result.as_ref().is_err_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
                     failure_reason = "uncertain_tool_outcome";
-                    // Keep the full chain: the fixed label alone made
-                    // post-tool failures indistinguishable (#45).
-                    break Some(Err(format!("{error:#}")));
+                    terminal_error = result.err();
+                    break Some(Err(format!("{:#}", terminal_error.as_ref().unwrap())));
                 }
                 if result.is_err() && webhook_control::stopped(&receiver.store, &turn) {
                     break None;
@@ -794,7 +794,11 @@ impl Receiver {
                             receiver.source
                         );
                     }
-                    Err(error) => break Some(Err(format!("{error:#}"))),
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        terminal_error = Some(error);
+                        break Some(Err(detail));
+                    }
                 }
                 let backoff = tokio::time::sleep(Duration::from_secs(30 * attempt as u64));
                 if controls {
@@ -819,7 +823,7 @@ impl Receiver {
                     println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
                     receiver
                         .store
-                        .dead_letter_webhook_job(&turn, failure_reason, Some(detail));
+                        .dead_letter_with_diagnostics(&turn, failure_reason, Some(detail), terminal_error.as_ref());
                 }
                 Disposition::Delete => {
                     receiver.store.delete_webhook_job(&turn);

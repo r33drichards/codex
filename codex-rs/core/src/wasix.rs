@@ -18,6 +18,53 @@ mod wasix_compact;
 mod wasix_progress;
 mod wasix_response;
 
+/// Typed context survives host recovery wrappers. Never infer the failing
+/// boundary from a previous tool name or from untrusted error text.
+#[derive(Debug, Clone, Copy)]
+pub enum FailureStage {
+    ModelRequest,
+    ModelHttp(u16),
+    ModelResponse,
+    ToolDispatch,
+}
+
+impl FailureStage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ModelRequest | Self::ModelHttp(_) => "model_request",
+            Self::ModelResponse => "model_response",
+            Self::ToolDispatch => "tool_dispatch",
+        }
+    }
+
+    /// Only fixed labels and numeric statuses are suitable for indexing.
+    pub fn classify(self, error: &anyhow::Error) -> (&'static str, Option<u16>) {
+        use codex_api::ApiError;
+        if let Self::ModelHttp(status) = self {
+            return ("http_error", Some(status));
+        }
+        if let Some(err) = error.downcast_ref::<reqwest::Error>() {
+            let kind = if err.is_timeout() { "timeout" } else { "transport" };
+            return (kind, err.status().map(|s| s.as_u16()));
+        }
+        match error.downcast_ref::<ApiError>() {
+            Some(ApiError::ServerOverloaded { .. }) => ("server_overloaded", None),
+            Some(ApiError::RateLimit(_) | ApiError::RateLimitExceeded { .. }) => ("rate_limit", None),
+            Some(ApiError::ContextWindowExceeded) => ("context_window_exceeded", None),
+            Some(ApiError::Api { status, .. }) => ("api_error", Some(status.as_u16())),
+            Some(ApiError::Stream(_)) => ("stream_error", None),
+            Some(_) => ("api_error", None),
+            None => ("unknown", None),
+        }
+    }
+}
+
+impl std::fmt::Display for FailureStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Local limits reached between completed tool batches, before another inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleLimit {
@@ -1018,15 +1065,17 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             .model
             .transport
             .send(self.nested.turn.thread_id, prompt)
-            .await?;
-        ensure!(
-            response.status().is_success(),
-            "Model HTTP error {}",
-            response.status()
-        );
+            .await
+            .context(FailureStage::ModelRequest)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("Model HTTP error {status}")
+                .context(FailureStage::ModelHttp(status.as_u16())));
+        }
         let (output, state) = Sample::new(&self.events, self.progress.requests, &mut self.call_ids)
             .parse(response, self.model.transport.expects_event_stream())
-            .await?;
+            .await
+            .context(FailureStage::ModelResponse)?;
         // Like native AfterCompleteResponse, admit calls only after the provider
         // has completed. Record all responses first, then drain tools in call order.
         // Reserve the model's calls first so a host function cannot starve later siblings.
@@ -1040,7 +1089,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         self.nested.reserve(&mut self.call_ids, remaining);
         let mut answers = vec![];
         for item in calls {
-            answers.push(self.dispatch(item).await?);
+            answers.push(self.dispatch(item).await.context(FailureStage::ToolDispatch)?);
         }
         let completed_tools = !answers.is_empty();
         self.progress.record(output, answers);
@@ -1113,6 +1162,22 @@ mod tests {
     use std::time::Duration;
 
     const WHEN: &str = "2026-09-23T00:00:00Z";
+
+    #[test]
+    fn failure_diagnostics_survive_wrapping_without_trusting_messages() {
+        let overload = anyhow::Error::new(codex_api::ApiError::ServerOverloaded { retry_after: None })
+            .context(FailureStage::ModelResponse)
+            .context("last tool=exec")
+            .context("uncertain");
+        let stage = overload.downcast_ref::<FailureStage>().unwrap();
+        assert_eq!(stage.name(), "model_response");
+        assert_eq!(stage.classify(&overload), ("server_overloaded", None));
+
+        let tool = anyhow::anyhow!("server overloaded").context(FailureStage::ToolDispatch);
+        let stage = tool.downcast_ref::<FailureStage>().unwrap();
+        assert_eq!(stage.name(), "tool_dispatch");
+        assert_eq!(stage.classify(&tool), ("unknown", None));
+    }
 
     #[test]
     fn event_steering_rejects_user_input() -> Result<()> {
