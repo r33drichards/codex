@@ -46,7 +46,9 @@ path = "../../hooks/wasix/tests.rs"
 serde_json = "1"
 
 [dev-dependencies]
+http = "1"
 signature = "2"
+codex-async-utils = { path = "../../async-utils" }
 codex-api = { path = "../../codex-api/wasix" }
 codex-utils-stream-parser = { path = "../../utils/stream-parser" }
 pretty_assertions = "1"

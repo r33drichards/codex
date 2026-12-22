@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 anyhow = "1"
+codex-async-utils = { path = "../../async-utils" }
 codex-api = { path = "../../codex-api/wasix" }
 codex-hooks = { path = "../../hooks/wasix" }
 codex-protocol = { path = "../../protocol/wasix" }
@@ -28,4 +29,5 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
+http = "1"
 pretty_assertions = "1"

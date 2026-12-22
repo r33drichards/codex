@@ -643,6 +643,19 @@ impl Store {
         self.publish(&destination, &bytes)
     }
 
+    /// Turn ID published at `revision`, if that slot is committed.
+    /// Lets a retried history publication tell "already published"
+    /// (a peer or an earlier attempt won) from a real failure.
+    pub(crate) fn turn_id_at(&self, id: ThreadId, revision: usize) -> Option<String> {
+        let path = self.root.join(id.to_string());
+        if !path.join(revision.to_string()).try_exists().ok()? {
+            return None;
+        }
+        read_delta(&path, id, revision, MAX_BYTES)
+            .ok()
+            .and_then(|delta| delta.turn["id"].as_str().map(str::to_owned))
+    }
+
     fn thread_path(&self, id: ThreadId) -> Result<(PathBuf, ThreadHeader)> {
         let path = self.root.join(id.to_string());
         let record = read_record(&path, 1024)?;

@@ -17,6 +17,7 @@ mod turn_loop;
 mod wasix_compact;
 mod wasix_progress;
 mod wasix_response;
+mod wasix_retry;
 
 /// Typed context survives host recovery wrappers. Never infer the failing
 /// boundary from a previous tool name or from untrusted error text.
@@ -91,7 +92,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use codex_api::{ResponsesApiRequest, ResponsesApiTools};
 use codex_hooks::{
-    HookPayload, Hooks, after_agent_payload,
+    HookPayload, HookResult, Hooks, after_agent_payload,
     lifecycle::{Lifecycle, Session},
 };
 use codex_protocol::ThreadId;
@@ -108,7 +109,6 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
 pub use wasix_progress::TurnProgress;
-use wasix_response::Sample;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
 pub(crate) const MAX_TOOL_CALLS_PER_STEP: usize = 32;
@@ -504,6 +504,7 @@ pub struct TurnInput {
 }
 
 pub enum TurnEvent {
+    Reconnecting(String),
     Started(Value),
     Delta {
         id: String,
@@ -806,10 +807,15 @@ impl CodexThread {
             .hooks
             .dispatch_with_history(turn.payload, &turn.history)
             .await;
-        ensure!(
-            !responses.iter().any(|r| r.result.should_abort_operation()),
-            "turn rejected"
-        );
+        // Preserve the aborting hook's error: a bare "turn rejected"
+        // hid why history publication failed after tools had run
+        // (2026-12-22), making the dead-letter undiagnosable.
+        for response in responses {
+            if let HookResult::FailedAbort(error) = response.result {
+                return Err(anyhow::Error::from_boxed(error)
+                    .context(format!("turn rejected by hook {}", response.hook_name)));
+            }
+        }
         self.history = turn.history;
         Ok(())
     }
@@ -1061,21 +1067,16 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
             .await?;
         let prompt = self.build_prompt()?;
-        let response = self
+        let (output, state) = self
             .model
-            .transport
-            .send(self.nested.turn.thread_id, prompt)
-            .await
-            .context(FailureStage::ModelRequest)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(anyhow::anyhow!("Model HTTP error {status}")
-                .context(FailureStage::ModelHttp(status.as_u16())));
-        }
-        let (output, state) = Sample::new(&self.events, self.progress.requests, &mut self.call_ids)
-            .parse(response, self.model.transport.expects_event_stream())
-            .await
-            .context(FailureStage::ModelResponse)?;
+            .sample_with_retry(
+                self.nested.turn.thread_id,
+                prompt,
+                Some(&self.events),
+                self.progress.requests,
+                &mut self.call_ids,
+            )
+            .await?;
         // Like native AfterCompleteResponse, admit calls only after the provider
         // has completed. Record all responses first, then drain tools in call order.
         // Reserve the model's calls first so a host function cannot starve later siblings.

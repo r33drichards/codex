@@ -1025,9 +1025,11 @@ impl Receiver {
             ensure!(spawns <= MAX_JOB_SPAWNS, SpawnLimit);
             *counted = true;
         }
+        // Coalesce reconnects rather than blocking inference on IRC delivery.
+        let (retry_tx, retry_rx) = mpsc::channel(1);
         if let Some(progress_route) = progress_route {
             let (done, terminal) = tokio::sync::oneshot::channel();
-            tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
+            tokio::spawn(progress_route.run(shared.progress_clone(), terminal, retry_rx));
             *progress = Some(done);
         }
         let (tx, mut rx) = mpsc::channel(16);
@@ -1054,8 +1056,12 @@ impl Receiver {
             let collect = async {
                 let mut items = Vec::new();
                 while let Some(evt) = rx.recv().await {
-                    if let TurnEvent::Completed(item) = evt {
-                        items.push(item);
+                    match evt {
+                        TurnEvent::Completed(item) => items.push(item),
+                        TurnEvent::Reconnecting(_) => {
+                            let _ = retry_tx.try_send(());
+                        }
+                        _ => {}
                     }
                 }
                 items
@@ -1091,7 +1097,17 @@ impl Receiver {
                     "webhook post-tool failure source={} receipt={hash} error={error:#}",
                     self.source
                 );
-                return Err(execution.uncertain(error));
+                // The outcome is known to this process: the job
+                // dead-letters with a notice below. Clear the journal
+                // so a completed/replied turn cannot park the thread
+                // and dead-letter the next message blocked_admission.
+                // Only a process death mid-tools leaves a Blocked
+                // journal, which admission auto-reconciles.
+                let error = execution.uncertain(error);
+                if let Err(cleanup) = execution.finish() {
+                    return Err(error.context(cleanup));
+                }
+                return Err(error);
             }
             result => result?,
         };
@@ -1107,7 +1123,15 @@ impl Receiver {
             execution.finish()
         }.await;
         match result {
-            Err(error) if execution.ordinary_effects_started() => Err(execution.uncertain(error)),
+            Err(error) if execution.ordinary_effects_started() => {
+                // As above: known outcome, dead-letter + notice, but
+                // never park the thread behind this turn's journal.
+                let error = execution.uncertain(error);
+                match execution.finish() {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(error.context(cleanup)),
+                }
+            }
             result => result,
         }
     }

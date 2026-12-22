@@ -11,6 +11,7 @@ const WORKING_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) enum Notice {
     Started,
     Working,
+    Reconnecting,
     Completed,
     Failed,
     Stopped,
@@ -23,6 +24,7 @@ impl Notice {
     fn text(self) -> &'static str {
         match self {
             Self::Started => "started",
+            Self::Reconnecting => "reconnecting to model",
             Self::Working => "still working",
             Self::Completed => "finished",
             Self::Failed => "failed",
@@ -106,6 +108,7 @@ impl Progress {
         mut self,
         mut mcp: Mcp,
         mut done: tokio::sync::oneshot::Receiver<Notice>,
+        mut retries: tokio::sync::mpsc::Receiver<()>,
     ) {
         self.emit(&mut mcp, Notice::Started).await;
         loop {
@@ -116,6 +119,9 @@ impl Progress {
                         self.emit(&mut mcp, notice).await;
                     }
                     return;
+                }
+                Some(()) = retries.recv() => {
+                    self.emit(&mut mcp, Notice::Reconnecting).await;
                 }
                 _ = tokio::time::sleep(WORKING_INTERVAL) => {
                     self.emit(&mut mcp, Notice::Working).await;
