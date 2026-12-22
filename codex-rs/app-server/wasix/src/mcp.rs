@@ -26,6 +26,23 @@ const MODERN_VERSION: &str = "2026-07-28";
 const FLAT_NAME_LIMIT: usize = 64;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
+/// Advertise the reserved model-supplied per-call `timeout_ms` argument
+/// (stripped in `Mcp::call`) unless the tool declares its own. Guest
+/// catalogs validate arguments against this schema, so it must be
+/// present there as well as in direct tool definitions.
+fn with_timeout_ms(mut schema: V) -> V {
+    if schema["properties"].get("timeout_ms").is_none() {
+        if !schema["properties"].is_object() {
+            schema["properties"] = json!({});
+        }
+        schema["properties"]["timeout_ms"] = json!({
+            "type": "integer", "minimum": 1, "maximum": 86400000,
+            "description": "Optional per-call timeout in milliseconds, supplied by you. Defaults to the server tool timeout (3600s). On expiry you get a recoverable error result; the remote outcome is unknown, so verify before retrying side effects."
+        });
+    }
+    schema
+}
+
 fn legacy_protocol(version: &str) -> bool {
     matches!(version, "2025-06-18" | "2025-03-26" | "2025-11-25")
 }
@@ -433,7 +450,7 @@ impl Mcp {
             .filter(|(_, (server, _))| self.servers[server].enabled())
             .map(|(name, (server, raw))| {
                 let tool = &self.servers[server].tools[raw];
-                let mut descriptor = json!({"name": name, "inputSchema": tool["inputSchema"]});
+                let mut descriptor = json!({"name": name, "inputSchema": with_timeout_ms(tool["inputSchema"].clone())});
                 for key in ["description", "outputSchema"] {
                     if let Some(value) = tool.get(key) {
                         descriptor[key] = value.clone();
@@ -580,16 +597,7 @@ impl codex_core::RemoteTools for Mcp {
             .filter(|(_, (server, _))| self.servers[server].enabled())
             .map(|(name, (server, raw))| {
                 let tool = &self.servers[server].tools[raw];
-                let mut parameters = tool["inputSchema"].clone();
-                if parameters["properties"].get("timeout_ms").is_none() {
-                    if !parameters["properties"].is_object() {
-                        parameters["properties"] = json!({});
-                    }
-                    parameters["properties"]["timeout_ms"] = json!({
-                        "type": "integer", "minimum": 1, "maximum": 86400000,
-                        "description": "Optional per-call timeout in milliseconds, supplied by you. Defaults to the server tool timeout (3600s). On expiry you get a recoverable error result; the remote outcome is unknown, so verify before retrying side effects."
-                    });
-                }
+                let parameters = with_timeout_ms(tool["inputSchema"].clone());
                 json!({
                     "type": "function",
                     "name": name,
