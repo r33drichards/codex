@@ -53,7 +53,16 @@ five stream retries for disconnects and retryable provider failures. The
 budgets do not reset each other. Server Retry-After dates or seconds take
 precedence over native exponential backoff with jitter. Existing turn
 deadlines and cancellation still apply. Quota, authorization and incomplete
-terminal responses are not retried.
+terminal responses are not retried. HTTP 429 usage_limit_reached is terminal
+even with Retry-After. The WASIX HTTP adapter lacks the native transport
+error bridge, so it reads up to 64 KiB of error JSON and maps usage limits
+to a typed sampling failure; JSON-only failed responses use the same mapping.
+Interactive turn errors and configured webhook notices show the Unix
+resets_at timestamp in UTC, or a later-retry hint if absent. Exhausted
+rate limits use the remaining server advice instead. These failures, quota,
+authorization and exhausted overload retire the delivery under the admission
+fence without retrying the entire turn. Inspect tool effects before resending
+unfinished work. Notices never include raw provider messages.
 
 Interactive clients receive an error notification with `willRetry: true`
 and a reconnect count. Discard provisional deltas on reconnect; only accepted

@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4.43"
 codex-async-utils = { path = "../../async-utils" }
 codex-api = { path = "../../codex-api/wasix" }
 codex-hooks = { path = "../../hooks/wasix" }
