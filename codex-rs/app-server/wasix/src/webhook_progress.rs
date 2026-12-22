@@ -14,14 +14,16 @@ pub(crate) enum Notice {
     Reconnecting,
     Completed,
     Failed,
+    Limit(codex_core::SampleLimit),
     Stopped,
     Blocked,
     ContextFull,
 }
 
 impl Notice {
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
+            Self::Limit(limit) => return format!("{limit} Check tool effects and resend only unfinished work."),
             Self::Started => "started",
             Self::Reconnecting => "reconnecting to model",
             Self::Working => "still working",
@@ -32,7 +34,7 @@ impl Notice {
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
             }
-        }
+        }.to_owned()
     }
 }
 
@@ -191,6 +193,15 @@ mod tests {
             progress.arguments(Notice::Completed, now + WORKING_INTERVAL),
             Some(json!({"buffer":"irc.test.#dev","arguments":"[Codex abc] finished"}))
         );
+    }
+
+    #[test]
+    fn usage_notice_carries_reset_and_recovery() {
+        let limit = codex_core::SampleLimit::UsageLimitReached {
+            resets_at: chrono::DateTime::from_timestamp(1893456000, 0),
+        };
+        assert_eq!(Notice::Limit(limit).text(),
+            "Usage limit reached. Try again at 2030-01-01 00:00:00 UTC. Check tool effects and resend only unfinished work.");
     }
 
     #[test]
