@@ -70,14 +70,12 @@ impl std::fmt::Display for FailureStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleLimit {
     Context,
-    Requests,
 }
 
 impl std::fmt::Display for SampleLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Context => "context full",
-            Self::Requests => "turn exceeded model request limit",
         })
     }
 }
@@ -112,7 +110,6 @@ pub use wasix_progress::TurnProgress;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
 pub(crate) const MAX_TOOL_CALLS_PER_STEP: usize = 32;
-const MAX_REQUESTS: usize = 32;
 
 /// Format one host invocation using the native scheduler's envelope and size budget.
 pub fn heartbeat_input(automation_id: &str, timestamp: &str, instructions: &str) -> Result<String> {
