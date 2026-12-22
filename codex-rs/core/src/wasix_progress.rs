@@ -2,7 +2,7 @@
 //! thread prefix, original input, turn identity and exclusive recovery claim.
 //! Never re-dispatch calls from the checkpoint.
 use super::{
-    MAX_REQUESTS, MAX_TOOL_CALLS_PER_STEP, NestedTools, TurnEvent, wasix_response::register_call,
+    MAX_TOOL_CALLS_PER_STEP, NestedTools, TurnEvent, wasix_response::register_call,
 };
 use anyhow::{Context, Result, bail, ensure};
 use codex_protocol::models::ResponseItem;
@@ -100,10 +100,9 @@ impl TurnProgress {
         events: &mpsc::Sender<TurnEvent>,
         checkpoint: bool,
     ) -> Result<()> {
-        ensure!(
-            self.requests < MAX_REQUESTS,
-            crate::SampleLimit::Requests
-        );
+        // Stock Codex has no per-turn sample-count cap: a turn is bounded by
+        // context/compaction, provider limits, and interruption, not by an
+        // arbitrary request count that would dead-letter long tool work.
         if let Some(last) = self.steps.last_mut() {
             nested.flush(&mut last.notifications).await;
         }
@@ -124,8 +123,7 @@ impl TurnProgress {
         call_ids: &mut HashSet<String>,
     ) -> Result<()> {
         ensure!(
-            self.requests <= MAX_REQUESTS
-                && (self.steps.is_empty() || self.steps.len() < self.requests),
+            self.steps.is_empty() || self.steps.len() < self.requests,
             "invalid checkpoint request count"
         );
         if self.steps.is_empty() {
@@ -321,9 +319,13 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mut full = checkpoint()?;
-        full.requests = MAX_REQUESTS;
-        assert!(full.reserve_request(&nested, &tx, false).await.is_err());
+        // No per-turn sample cap (stock parity): reserving far beyond the
+        // old 32-request limit must keep succeeding.
+        let mut long = checkpoint()?;
+        long.requests = 1_000;
+        long.reserve_request(&nested, &tx, false).await?;
+        assert_eq!(long.requests, 1_001);
+        long.restore(&mut nested, &mut HashSet::new()).await?;
         Ok(())
     }
 
