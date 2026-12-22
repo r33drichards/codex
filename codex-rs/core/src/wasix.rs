@@ -66,18 +66,23 @@ impl std::fmt::Display for FailureStage {
     }
 }
 
+/// Mid-turn compaction trigger: serialized history plus completed steps.
+/// Below the 4 MiB request guard in build_prompt, leaving room for tools,
+/// instructions and the next tool batch. Stock compacts pre-sampling and
+/// mid-turn on a token budget; this byte budget is the port's equivalent
+/// until token accounting lands (#64/#68).
+pub(crate) const MID_TURN_COMPACT_BYTES: usize = 3 * 1024 * 1024;
+
 /// Local limits reached between completed tool batches, before another inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleLimit {
     Context,
-    Requests,
 }
 
 impl std::fmt::Display for SampleLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Context => "context full",
-            Self::Requests => "turn exceeded model request limit",
         })
     }
 }
@@ -111,8 +116,6 @@ use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime
 pub use wasix_progress::TurnProgress;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
-pub(crate) const MAX_TOOL_CALLS_PER_STEP: usize = 32;
-const MAX_REQUESTS: usize = 32;
 
 /// Format one host invocation using the native scheduler's envelope and size budget.
 pub fn heartbeat_input(automation_id: &str, timestamp: &str, instructions: &str) -> Result<String> {
@@ -240,12 +243,13 @@ pub trait RemoteTools: Send {
     }
 }
 
-/// A cell keeps the call budget of the model step that started it. A hook veto
-/// anywhere in the turn also stops cells that have already yielded.
+/// Nested tool calls are not capped per model step (stock parity): IDs are
+/// minted on demand from a counter shared by every cell in the turn. A hook
+/// veto anywhere in the turn also stops cells that have already yielded.
 #[derive(Clone)]
 pub struct NestedTools {
     turn: Arc<ToolTurn>,
-    slots: Arc<Mutex<Vec<String>>>,
+    next_id: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct ToolTurn {
@@ -309,22 +313,22 @@ impl NestedTools {
                 aborted: CancellationToken::new(),
                 notifications: Mutex::default(),
             }),
-            slots: Arc::default(),
+            next_id: Arc::default(),
         }
     }
 
-    fn reserve(&mut self, call_ids: &mut HashSet<String>, count: usize) {
-        let mut slots = Vec::with_capacity(count);
-        let mut index = call_ids.len();
-        while slots.len() < count {
-            let id = format!("nested-{}-{index}", self.turn.turn_id);
-            index += 1;
-            if call_ids.insert(id.clone()) {
-                slots.push(id);
-            }
-        }
-        slots.reverse();
-        self.slots = Arc::new(Mutex::new(slots));
+    /// Keep minted IDs clear of IDs already recorded in a restored
+    /// checkpoint. This seeds the counter only; it imposes no call limit.
+    fn seed(&mut self, floor: usize) {
+        self.next_id
+            .fetch_max(floor, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn mint_id(&self) -> String {
+        let index = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("nested-{}-{index}", self.turn.turn_id)
     }
 
     /// Supplemental outputs follow the original exec output in the next prompt.
@@ -398,12 +402,7 @@ impl NestedTools {
             .resolve(name)
             .context("MCP tool unavailable")?
             .to_owned();
-        let id = self
-            .slots
-            .lock()
-            .await
-            .pop()
-            .context("tool call limit reached")?;
+        let id = self.mint_id();
         let mut output = self
             .call_mcp(tools, &id, name, &tool, args, limit)
             .await
@@ -1066,6 +1065,45 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         self.progress
             .reserve_request(&self.nested, &self.events, self.tools.needs_checkpoint())
             .await?;
+        // Mid-turn compaction (stock parity, recovery-first): a long
+        // tool-using turn must compact and continue, never dead-letter
+        // context-full. Tool outputs (screenshots especially) grow the
+        // prompt between samples, so check before every sample, not only
+        // before the turn.
+        let prompt_bytes = serde_json::to_vec(&self.history)?.len()
+            + self
+                .progress
+                .items()
+                .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+                .sum::<usize>();
+        if prompt_bytes >= MID_TURN_COMPACT_BYTES {
+            let combined: Vec<ResponseItem> = self
+                .history
+                .iter()
+                .cloned()
+                .chain(self.progress.items().cloned())
+                .collect();
+            match wasix_compact::compact_items(
+                self.model,
+                self.nested.turn.thread_id,
+                &combined,
+            )
+            .await
+            {
+                Ok(replacement) => {
+                    self.history = replacement;
+                    self.progress.fold_compacted();
+                }
+                Err(error) => {
+                    // Only fail if the uncompacted prompt cannot be sent
+                    // at all; otherwise continue and retry compaction at
+                    // the next sample boundary.
+                    if prompt_bytes >= 4 * 1024 * 1024 {
+                        return Err(error.context("mid-turn compaction failed"));
+                    }
+                }
+            }
+        }
         let prompt = self.build_prompt()?;
         let (output, state) = self
             .model
@@ -1079,15 +1117,15 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             .await?;
         // Like native AfterCompleteResponse, admit calls only after the provider
         // has completed. Record all responses first, then drain tools in call order.
-        // Reserve the model's calls first so a host function cannot starve later siblings.
+        // No per-step tool-call cap (stock parity): every model call in the
+        // batch dispatches, and nested calls mint IDs on demand.
         let calls = output.iter().filter(|item| {
             matches!(
                 item,
                 ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. }
             )
         });
-        let remaining = MAX_TOOL_CALLS_PER_STEP.saturating_sub(calls.clone().count());
-        self.nested.reserve(&mut self.call_ids, remaining);
+        self.nested.seed(self.call_ids.len());
         let mut answers = vec![];
         for item in calls {
             answers.push(self.dispatch(item).await.context(FailureStage::ToolDispatch)?);
@@ -1259,12 +1297,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_timeout_uses_one_slot_and_records_failure_without_retrying() -> Result<()> {
+    async fn nested_timeout_records_failure_without_retrying() -> Result<()> {
         let hooks = Hooks::default();
         let (tx, mut rx) = mpsc::channel(4);
         let mut nested =
             NestedTools::new(hooks.lifecycle, ThreadId::from_u128(1), "test", "turn", &tx);
-        nested.reserve(&mut HashSet::new(), 1);
         let mut mcp = TestMcp::default();
         let name = "mcp__test__echo";
         let future = || Instant::now() + Duration::from_secs(1);
@@ -1288,21 +1325,19 @@ mod tests {
                 .is_err()
         );
         assert!(!nested.turn.aborted.is_cancelled());
-        assert!(
-            nested
-                .call(&mut mcp, name, json!({}), future())
-                .await
-                .is_err()
-        );
-        assert_eq!(mcp.calls, 1);
+        // No per-step budget: the next call still dispatches.
+        nested.call(&mut mcp, name, json!({}), future()).await?;
+        assert_eq!(mcp.calls, 2);
         assert!(matches!(rx.try_recv()?, TurnEvent::Started(_)));
         assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "failed"));
+        assert!(matches!(rx.try_recv()?, TurnEvent::Started(_)));
+        assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "completed"));
         assert!(rx.try_recv().is_err());
         Ok(())
     }
 
     #[tokio::test]
-    async fn terminated_cell_fails_only_its_pending_call_and_keeps_the_original_budget()
+    async fn terminated_cell_fails_only_its_pending_call()
     -> Result<()> {
         fn owned<T: Clone + Send + Sync + 'static>() {}
         owned::<NestedTools>();
@@ -1314,12 +1349,9 @@ mod tests {
             "turn",
             &tx,
         );
-        let mut ids = HashSet::from(["nested-turn-1".to_owned()]);
-        nested.reserve(&mut ids, 1);
+        nested.seed(2);
         let cell = nested.clone();
         let sibling = cell.clone();
-        nested.reserve(&mut ids, 1);
-        assert_eq!(ids.len(), 3);
 
         let mut mcp = TestMcp::default();
         let name = "mcp__test__echo";
@@ -1336,12 +1368,11 @@ mod tests {
         assert_eq!(mcp.calls, 1);
         assert!(matches!(started, Some(TurnEvent::Started(item)) if item["id"] == "nested-turn-2"));
         assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "failed"));
-        assert!(
-            sibling
-                .call_cancellable(&mut mcp, name, json!({}), CancellationToken::new())
-                .await
-                .is_err()
-        );
+        // No per-step budget: a sibling cell keeps calling after another
+        // cell was terminated.
+        sibling
+            .call_cancellable(&mut mcp, name, json!({}), CancellationToken::new())
+            .await?;
         assert!(
             nested
                 .call_cancellable(&mut mcp, name, json!({}), cancel)
@@ -1351,13 +1382,13 @@ mod tests {
         nested
             .call_cancellable(&mut mcp, name, json!({}), CancellationToken::new())
             .await?;
-        assert_eq!(mcp.calls, 2);
-        assert!(
-            matches!(rx.try_recv()?, TurnEvent::Started(item) if item["id"] == "nested-turn-3")
-        );
-        assert!(
-            matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "completed")
-        );
+        assert_eq!(mcp.calls, 3);
+        for id in ["nested-turn-3", "nested-turn-4"] {
+            assert!(matches!(rx.try_recv()?, TurnEvent::Started(item) if item["id"] == id));
+            assert!(
+                matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "completed")
+            );
+        }
         drop(tx);
         assert!(rx.recv().await.is_none());
         Ok(())
@@ -1410,10 +1441,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel(4);
             let mut nested =
                 NestedTools::new(hooks.lifecycle, ThreadId::from_u128(1), "test", "turn", &tx);
-            let mut ids = HashSet::new();
-            nested.reserve(&mut ids, 1);
             let mut cell = nested.clone();
-            nested.reserve(&mut ids, 1);
             let mut mcp = TestMcp::default();
             for caller in [&mut cell, &mut nested] {
                 let deadline = Instant::now() + Duration::from_secs(1);

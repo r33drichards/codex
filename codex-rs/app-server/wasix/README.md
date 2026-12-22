@@ -271,7 +271,9 @@ uses the existing bounded Responses reconnect path, not a turn replay.
 
 Other limits are 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
-32 model steps per turn and 32 tool calls per step. Use
+no per-step tool-call cap and, like stock Codex, no per-turn cap on
+model steps, so long tool-using turns run until completion, context
+compaction, a provider limit, or interruption. Use
 [compaction](COMPACTION.md) before the model limit. Long-lived
 [event streams](EVENTS.md) have separate timeouts.
 
@@ -533,7 +535,7 @@ Each spawn after turn admission (initial plus sweep replays) is counted
 durably; after 4 spawns a job is dead-lettered to `webhook-dead-letter-v1/`.
 Final failures retain the original job fields with `failedAt`/`deadLetteredAt`
 (the same Unix-millisecond timestamp), `failureReason` (`blocked_admission`,
-`uncertain_tool_outcome`, `context_full`, `model_request_limit`, `turn_failed`, or
+`uncertain_tool_outcome`, `context_full`, `turn_failed`, or
 `spawn_limit`) and, when available, `failureDetail` with the full error chain
 (capped at 2 KiB). Terminal driver errors also carry `failureStage`
 (`model_request`, `model_response`, or `tool_dispatch`), a fixed `failureKind`

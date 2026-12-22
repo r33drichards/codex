@@ -35,8 +35,17 @@ Before an interactive turn, event wakeup or scheduled heartbeat, the server
 checks the committed history against the threshold. A successful automatic
 compaction commits independently before the new input is added. Its marker
 appears on durable resume. If summarization fails, the pending turn fails
-before running tools. The server does not compact partway through a tool
-loop. The summary request still needs to fit the provider's context window.
+before running tools. The summary request still needs to fit the provider's
+context window.
+
+Mid-turn, before every sample, the server also compacts when serialized
+history plus completed steps reaches 3 MiB, below the 4 MiB request guard:
+the combined items are summarized into a checkpoint replacement and the
+same turn continues, preserving event receipts and the public transcript.
+A long tool-using turn therefore compacts and resumes instead of
+dead-lettering context-full, matching stock pre-sampling and mid-turn
+compaction. If summarization fails while the prompt is still sendable, the
+turn continues and retries at the next sample boundary.
 
 When a large model response pushes history past the 4 MiB request limit,
 the server fits the newest complete turns and flags the omission to the

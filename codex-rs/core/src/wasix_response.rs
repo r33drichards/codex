@@ -85,7 +85,6 @@ pub(crate) struct Sample<'a> {
     parsers: AssistantMessageStreamParsers,
     active_message: Option<String>,
     call_ids: &'a mut HashSet<String>,
-    calls_in_step: usize,
     completed: bool,
     pending_messages: Vec<Value>,
 }
@@ -104,7 +103,6 @@ impl<'a> Sample<'a> {
             parsers: AssistantMessageStreamParsers::new(false),
             active_message: None,
             call_ids,
-            calls_in_step: 0,
             completed: false,
             pending_messages: Vec::new(),
         }
@@ -168,11 +166,7 @@ impl<'a> Sample<'a> {
             }
             ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. } => {
                 register_call(&item, self.call_ids)?;
-                self.calls_in_step += 1;
-                ensure!(
-                    self.calls_in_step <= crate::MAX_TOOL_CALLS_PER_STEP,
-                    "too many tool calls"
-                );
+                // No per-step tool-call cap (stock parity).
                 self.state.record_item(None, true);
             }
             ResponseItem::Reasoning { .. } => {}

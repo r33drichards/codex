@@ -371,7 +371,6 @@ impl std::error::Error for SpawnLimit {}
 fn limit_reason(limit: SampleLimit) -> &'static str {
     match limit {
         SampleLimit::Context => "context_full",
-        SampleLimit::Requests => "model_request_limit",
     }
 }
 
@@ -818,7 +817,7 @@ impl Receiver {
             };
             match disposition(&outcome) {
                 // Sample limits are retired under the admission fence in run.
-                Disposition::DeadLetter(_) if matches!(failure_reason, "context_full" | "model_request_limit") => {}
+                Disposition::DeadLetter(_) if failure_reason == "context_full" => {}
                 Disposition::DeadLetter(detail) => {
                     println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
                     receiver
@@ -834,7 +833,6 @@ impl Receiver {
                 let notice = match &outcome {
                     Some(Ok(())) => Notice::Completed,
                     Some(Err(_)) if failure_reason == "context_full" => Notice::ContextFull,
-                    Some(Err(_)) if failure_reason == "model_request_limit" => Notice::RequestLimit,
                     Some(Err(_)) if matches!(failure_reason, "blocked_admission" | "uncertain_tool_outcome") => Notice::Blocked,
                     Some(Err(_)) => Notice::Failed,
                     None => Notice::Stopped,
@@ -1171,7 +1169,6 @@ mod tests {
     fn sample_limits_are_distinct_from_untrusted_tool_text() {
         for (limit, reason) in [
             (SampleLimit::Context, "context_full"),
-            (SampleLimit::Requests, "model_request_limit"),
         ] {
             let error = anyhow::Error::new(limit).context("sampling");
             assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));

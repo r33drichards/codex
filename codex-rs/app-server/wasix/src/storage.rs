@@ -872,7 +872,7 @@ impl Store {
     /// Move a job out of the replay set after terminal failure. The
     /// payload is retained under webhook-dead-letter-v1 for operator
     /// inspection, enriched with `failureReason` (a stable category:
-    /// blocked_admission, uncertain_tool_outcome, context_full, model_request_limit, turn_failed or
+    /// blocked_admission, uncertain_tool_outcome, context_full, turn_failed or
     /// spawn_limit), `failureDetail` (the full error chain, when the
     /// caller has one; capped so the record stays readable) and
     /// `failedAt`/`deadLetteredAt` (the same Unix-millisecond

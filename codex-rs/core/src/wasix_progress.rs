@@ -2,7 +2,7 @@
 //! thread prefix, original input, turn identity and exclusive recovery claim.
 //! Never re-dispatch calls from the checkpoint.
 use super::{
-    MAX_REQUESTS, MAX_TOOL_CALLS_PER_STEP, NestedTools, TurnEvent, wasix_response::register_call,
+    NestedTools, TurnEvent, wasix_response::register_call,
 };
 use anyhow::{Context, Result, bail, ensure};
 use codex_protocol::models::ResponseItem;
@@ -54,6 +54,23 @@ impl TurnProgress {
         }
     }
 
+    /// Fold completed steps into a mid-turn compaction summary held by the
+    /// caller. Requests, public transcript and event receipts survive so
+    /// recovery and follow-up dedupe keep working; the summary itself lives
+    /// in the turn history, and a crash before commit replays the old
+    /// checkpoint and simply compacts again.
+    pub(super) fn fold_compacted(&mut self) {
+        let receipts = self.event_receipts();
+        self.steps = vec![CompletedStep {
+            model: vec![],
+            answers: vec![],
+            success: vec![],
+            notifications: vec![],
+            steering: vec![],
+            event_receipts: receipts,
+        }];
+    }
+
     pub(super) fn steer(&mut self, item: ResponseItem) -> Result<()> {
         self.steps
             .last_mut()
@@ -100,10 +117,9 @@ impl TurnProgress {
         events: &mpsc::Sender<TurnEvent>,
         checkpoint: bool,
     ) -> Result<()> {
-        ensure!(
-            self.requests < MAX_REQUESTS,
-            crate::SampleLimit::Requests
-        );
+        // Stock Codex has no per-turn sample-count cap: a turn is bounded by
+        // context/compaction, provider limits, and interruption, not by an
+        // arbitrary request count that would dead-letter long tool work.
         if let Some(last) = self.steps.last_mut() {
             nested.flush(&mut last.notifications).await;
         }
@@ -124,8 +140,7 @@ impl TurnProgress {
         call_ids: &mut HashSet<String>,
     ) -> Result<()> {
         ensure!(
-            self.requests <= MAX_REQUESTS
-                && (self.steps.is_empty() || self.steps.len() < self.requests),
+            self.steps.is_empty() || self.steps.len() < self.requests,
             "invalid checkpoint request count"
         );
         if self.steps.is_empty() {
@@ -141,9 +156,10 @@ impl TurnProgress {
                     .all(|item| matches!(item,ResponseItem::Message{role,..} if role=="user")),
                 "invalid checkpoint steering"
             );
+            // No per-step tool-call cap (stock parity): a step may record
+            // any number of paired answers.
             ensure!(
-                step.answers.len() <= MAX_TOOL_CALLS_PER_STEP
-                    && step.answers.len() == step.success.len(),
+                step.answers.len() == step.success.len(),
                 "invalid checkpoint outputs"
             );
             let mut answers = step.answers.iter_mut().zip(&step.success);
@@ -180,8 +196,8 @@ impl TurnProgress {
                 payload.success = *success;
             }
             ensure!(answers.next().is_none(), "extra checkpoint output");
-            // Reproduce the same reserved nested IDs used for live public items.
-            nested.reserve(call_ids, MAX_TOOL_CALLS_PER_STEP - step.answers.len());
+            // Keep minted nested IDs clear of restored call IDs.
+            nested.seed(call_ids.len());
             for notice in &step.notifications {
                 let ResponseItem::CustomToolCallOutput {
                     call_id,
@@ -271,7 +287,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_preserves_replay_metadata_and_consumed_slots() -> Result<()> {
+    async fn recovery_preserves_replay_metadata() -> Result<()> {
         let (tx, _) = mpsc::channel(1);
         let mut nested = tools(&tx);
         let mut saved = checkpoint()?;
@@ -280,8 +296,7 @@ mod tests {
         let mut resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
         let mut ids = HashSet::new();
         resumed.restore(&mut nested, &mut ids).await?;
-        assert_eq!(ids.len(), MAX_TOOL_CALLS_PER_STEP);
-        assert!(ids.contains("nested-turn-2"));
+        assert_eq!(ids.len(), 2);
         assert!(ids.contains("cell"));
         assert!(ids.contains("echo"));
         assert_eq!(resumed.requests, 3);
@@ -321,9 +336,47 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mut full = checkpoint()?;
-        full.requests = MAX_REQUESTS;
-        assert!(full.reserve_request(&nested, &tx, false).await.is_err());
+        // No per-turn sample cap (stock parity): reserving far beyond the
+        // old 32-request limit must keep succeeding.
+        let mut long = checkpoint()?;
+        long.requests = 1_000;
+        long.reserve_request(&nested, &tx, false).await?;
+        assert_eq!(long.requests, 1_001);
+        long.restore(&mut nested, &mut HashSet::new()).await?;
+        // No per-step tool-call cap (stock parity): a checkpoint step with
+        // more than the old 32 paired answers restores cleanly.
+        let mut wide = checkpoint()?;
+        for i in 0..40 {
+            wide.steps[0].model.push(serde_json::from_value(json!({
+                "type":"function_call","name":"echo","call_id":format!("call-{i}"),"arguments":"{}"
+            }))?);
+            wide.steps[0].answers.push(serde_json::from_value(json!({
+                "type":"function_call_output","call_id":format!("call-{i}"),"output":"done"
+            }))?);
+            wide.steps[0].success.push(Some(true));
+        }
+        wide.restore(&mut nested, &mut HashSet::new()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fold_compacted_preserves_receipts_and_restores() -> Result<()> {
+        let (tx, _) = mpsc::channel(1);
+        let mut nested = tools(&tx);
+        let mut progress = checkpoint()?;
+        progress.steer_event(
+            "receipt-1".into(),
+            serde_json::from_value(json!({
+                "type":"function_call_output","namespace":"mcp","name":"event","output":"follow-up"
+            }))?,
+        )?;
+        progress.requests = 7;
+        progress.fold_compacted();
+        assert_eq!(progress.requests, 7);
+        assert_eq!(progress.event_receipts(), vec![String::from("receipt-1")]);
+        assert_eq!(progress.items().count(), 0);
+        let mut resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
+        resumed.restore(&mut nested, &mut HashSet::new()).await?;
         Ok(())
     }
 
