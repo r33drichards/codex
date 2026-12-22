@@ -210,7 +210,7 @@ impl CodeModeSession for Adapter {
                 call_id: request.tool_call_id,
                 host: Some(host.clone()),
                 heap_memory_max_mb: Some(16),
-                execution_timeout_secs: Some(30),
+                execution_timeout_secs: None, // stock: no cell execution deadline
                 ..Default::default()
             };
             // Serialize admission through registration so another submission

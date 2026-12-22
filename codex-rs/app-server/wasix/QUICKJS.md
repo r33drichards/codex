@@ -10,7 +10,7 @@ No JavaScript service, native V8 binary or gRPC host is required.
 | Output | One JSON report with console output | Ordered text, inline image and audio output, plus progress via `notify()` |
 | Allowed MCP tools | `mcp.listTools('host')` and `mcp.callTool` | `ALL_TOOLS` and `tools.<name>(args)` through the same MCP bridge |
 | Values between calls | None | Explicit JSON values in the thread store |
-| Guest execution limit | 5 seconds | 30 seconds per cell including time between observations |
+| Guest execution limit | none | none; yield/observation timing only, like stock Code Mode |
 
 ## Code Mode
 
@@ -74,9 +74,9 @@ ID. Background computation keeps running and finished output stays
 buffered until collected. Up to eight cells per thread can have pending
 observations. After 64 submissions without draining all pending cells,
 collect them with `wait` before starting another cell. This protects
-unread output from the runtime's history eviction. The original 30-second
-execution deadline still applies.
-MCP calls use the launching turn's permissions, hooks and call budget.
+unread output from the runtime's history eviction. Cells have no execution
+deadline, like stock Code Mode.
+MCP calls use the launching turn's permissions and hooks.
 Complete them before that turn ends. Later notifications fall back to the
 cell's buffered output. Interrupting a turn discards its runtime, as does
 closing or replacing the open thread. Reconnecting restores committed
@@ -167,7 +167,7 @@ Semantics are deliberately naive:
 - `recv(timeoutMs)` returns the next whole frame unchanged, in order, or
   `null` once the server has closed and queued frames are drained. It
   throws on timeout. Without a timeout it waits until the execution
-  deadline (5 seconds for `run_js`, 30 seconds per cell). `ws.closed`
+  deadline (none by default; only an explicit `timeoutMs`). `ws.closed`
   holds `{code, reason}` after a server close; code 1006 means the server
   task ended without a close frame.
 - The host does not parse JSON-RPC, assign IDs, initialize, retry, or
@@ -221,15 +221,15 @@ through the script source and its output.
   Choose narrow MCP allowlists. Allowed remote actions can have side effects.
 - Both paths share two worker slots per process. Each call allows 32 KiB
   of source, a 16 MiB QuickJS heap and 256 KiB of output. The app waits up
-  to seven seconds for `run_js` including TypeScript preparation. A Code
+  until the script finishes; there is no execution deadline. A Code
   Mode cell allows 4096 events. Output, notifications and private writes
   share this event and byte budget. Each explicit yield costs two events
   including its private boundary marker. A thread can store up to 1024 keys
   in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
 - QuickJS accepts a catalog of up to 256 tools and 1 MiB in total.
   Each tool result is limited to 1 MiB. Discovery and calls share a budget
-  of 16 operations. Nested calls also count toward the parent model step's
-  limit of 32 tool calls. A timeout or invalid result can follow a successful
+  of 16 operations. There is no per-step tool-call limit. A timeout or
+  invalid result can follow a successful
   remote action. Check its state before retrying.
 - When quoted JSON and source together exceed the runtime's 256 KiB request
   limit, the adapter supplies the map through a local, read-only callback.

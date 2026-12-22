@@ -58,7 +58,9 @@ SCRIPTS = {
         }));
     """,
     "blocked": "await mcp.callTool('host', 'mcp__remote__hidden', {text:'blocked'})",
-    "timeout": "for (;;) {}",
+    # No execution deadline (stock parity): a run past the old 5s limit
+    # completes normally.
+    "long": "await new Promise(r => setTimeout(r, 6000)); console.log('long ok')",
     "recovery": "console.log(typeof globalThis.testMarker, 21 * 2)",
 }
 
@@ -133,7 +135,7 @@ def run(client, tid, server, label):
     else:
         assert [item["status"] for item in host] == [
             "inProgress",
-            "failed" if label in ("blocked", "timeout", "oversize", "pipe-off") else "completed",
+            "failed" if label in ("blocked", "oversize", "pipe-off") else "completed",
         ]
         (tool,) = tools
         assert "code" in tool["parameters"]["required"]
@@ -168,7 +170,7 @@ def run(client, tid, server, label):
         payload = json.loads(raw)
     except json.JSONDecodeError:
         payload = raw
-    if label in ("disabled", "blocked", "timeout", "oversize", "pipe-off"):
+    if label in ("disabled", "blocked", "oversize", "pipe-off"):
         error = payload.get("error") if isinstance(payload, dict) else payload
         assert isinstance(error, str) and error
         return error
@@ -230,12 +232,8 @@ def check(server, trace):
         finally:
             server.release.set()
         began = time.monotonic()
-        error = run(client, tid, server, "timeout")
-        assert time.monotonic() - began < 12
-        assert any(
-            word in error.lower()
-            for word in ("timed out", "timeout", "deadline", "interrupt")
-        ), error
+        assert run(client, tid, server, "long") == "long ok"
+        assert time.monotonic() - began >= 6
         assert run(client, tid, server, "recovery") == "undefined 42"
 
     with (
@@ -272,5 +270,5 @@ if __name__ == "__main__":
     with test.fixture() as server, TemporaryFile() as trace:
         check(server, trace)
     print(
-        "Wasmer embedded QuickJS, nested MCP hooks, allowlist, timeout and recovery passed"
+        "Wasmer embedded QuickJS, nested MCP hooks, allowlist, no-deadline and recovery passed"
     )

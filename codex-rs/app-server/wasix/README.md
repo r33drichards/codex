@@ -264,7 +264,7 @@ and any remote tool effects before repeating a request.
 
 The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
-32 tool calls per step; like stock Codex there is no per-turn cap on
+no per-step tool-call cap and, like stock Codex, no per-turn cap on
 model steps, so long tool-using turns run until completion, context
 compaction, a provider limit, or interruption. Use
 [compaction](COMPACTION.md) before the model limit. Long-lived

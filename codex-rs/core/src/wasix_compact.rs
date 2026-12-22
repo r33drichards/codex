@@ -143,6 +143,45 @@ fn replacement(history: &[ResponseItem], summary: &str) -> Vec<ResponseItem> {
     retained
 }
 
+/// Summarize `history` into a compaction checkpoint replacement. Shared by
+/// pre-turn/manual compaction and mid-turn compaction, where the input is
+/// the thread history plus the current turn's completed steps: stock Codex
+/// compacts pre-sampling and mid-turn instead of failing context-full.
+pub(crate) async fn compact_items(
+    model: &ModelClient,
+    thread_id: codex_protocol::ThreadId,
+    history: &[ResponseItem],
+) -> Result<Vec<ResponseItem>> {
+    let prompt = user_text(native::SUMMARIZATION_PROMPT.to_owned());
+    let mut body = json!({
+        "model":model.model, "input":[prompt],
+        "instructions":BaseInstructions::default().text,
+        "tools":[], "tool_choice":"auto", "parallel_tool_calls":false,
+        "stream":true, "store":false, "include":["reasoning.encrypted_content"]
+    });
+    let budget = MAX_REQUEST_BYTES.saturating_sub(serde_json::to_vec(&body)?.len());
+    let mut input = fit_history(history, budget)?;
+    input.push(prompt);
+    body["input"] = serde_json::to_value(input)?;
+    ensure!(
+        serde_json::to_vec(&body)?.len() <= MAX_REQUEST_BYTES,
+        "compaction request too large"
+    );
+    let (_, state) = model
+        .sample_with_retry(thread_id, body, None, 1, &mut HashSet::new())
+        .await?;
+    ensure!(!state.needs_follow_up, "incomplete compaction");
+    let summary = state
+        .last_agent_message
+        .final_answer
+        .context("no compaction summary")?;
+    ensure!(
+        !summary.trim().is_empty() && summary.len() <= MAX_SUMMARY_BYTES,
+        "invalid summary"
+    );
+    Ok(replacement(history, &summary))
+}
+
 impl CodexThread {
     pub fn has_compactable_history(&self) -> bool {
         self.history.iter().any(|item| {
@@ -191,34 +230,7 @@ impl CodexThread {
             self.has_compactable_history(),
             "no completed turns to compact"
         );
-        let prompt = user_text(native::SUMMARIZATION_PROMPT.to_owned());
-        let mut body = json!({
-            "model":model.model, "input":[prompt],
-            "instructions":BaseInstructions::default().text,
-            "tools":[], "tool_choice":"auto", "parallel_tool_calls":false,
-            "stream":true, "store":false, "include":["reasoning.encrypted_content"]
-        });
-        let budget = MAX_REQUEST_BYTES.saturating_sub(serde_json::to_vec(&body)?.len());
-        let mut input = fit_history(&self.history, budget)?;
-        input.push(prompt);
-        body["input"] = serde_json::to_value(input)?;
-        ensure!(
-            serde_json::to_vec(&body)?.len() <= MAX_REQUEST_BYTES,
-            "compaction request too large"
-        );
-        let (_, state) = model
-            .sample_with_retry(self.id, body, None, 1, &mut HashSet::new())
-            .await?;
-        ensure!(!state.needs_follow_up, "incomplete compaction");
-        let summary = state
-            .last_agent_message
-            .final_answer
-            .context("no compaction summary")?;
-        ensure!(
-            !summary.trim().is_empty() && summary.len() <= MAX_SUMMARY_BYTES,
-            "invalid summary"
-        );
-        let next = replacement(&self.history, &summary);
+        let next = compact_items(model, self.id, &self.history).await?;
         // Never discard history on interruption, provider errors or stale writers.
         publish(&next)?;
         self.history = next;
