@@ -23,6 +23,9 @@ class Compactor(test.Mock):
             prompt = request["input"][-1]["content"][0]["text"]
             assert "CONTEXT CHECKPOINT COMPACTION" in prompt
             assert request["parallel_tool_calls"] is False
+            if server.action == "cancel-then-respond":
+                server.stalled.set()
+                assert server.release.wait(10)
             if server.action == "interrupt":
                 server.stalled.set()
                 assert server.release.wait(10)
@@ -116,6 +119,37 @@ def check_exit_paths(server, volume):
                 time.sleep(0.05)
 
 
+def check_cancelled_publication(server, volume):
+    from test_recovery import recovery
+
+    server.RequestHandlerClass = Compactor
+    server.answer = LONG
+    with test.host(server, volume) as url, session(url) as observer:
+        tid = start(observer)
+        observer.turn(tid, "preserve history", LONG)
+        server.action = "cancel-then-respond"
+        server.stalled.clear()
+        server.release.clear()
+        try:
+            with session(url) as client:
+                resume(client, tid)
+                client.rpc(METHOD, {"threadId": tid}, "ThreadCompactStartResponse")
+                turn = notification(client, "turn/started", tid)["turn"]
+                notification(client, "item/started", tid)
+                assert server.stalled.wait(5)
+                recovery(observer, tid, "cancel", turnId=turn["id"])
+                # Return a *valid* summary after the peer won, without a local interrupt.
+                server.release.set()
+                done = notification(client, "turn/completed", tid)["turn"]
+                assert done["id"] == turn["id"] and done["status"] == "failed"
+        finally:
+            server.release.set()
+        with session(url) as fresh:
+            turns = resume(fresh, tid)
+            assert len(turns) == 1 and turns[0]["items"][-1]["text"] == LONG
+            assert recovery(fresh, tid)["recovery"] is None
+
+
 def check(server, volume):
     server.RequestHandlerClass = Compactor
     server.answer = LONG
@@ -162,6 +196,8 @@ def check(server, volume):
 
 
 if __name__ == "__main__":
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        check_cancelled_publication(server, volume)
     with TemporaryDirectory() as volume, test.fixture() as server:
         check(server, volume)
     with TemporaryDirectory() as volume, test.fixture() as server:

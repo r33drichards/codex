@@ -30,7 +30,7 @@ fn checkpoint() -> Value {
 
 pub async fn before_turn(thread: &mut Thread, model: &ModelClient) -> Result<()> {
     if thread.core.should_compact(threshold()?)? {
-        thread.compact(model, &mut checkpoint()).await?;
+        thread.compact(model, &mut checkpoint(), None).await?;
     }
     Ok(())
 }
@@ -78,7 +78,10 @@ pub async fn start(
     }
     let item = turn["items"][0].clone();
     // Capture even early send/receive failures and close frames before returning.
-    let result = run_admitted(ws, thread, model, request_id, &thread_id, &turn_id, &mut turn).await;
+    let result = run_admitted(
+        ws, thread, model, request_id, &thread_id, &turn_id, &mut turn, admission.fence(),
+    )
+    .await;
     let cleanup = admission.finish();
     drop(admission);
     // A cleanup error cannot undo a published checkpoint or suppress its notice.
@@ -127,6 +130,7 @@ async fn run_admitted(
     thread_id: &Value,
     turn_id: &str,
     turn: &mut Value,
+    fence: Option<crate::recovery::Fence>,
 ) -> Result<Outcome> {
     send(ws, json!({"id":request_id,"result":{}})).await?;
     let mut starting = turn.clone();
@@ -144,7 +148,7 @@ async fn run_admitted(
     )
     .await?;
     let result = {
-        let pending = thread.compact(model, turn);
+        let pending = thread.compact(model, turn, fence.as_ref());
         tokio::pin!(pending);
         loop {
             tokio::select! {

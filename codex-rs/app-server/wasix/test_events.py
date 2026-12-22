@@ -475,6 +475,78 @@ def webhook_restart():
             wait_for_commit(url, tid, 3)
 
 
+    check_consumed_limit(post, opted_in, event)
+
+
+def check_consumed_limit(post, config, event):
+    """A signed queued child is consumed, triggers an effect, then hits the sample limit."""
+    from test_recovery import recovery
+
+    channel = "irc.fixture.#room"
+    first = {**event, "data": {**event["data"], "channel_id": channel}}
+    second = {**first, "eventId": "queued-limit",
+              "data": {**first["data"], "message_id": "queued-limit", "text": "follow-up action"}}
+    third = {**first, "eventId": "after-limit",
+             "data": {**first["data"], "message_id": "after-limit", "text": "independent"}}
+    consumed = Event()
+
+    class Limited(test.Mock):
+        def respond(self, step):
+            prompt = json.dumps(self.server.samples[-1]["input"])
+            if step == 1:
+                self.server.stalled.set()
+                assert self.server.release.wait(10)
+            if step == 2:
+                assert "queued-limit" in prompt
+                consumed.set()
+            if step <= 32:
+                item = test.call(f"limit-call-{step}", "child-effect" if step == 2 else "loop")
+            else:
+                item = test.message("next turn")
+            self.start()
+            data = {"id": f"response_{step}", "output": [dict(item, id=f"msg_{step}")]}
+            self.wfile.write(json.dumps(data).encode())
+
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        server.RequestHandlerClass = Limited
+        with test.host(server, volume) as url, session(url) as client:
+            tid = start(client)
+        env = {**config, "CODEX_EVENTS_WEBHOOK_THREAD": tid, "CODEX_EVENTS_WEBHOOK_SOURCE": "weechat",
+               "CODEX_EVENTS_WEBHOOK_FILTER": json.dumps({"channel_id": channel}),
+               "CODEX_EVENTS_WEBHOOK_OPERATOR_FILTER": json.dumps({"sender_id": "sender1"})}
+        store = Path(volume, "codex-threads-v1")
+        with test.host(server, volume, extra_env=env) as url, session(url) as observer:
+            observer.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            assert post(url, first)[0] == 204
+            assert server.stalled.wait(10)
+            try:
+                assert post(url, second)[0] == 204
+            finally:
+                server.release.set()
+            assert consumed.wait(10)
+            deadline = time.monotonic() + 30
+            while recovery(observer, tid)["recovery"] is not None:
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            records = list((store / "webhook-dead-letter-v1").glob("*/record"))
+            assert len(records) == 2, (len(records), len(server.samples))
+            assert all(b"model_request_limit" in path.read_bytes() for path in records)
+        # A different replica or a duplicate delivery must not resurrect either job.
+        with test.host(server, volume, extra_env=env) as url, session(url) as observer:
+            observer.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            for message in (first, second, third):
+                assert post(url, message)[0] == 204
+            deadline = time.monotonic() + 15
+            while list((store / "webhook-jobs-v1").glob("*/record")):
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            assert len(server.samples) == 33
+            assert "after-limit" in json.dumps(server.samples[-1]["input"])
+            assert sum("child-effect" in json.dumps(r) for r in server.mcp_requests) == 1
+            assert recovery(observer, tid)["recovery"] is None
+            print("Consumed follow-up retirement and independent queue drain passed")
+
+
 if __name__ == "__main__":
     webhook_restart()
     explicit()

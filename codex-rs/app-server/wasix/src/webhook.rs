@@ -1014,6 +1014,11 @@ impl Receiver {
             }
             return Err(error);
         }
+        // A waiter may have opened the catalog before another replica
+        // consumed or retired this receipt. Re-check under our own fence.
+        if webhook_control::stopped(&self.store, id) || self.committed(id)? {
+            return execution.finish();
+        }
         // Only charge an admitted execution, once across transient retries.
         if !*counted {
             let spawns = self.store.record_webhook_spawn(id)?;
@@ -1026,6 +1031,10 @@ impl Receiver {
             *progress = Some(done);
         }
         let (tx, mut rx) = mpsc::channel(16);
+        // On a failed stage the TurnProgress and its receipt list are
+        // dropped. Keep exactly the deliveries handed into this model turn,
+        // not every job that happened to queue behind it.
+        let mut consumed_follow_ups = Vec::new();
         let (staged, items) = {
             let mut tools = crate::tools::Tools::new(
                 &remote,
@@ -1035,7 +1044,11 @@ impl Receiver {
                 &mut execution,
             )?;
             if self.controls_allowed(trust_operator) {
-                tools.set_follow_ups(|consumed| self.follow_ups(id, consumed));
+                tools.set_follow_ups(|consumed| {
+                    let batch = self.follow_ups(id, consumed)?;
+                    consumed_follow_ups.extend(batch.iter().map(|(turn, _)| turn.clone()));
+                    Ok(batch)
+                });
             }
             let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
             let collect = async {
@@ -1054,9 +1067,22 @@ impl Receiver {
                 // Retire the durable job before releasing the fence. Never
                 // retry completed tools, even if journal cleanup fails.
                 let limit = error.downcast_ref::<SampleLimit>().context("missing sample limit")?;
-                self.store.dead_letter_webhook_job(id, limit_reason(*limit), Some(&format!("{error:#}")));
-                if !matches!(self.store.read_webhook_job(id), Ok(None)) || execution.finish().is_err() {
-                    return Err(execution.uncertain(error));
+                let retire = || -> Result<()> {
+                    execution.before_commit(&thread)?;
+                    let reason = limit_reason(*limit);
+                    for child in &consumed_follow_ups {
+                        webhook_control::retire_limited(
+                            &self.store, child, reason,
+                            &format!("consumed by {id} before {reason}; verify effects before resending"),
+                        )?;
+                    }
+                    webhook_control::retire_limited(&self.store, id, reason, &format!("{error:#}"))?;
+                    execution.finish()
+                };
+                if let Err(cause) = retire() {
+                    // Fail closed: a partially published batch may have
+                    // external effects. Never clear the lease on that path.
+                    return Err(execution.uncertain(error.context(cause)));
                 }
                 return Err(error);
             }
