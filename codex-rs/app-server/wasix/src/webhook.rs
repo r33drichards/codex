@@ -1025,9 +1025,11 @@ impl Receiver {
             ensure!(spawns <= MAX_JOB_SPAWNS, SpawnLimit);
             *counted = true;
         }
+        // Coalesce reconnects rather than blocking inference on IRC delivery.
+        let (retry_tx, retry_rx) = mpsc::channel(1);
         if let Some(progress_route) = progress_route {
             let (done, terminal) = tokio::sync::oneshot::channel();
-            tokio::spawn(progress_route.run(shared.progress_clone(), terminal));
+            tokio::spawn(progress_route.run(shared.progress_clone(), terminal, retry_rx));
             *progress = Some(done);
         }
         let (tx, mut rx) = mpsc::channel(16);
@@ -1054,8 +1056,12 @@ impl Receiver {
             let collect = async {
                 let mut items = Vec::new();
                 while let Some(evt) = rx.recv().await {
-                    if let TurnEvent::Completed(item) = evt {
-                        items.push(item);
+                    match evt {
+                        TurnEvent::Completed(item) => items.push(item),
+                        TurnEvent::Reconnecting(_) => {
+                            let _ = retry_tx.try_send(());
+                        }
+                        _ => {}
                     }
                 }
                 items

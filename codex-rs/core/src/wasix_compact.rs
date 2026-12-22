@@ -3,7 +3,7 @@
 #[path = "../../prompts/src/compact.rs"]
 mod native;
 
-use crate::{CodexThread, ModelClient, model_input, wasix_response::Sample};
+use crate::{CodexThread, ModelClient, model_input};
 use anyhow::{Context, Result, ensure};
 use codex_protocol::models::{
     BaseInstructions, ContentItem, ContentItemKind, InternalChatMessageMetadataPassthrough,
@@ -206,11 +206,8 @@ impl CodexThread {
             serde_json::to_vec(&body)?.len() <= MAX_REQUEST_BYTES,
             "compaction request too large"
         );
-        let response = model.transport.send(self.id, body).await?;
-        ensure!(response.status().is_success(), "compaction request failed");
-        let mut call_ids = HashSet::new();
-        let (_, state) = Sample::new(None, 1, &mut call_ids)
-            .parse(response, model.transport.expects_event_stream())
+        let (_, state) = model
+            .sample_with_retry(self.id, body, None, 1, &mut HashSet::new())
             .await?;
         ensure!(!state.needs_follow_up, "incomplete compaction");
         let summary = state

@@ -71,6 +71,7 @@ pub(crate) struct Sample<'a> {
     call_ids: &'a mut HashSet<String>,
     calls_in_step: usize,
     completed: bool,
+    pending_messages: Vec<Value>,
 }
 
 impl<'a> Sample<'a> {
@@ -89,6 +90,7 @@ impl<'a> Sample<'a> {
             call_ids,
             calls_in_step: 0,
             completed: false,
+            pending_messages: Vec::new(),
         }
     }
 
@@ -134,9 +136,10 @@ impl<'a> Sample<'a> {
                 let tail = self.parsers.finish_item(&id);
                 self.delta(&id, tail.visible_text).await?;
                 let text = last_assistant_message_from_item(&item, false);
-                self.emit(TurnEvent::Completed(json!({
+                // Deltas are provisional; only accepted messages enter public history.
+                self.pending_messages.push(json!({
                     "type":"agentMessage","id":id,"text":text.as_deref().unwrap_or_default(),"phase":phase
-                }))).await?;
+                }));
                 self.state.record_item(
                     text.map(|text| AssistantText {
                         is_final_answer: assistant_message_is_final(phase.as_ref(), || {
@@ -208,6 +211,9 @@ impl<'a> Sample<'a> {
             bytes.extend_from_slice(&chunk);
         }
         let mut data: Value = serde_json::from_slice(&bytes)?;
+        if data["status"] == "failed" || data["error"].is_object() && data["status"].is_null() {
+            return Err(codex_api::failed_response(data).into());
+        }
         ensure!(
             data.get("status").is_none_or(|s| s == "completed") && data["error"].is_null(),
             "incomplete response"
@@ -248,6 +254,9 @@ impl<'a> Sample<'a> {
             self.completed && self.active_message.is_none(),
             "response ended before completion"
         );
+        for message in std::mem::take(&mut self.pending_messages) {
+            self.emit(TurnEvent::Completed(message)).await?;
+        }
         Ok((self.output, self.state))
     }
 }

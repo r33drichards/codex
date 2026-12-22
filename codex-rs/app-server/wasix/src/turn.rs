@@ -125,6 +125,10 @@ impl ActiveTurn<'_> {
 
     async fn notify(&mut self, ws: &mut Conn, event: TurnEvent) -> Result<()> {
         let (method, mut params) = match event {
+            TurnEvent::Reconnecting(message) => (
+                "error",
+                json!({"error":{"message":message,"codexErrorInfo":null,"additionalDetails":null},"willRetry":true}),
+            ),
             TurnEvent::Checkpoint(ack) => {
                 let _ = ack.send(self.items.clone());
                 return Ok(());

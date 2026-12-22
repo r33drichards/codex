@@ -1,0 +1,267 @@
+//! Retry only the immutable Responses request, never a tool batch or a turn.
+use crate::{ModelClient, TurnEvent, turn_loop::SamplingState, wasix_response::Sample};
+use anyhow::Result;
+use codex_api::ApiError;
+use codex_async_utils::backoff;
+use codex_protocol::{ThreadId, error::RetryAfter, models::ResponseItem};
+use reqwest::Response;
+use serde_json::Value;
+use std::collections::HashSet;
+use tokio::sync::mpsc;
+
+const REQUEST_RETRIES: u64 = 4;
+const STREAM_RETRIES: u64 = 5;
+
+fn advice(error: &anyhow::Error) -> Option<Option<RetryAfter>> {
+    if let Some(err) = error.downcast_ref::<reqwest::Error>() {
+        return (err.is_timeout()
+            || err.is_connect()
+            || err.is_body()
+            || err.is_decode()
+            || (err.is_request() && !err.is_builder()))
+        .then_some(None);
+    }
+    if let Some(err) = error.downcast_ref::<serde_json::Error>() {
+        return err.is_eof().then_some(None);
+    }
+    match error.downcast_ref::<ApiError>()? {
+        ApiError::Retryable { retry_after, .. }
+        | ApiError::RateLimitExceeded { retry_after, .. }
+        | ApiError::ServerOverloaded { retry_after }
+        | ApiError::PolicyCapacityUnavailable { retry_after } => Some(*retry_after),
+        ApiError::Stream(_) => Some(None),
+        _ => None,
+    }
+}
+
+// Only inspect bounded error JSON. Never echo a provider body to clients.
+async fn check_status(mut response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    anyhow::ensure!(
+        status.is_server_error() || matches!(status.as_u16(), 408 | 429),
+        "Model HTTP error {status}"
+    );
+    let header = RetryAfter::from_headers(response.headers());
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut retry_after = header;
+    if let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+        && body["error"].is_object()
+    {
+        let error = anyhow::Error::new(codex_api::failed_response(body));
+        let Some(body_delay) = advice(&error) else {
+            return Err(error);
+        };
+        retry_after = header.or(body_delay);
+    }
+    Err(ApiError::Retryable {
+        message: format!("Model HTTP error {status}"),
+        retry_after,
+    }
+    .into())
+}
+
+impl ModelClient {
+    pub(crate) async fn sample_with_retry(
+        &self,
+        thread: ThreadId,
+        prompt: Value,
+        events: Option<&mpsc::Sender<TurnEvent>>,
+        step: usize,
+        call_ids: &mut HashSet<String>,
+    ) -> Result<(Vec<ResponseItem>, SamplingState)> {
+        let mut requests = 0;
+        let mut streams = 0;
+        loop {
+            let response = match self.transport.send(thread, prompt.clone()).await {
+                Ok(response) => check_status(response).await,
+                Err(err) => Err(err),
+            };
+            let (error, count, limit) = match response {
+                Ok(response) => {
+                    // A stream may have registered calls before disconnecting.
+                    let mut candidate = call_ids.clone();
+                    let sample = Sample::new(events, step, &mut candidate);
+                    match sample
+                        .parse(response, self.transport.expects_event_stream())
+                        .await
+                    {
+                        Ok(result) => {
+                            *call_ids = candidate;
+                            return Ok(result);
+                        }
+                        Err(err) => (err, &mut streams, STREAM_RETRIES),
+                    }
+                }
+                Err(err) => (err, &mut requests, REQUEST_RETRIES),
+            };
+            let Some(server) = advice(&error).filter(|_| *count < limit) else {
+                return Err(error);
+            };
+            *count += 1;
+            let message = format!("Reconnecting {count}/{limit}");
+            eprintln!("Responses thread={thread} {message}");
+            if let Some(events) = events {
+                events.send(TurnEvent::Reconnecting(message)).await?;
+            }
+            let delay = server
+                .map(RetryAfter::remaining_delay)
+                .unwrap_or_else(|| backoff(*count));
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ResponseFuture, ResponsesTransport};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    type Queue = Arc<Mutex<std::collections::VecDeque<Response>>>;
+    struct Script(Queue);
+    impl ResponsesTransport for Script {
+        fn send(&self, _: ThreadId, prompt: Value) -> ResponseFuture<'_> {
+            assert_eq!(prompt, json!({"input":"prior tool result"}));
+            let response = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected retry");
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    fn client(responses: Vec<Response>) -> (ModelClient, Queue) {
+        let queue: Queue = Arc::new(Mutex::new(responses.into()));
+        (
+            ModelClient {
+                model: "fixture".into(),
+                transport: Box::new(Script(queue.clone())),
+            },
+            queue,
+        )
+    }
+
+    fn response(status: u16, body: &str) -> Response {
+        http::Response::builder()
+            .status(status)
+            .header("retry-after", "0")
+            .body(body.to_owned())
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn retries_same_prompt_without_committing_dropped_stream() -> Result<()> {
+        let call =
+            json!({"type":"function_call","call_id":"next","name":"lookup","arguments":"{}"});
+        let message = json!({"type":"message","role":"assistant","id":"partial","content":[{"type":"output_text","text":"discard"}]});
+        let partial = [message, call.clone()]
+            .into_iter()
+            .map(|item| {
+                format!(
+                    "data: {}\n\n",
+                    json!({"type":"response.output_item.done","item":item})
+                )
+            })
+            .collect::<String>();
+        let dropped = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(partial)?
+            .into();
+        let (model, remaining) = client(vec![
+            response(503, ""),
+            response(429, ""),
+            dropped,
+            response(
+                200,
+                &json!({"id":"ok","status":"completed","output":[call]}).to_string(),
+            ),
+        ]);
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut ids = HashSet::from(["prior".to_owned()]);
+        let (output, _) = model
+            .sample_with_retry(
+                ThreadId::new(),
+                json!({"input":"prior tool result"}),
+                Some(&tx),
+                2,
+                &mut ids,
+            )
+            .await?;
+        assert!(remaining.lock().unwrap().is_empty());
+        assert_eq!(output.len(), 1);
+        assert_eq!(ids, HashSet::from(["prior".into(), "next".into()]));
+        let mut notices = vec![];
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                TurnEvent::Reconnecting(message) => notices.push(message),
+                TurnEvent::Completed(_) => panic!("discarded output committed"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            notices,
+            ["Reconnecting 1/4", "Reconnecting 2/4", "Reconnecting 1/5"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_requests_stop_at_budget_and_do_not_retry_denials() {
+        for (status, body, attempts) in [
+            (401, "", 1),
+            (429, r#"{"error":{"code":"insufficient_quota"}}"#, 1),
+            (500, "", 5),
+            (
+                200,
+                r#"{"status":"failed","error":{"code":"server_is_overloaded","headers":{"Retry-After":"0"}}}"#,
+                6,
+            ),
+        ] {
+            let (model, remaining) =
+                client((0..attempts).map(|_| response(status, body)).collect());
+            let result = model
+                .sample_with_retry(
+                    ThreadId::new(),
+                    json!({"input":"prior tool result"}),
+                    None,
+                    1,
+                    &mut HashSet::new(),
+                )
+                .await;
+            assert!(remaining.lock().unwrap().is_empty());
+            assert!(result.is_err());
+            if status == 429 {
+                assert!(matches!(
+                    result.err().unwrap().downcast_ref::<ApiError>(),
+                    Some(ApiError::QuotaExceeded)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_server_advice() {
+        let response = http::Response::builder()
+            .status(429)
+            .header("retry-after", "60")
+            .body("")
+            .unwrap()
+            .into();
+        let err = check_status(response).await.unwrap_err();
+        let delay = advice(&err).unwrap().unwrap().remaining_delay();
+        assert!((58..=60).contains(&delay.as_secs()));
+    }
+}

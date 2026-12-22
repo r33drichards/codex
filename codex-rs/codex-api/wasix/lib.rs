@@ -46,6 +46,11 @@ pub use common::*;
 pub use engine_timing::ResponseEngineDurations;
 pub use engine_timing::ResponseEngineTiming;
 pub use error::ApiError;
+
+/// Reuse the Responses failure classifier on JSON-only backends.
+pub fn failed_response(response: serde_json::Value) -> ApiError {
+    responses_error::parse_failed_response(Some(response))
+}
 pub use responses::ResponsesEventError;
 pub use responses::ResponsesStreamEvent;
 pub use responses::process_responses_event;

@@ -7,6 +7,7 @@ Deployment manifests can leave optional features disabled.
 
 | Feature | WASIX status | Behavior and limits |
 | --- | --- | --- |
+| Model retries (#58) | Partial | Sampling and compaction retry the same prompt, not completed tools. See [recovery limits](#model-request-recovery). |
 | [Turn loop](../../core/src/session/turn_loop.rs) | Ported | The shared driver controls model sampling, ordered tool follow-ups, final answer selection and stopping. |
 | [Client protocol](README.md#client-flow) | Partial | WebSocket JSON at `/`, initialization, streamed items and deltas, turn interruption and queued steering. Up to 16 concurrent threads per socket, live resume, loaded list, unsubscribe, lifecycle notices, opt-outs, structured responses and a [Python SDK bridge](README.md#python-sdk). Notifications and loaded state are connection-local. |
 | [Model backend](README.md#configuration) | Partial | JSON and SSE Responses API calls with an API key or ChatGPT. Only API-key mode allows `RESPONSES_URL`. |
@@ -41,3 +42,23 @@ Deployment manifests can leave optional features disabled.
 See [build and verification](README.md#build-and-verify). The
 [workflow](../../../.github/workflows/wasmer-edge.yml) uses synthetic
 services. Real ChatGPT authorization is a separate operator action.
+
+## Model request recovery
+
+The WASIX HTTP adapter has no native model WebSocket fallback or provider
+retry settings. Each logical sample (including a compaction summary) gets
+four request retries for transient transport errors, 408, 429 and 5xx, and
+five stream retries for disconnects and retryable provider failures. The
+budgets do not reset each other. Server Retry-After dates or seconds take
+precedence over native exponential backoff with jitter. Existing turn
+deadlines and cancellation still apply. Quota, authorization and incomplete
+terminal responses are not retried.
+
+Interactive clients receive an error notification with `willRetry: true`
+and a reconnect count. Discard provisional deltas on reconnect; only accepted
+messages enter history. Configured webhook progress coalesces reconnect
+notices. Private compaction has no item channel and logs reconnects instead.
+A fresh generation may incur provider usage; WASIX cannot resume an SSE
+cursor. Retries never rerun the previous tool batch. Exhaustion still uses
+the existing failure path, including post-effect webhook blocking when
+outcomes may be uncertain.
