@@ -339,7 +339,7 @@ async fn observe(
     let observer = runtime.clone();
     let key = id.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        observer.wait_execution(key.as_str(), Duration::from_millis(ms.min(30_000)))
+        observer.wait_execution(key.as_str(), Duration::from_millis(ms))
     });
     let result = if let Some(token) = preempt {
         tokio::select! {

@@ -545,6 +545,9 @@ pub struct CodexThread {
 /// Held only until the app server has drained the final item events. A dropped
 /// or interrupted candidate cannot change the context of the next request.
 pub struct StagedTurn {
+    /// Mid-turn compaction replaced the history: publication must store
+    /// the full replacement, not a suffix at the pre-turn offset.
+    pub history_replaced: bool,
     pub public_input: Option<Vec<Value>>,
     pub event_receipts: Vec<String>,
     history: Vec<ResponseItem>,
@@ -778,6 +781,7 @@ impl CodexThread {
             answer: None,
             operator_instructions: self.operator_instructions.clone(),
             trusted_events: self.trusted_events,
+            history_replaced: false,
         };
         // Drop the staged history on cancellation or failure. Never put half a
         // tool-call/output pair into a subsequent prompt.
@@ -792,6 +796,7 @@ impl CodexThread {
         let event_receipts = turn.progress.event_receipts();
         turn.progress.append_to(&mut turn.history);
         Ok(StagedTurn {
+            history_replaced: turn.history_replaced,
             public_input,
             event_receipts,
             history: turn.history,
@@ -837,6 +842,7 @@ struct RemoteTurn<'a, T> {
     answer: Option<String>,
     operator_instructions: Option<String>,
     trusted_events: bool,
+    history_replaced: bool,
 }
 
 fn is_mcp_event(item: &ResponseItem) -> bool {
@@ -1092,6 +1098,7 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             {
                 Ok(replacement) => {
                     self.history = replacement;
+                    self.history_replaced = true;
                     self.progress.fold_compacted();
                 }
                 Err(error) => {

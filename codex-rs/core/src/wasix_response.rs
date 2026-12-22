@@ -16,6 +16,22 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub(crate) fn model_idle() -> Duration {
+    idle_duration(
+        std::env::var("CODEX_STREAM_IDLE_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn idle_duration(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(300))
+}
+
 fn is_event_stream(header: &HeaderValue) -> bool {
     header
         .as_bytes()
@@ -197,7 +213,7 @@ impl<'a> Sample<'a> {
     // A Responses-compatible provider may return application/json despite stream=true.
     async fn receive_json(&mut self, mut response: reqwest::Response) -> Result<()> {
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = tokio::time::timeout(model_idle(), response.chunk()).await?? {
             ensure!(
                 bytes.len() + chunk.len() <= 8 * 1024 * 1024,
                 "model response too large"
@@ -235,7 +251,7 @@ impl<'a> Sample<'a> {
                 .get(CONTENT_TYPE)
                 .is_some_and(is_event_stream)
         {
-            let mut stream = codex_api::spawn_response_stream(response, Duration::from_secs(90));
+            let mut stream = codex_api::spawn_response_stream(response, model_idle());
             while let Some(event) = stream.rx_event.recv().await {
                 if self.receive(event?).await? {
                     break;
@@ -258,6 +274,13 @@ impl<'a> Sample<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_idle_default_and_override() {
+        assert_eq!(idle_duration(None), Duration::from_secs(300));
+        assert_eq!(idle_duration(Some("0")), Duration::from_secs(300));
+        assert_eq!(idle_duration(Some("600001")), Duration::from_millis(600001));
+    }
 
     #[test]
     fn matches_only_the_sse_media_type_ignoring_case_and_parameters() {

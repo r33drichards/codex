@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 const MAX_NOTIFICATION: usize = 64 * 1024;
-const STARTUP: Duration = Duration::from_secs(90);
+
 const IDLE: Duration = Duration::from_secs(300);
 
 /// One listener can make several requests, each with its own activation
@@ -97,7 +97,7 @@ impl Listener {
             request_id: Some(id.clone()),
             permits: Arc::clone(&self.cancellations),
         };
-        let mut deadline = Instant::now() + STARTUP;
+        let mut deadline = Instant::now() + self.server.startup;
         let mut response = timeout_at(deadline, request.send()).await??;
         let status = response.status();
         if !status.is_success() {

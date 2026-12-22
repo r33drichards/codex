@@ -21,7 +21,8 @@ Deployment manifests can leave optional features disabled.
 | [ChatGPT heartbeats](HEARTBEATS.md) | Ported | Scheduled turns restore the same managed login after restart. The Edge timer needs its own secret. |
 | [Durable threads](DURABILITY.md) | Partial | [History pages](HISTORY.md), list, search, names, Git metadata, read receipts, attachments, archive, unarchive, revert, rollback and deletion. A stored thread can fork into memory or onto the volume. No project or section registry or side-chat preservation on delete. |
 | [Submission queue](README.md#queued-input) | Partial | Experimental add, list, update, reorder, delete and start. Queues live in memory and require an open durable thread. |
-| [Remote MCP tools](MULTI_MCP.md) | Ported | Zero to 16 named Streamable HTTP servers with independent credentials, sessions and tool allowlists. Legacy single-server configuration still works. |
+| [Model deadlines](README.md) | Ported | Configurable 300-second idle timeout; no total streaming cap. |
+| [Remote MCP tools](MULTI_MCP.md) | Ported | Zero to 16 named Streamable HTTP servers with independent credentials, headers, startup/tool deadlines, sessions and tool allowlists. Legacy single-server configuration still works. |
 | [Explicit subscriptions](EVENTS.md) (#2) | Ported | Experimental clients can start and stop named MCP streams on an open thread. |
 | [Automatic subscriptions](EVENTS.md#configure-subscriptions) (#4) | Ported | Configured listeners open on interactive thread start and resume, and reconnect with backoff. |
 | [Event-triggered turns](EVENTS.md#turn-behavior-and-limits) | Ported | Opt-in wakeups deliver native MCP tool results. Listeners need a live connection. Deduplication and rate limits apply per loaded thread. |

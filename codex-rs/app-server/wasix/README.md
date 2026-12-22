@@ -262,7 +262,14 @@ history. An acknowledged interrupt discards work in progress. A durable
 continue after disconnection. Check `thread/recovery/get`, resumed history
 and any remote tool effects before repeating a request.
 
-The limits are 90 seconds per upstream HTTP request, 16 MCP discovery pages,
+Model requests have no total deadline. Waiting for headers, each JSON body
+chunk or the next SSE event defaults to 300 seconds of inactivity. Set
+`CODEX_STREAM_IDLE_TIMEOUT_MS` to a positive integer in milliseconds to
+override it (missing, zero or invalid values use the default). A stall
+uses the existing bounded Responses reconnect path, not a turn replay.
+[MCP deadlines and headers](MULTI_MCP.md) are configured per server.
+
+Other limits are 16 MCP discovery pages,
 2 MiB per MCP response, 4 MiB per model request, 8 MiB per model response,
 no per-step tool-call cap and, like stock Codex, no per-turn cap on
 model steps, so long tool-using turns run until completion, context
