@@ -371,6 +371,11 @@ impl std::error::Error for SpawnLimit {}
 fn limit_reason(limit: SampleLimit) -> &'static str {
     match limit {
         SampleLimit::Context => "context_full",
+        SampleLimit::UsageLimitReached { .. } => "usage_limit_reached",
+        SampleLimit::RateLimit { .. } => "rate_limit_exceeded",
+        SampleLimit::Authorization => "model_authorization",
+        SampleLimit::Overloaded => "model_overloaded",
+        SampleLimit::Quota => "quota_exceeded",
     }
 }
 
@@ -706,6 +711,7 @@ impl Receiver {
             let mut counted = false;
             let controls = receiver.controls_allowed(trust);
             let mut failure_reason = "turn_failed";
+            let mut retired_limit = None;
             let mut terminal_error = None;
             let mut progress = None;
             let mut attempt = 0;
@@ -735,6 +741,7 @@ impl Receiver {
                         && let Some(limit) = error.downcast_ref::<SampleLimit>()
                     {
                         failure_reason = limit_reason(*limit);
+                        retired_limit = Some(*limit);
                         break Some(Err(format!("{error:#}")));
                     }
                 }
@@ -817,7 +824,7 @@ impl Receiver {
             };
             match disposition(&outcome) {
                 // Sample limits are retired under the admission fence in run.
-                Disposition::DeadLetter(_) if failure_reason == "context_full" => {}
+                Disposition::DeadLetter(_) if retired_limit.is_some() => {}
                 Disposition::DeadLetter(detail) => {
                     println!("webhook dead-letter source={} receipt={hash} reason={failure_reason}", receiver.source);
                     receiver
@@ -847,7 +854,7 @@ impl Receiver {
                     Some(Ok(())) => Notice::Completed,
                     Some(Err(_)) if failure_reason == "context_full" => Notice::ContextFull,
                     Some(Err(_)) if matches!(failure_reason, "blocked_admission" | "uncertain_tool_outcome") => Notice::Blocked,
-                    Some(Err(_)) => Notice::Failed,
+                    Some(Err(_)) => retired_limit.map(Notice::Limit).unwrap_or(Notice::Failed),
                     None => Notice::Stopped,
                 };
                 let _ = progress.send(notice);
@@ -1180,6 +1187,8 @@ mod tests {
     fn sample_limits_are_distinct_from_untrusted_tool_text() {
         for (limit, reason) in [
             (SampleLimit::Context, "context_full"),
+            (SampleLimit::UsageLimitReached { resets_at: None }, "usage_limit_reached"),
+            (SampleLimit::RateLimit { retry_at: None }, "rate_limit_exceeded"),
         ] {
             let error = anyhow::Error::new(limit).context("sampling");
             assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));

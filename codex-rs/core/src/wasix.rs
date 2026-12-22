@@ -73,17 +73,38 @@ impl std::fmt::Display for FailureStage {
 /// until token accounting lands (#64/#68).
 pub(crate) const MID_TURN_COMPACT_BYTES: usize = 3 * 1024 * 1024;
 
-/// Local limits reached between completed tool batches, before another inference.
+/// Terminal sampling failures. Only locally constructed text may reach clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleLimit {
     Context,
+    UsageLimitReached { resets_at: Option<chrono::DateTime<chrono::Utc>> },
+    RateLimit { retry_at: Option<chrono::DateTime<chrono::Utc>> },
+    Authorization,
+    Overloaded,
+    Quota,
 }
 
 impl std::fmt::Display for SampleLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Context => "context full",
-        })
+        let deadline = match self {
+            Self::Context => return f.write_str("context full"),
+            Self::Authorization => return f.write_str("Model authorization failed. Check your credentials and access."),
+            Self::Overloaded => return f.write_str("Model server overloaded. Try again later."),
+            Self::Quota => return f.write_str("Model quota exceeded. Check your plan and billing."),
+            Self::UsageLimitReached { resets_at } => {
+                f.write_str("Usage limit reached.")?;
+                resets_at
+            }
+            Self::RateLimit { retry_at } => {
+                f.write_str("Rate limit exceeded.")?;
+                retry_at
+            }
+        };
+        if let Some(at) = deadline {
+            write!(f, " Try again at {}.", at.format("%Y-%m-%d %H:%M:%S UTC"))
+        } else {
+            f.write_str(" Try again later.")
+        }
     }
 }
 
