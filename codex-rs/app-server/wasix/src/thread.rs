@@ -656,6 +656,7 @@ impl Thread {
             let settings_generation = self.pending_generation;
             let revision = self.revision;
             let offset = self.core.history_len();
+            let replaced = staged.history_replaced;
             staged.hooks.history.push(HistoryHook {
                 name: "wasmer-volume".into(),
                 func: Arc::new(move |payload, history| {
@@ -668,10 +669,19 @@ impl Thread {
                     let turn = turn.clone();
                     let snapshot = snapshot.clone();
                     let model = model.clone();
-                    let items: Result<Vec<_>> = history
-                        .get(offset..)
-                        .map(<[_]>::to_vec)
-                        .context("invalid history offset");
+                    // Mid-turn compaction shrinks history below the
+                    // pre-turn offset: publish the full replacement as
+                    // a history checkpoint instead of slicing (which
+                    // dead-lettered a completed turn, 2026-12-22).
+                    let mut turn = turn;
+                    let items: Vec<_> = match history.get(offset..) {
+                        Some(suffix) if !replaced => suffix.to_vec(),
+                        _ => {
+                            turn["historyCheckpoint"] = json!(true);
+                            history.to_vec()
+                        }
+                    };
+                    let items: Result<Vec<_>> = Ok(items);
                     let session_id = payload.session_id;
                     let turn_id = turn["id"].as_str().map(str::to_owned);
                     Box::pin(async move {

@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const MAX_CODE_BYTES: usize = 32 * 1024;
-const MAX_YIELD_MS: u64 = 30_000;
 
 // Match core/src/tools/code_mode/execute_spec.rs.
 const EXEC_GRAMMAR: &str = r#"
@@ -33,7 +32,7 @@ const EXEC_DESCRIPTION: &str = r#"Run raw JavaScript or TypeScript in a fresh Qu
 - setTimeout and clearTimeout are available. Await asynchronous work before the script ends.
 - Use await yield_control() to return accumulated output while execution continues. If exec yields a cell ID, use wait to collect new output or terminate it, even in a later turn on this open thread. Finish MCP calls during the launching turn.
 - You can adjust the default observation limits on the first line with // @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}
-- Each cell has a 32 KiB source limit and a 30-second execution limit, including time between waits."#;
+- Each cell has a 32 KiB source limit and no execution or yield time limit."#;
 
 pub(super) fn definitions() -> [Value; 2] {
     let pipe = if crate::quickjs::pipe_enabled() {
@@ -111,7 +110,7 @@ pub(super) fn parse(
                 tool_call_id: call_id.into(),
                 enabled_tools: tools,
                 source: parsed.code,
-                yield_time_ms: parsed.yield_time_ms.map(|ms| ms.min(MAX_YIELD_MS)),
+                yield_time_ms: parsed.yield_time_ms,
                 max_output_tokens: parsed.max_output_tokens,
             }))
         }
@@ -135,8 +134,7 @@ pub(super) fn parse(
                     cell_id: args.cell_id,
                     yield_time_ms: args
                         .yield_time_ms
-                        .unwrap_or(DEFAULT_WAIT_YIELD_TIME_MS)
-                        .min(MAX_YIELD_MS),
+                        .unwrap_or(DEFAULT_WAIT_YIELD_TIME_MS),
                     max_output_tokens: args.max_tokens,
                 }))
             }
@@ -251,7 +249,7 @@ mod tests {
         };
         assert_eq!(request.tool_call_id, "call");
         assert_eq!(request.source, "text(1)");
-        assert_eq!(request.yield_time_ms, Some(MAX_YIELD_MS));
+        assert_eq!(request.yield_time_ms, Some(60_000));
         assert_eq!(request.max_output_tokens, Some(40));
         for code in [
             "// @exec: {\"max_tokens\": 5}\ntext(1)".into(),

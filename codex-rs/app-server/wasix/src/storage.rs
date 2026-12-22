@@ -205,7 +205,7 @@ impl Snapshot {
         if delta.code_mode.is_some() {
             self.code_mode = delta.code_mode;
         }
-        if is_compaction(&delta.turn) {
+        if is_compaction(&delta.turn) || is_history_checkpoint(&delta.turn) {
             // A checkpoint replaces the active model context only. Keep
             // the entire public transcript available to thread/resume.
             self.history = delta.items;
@@ -1157,7 +1157,7 @@ fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Resul
     // Compaction frees active model items, never immutable volume bytes.
     let active = if turn.get("retain").is_some() {
         turn["active"].as_u64().context("missing active count")? as usize
-    } else if is_compaction(&turn) {
+    } else if is_compaction(&turn) || is_history_checkpoint(&turn) {
         items.len()
     } else {
         before.1 + items.len()
@@ -1224,6 +1224,12 @@ pub(crate) fn positive_id(text: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// An ordinary turn whose mid-turn compaction replaced the history:
+/// its items are the full active history, not an append suffix.
+fn is_history_checkpoint(turn: &Value) -> bool {
+    turn["historyCheckpoint"] == true
+}
+
 fn is_compaction(turn: &Value) -> bool {
     matches!(turn["items"].as_array().map(Vec::as_slice), Some([item]) if item["type"] == "contextCompaction")
 }
@@ -1265,6 +1271,13 @@ fn validate((_, count): Checkpoint, items: &[ResponseItem], turn: &Value) -> Res
                 && items.len() <= MAX_ITEMS
                 && CodexThread::is_compaction_checkpoint(items),
             "invalid compaction checkpoint"
+        );
+        return Ok(());
+    }
+    if is_history_checkpoint(turn) {
+        ensure!(
+            !items.is_empty() && items.len() <= MAX_ITEMS,
+            "invalid history checkpoint"
         );
         return Ok(());
     }
@@ -1842,6 +1855,26 @@ pub(crate) mod tests {
             assert_eq!(restored.effort, Some(Effort::High));
             checkpoint.extend(messages()?);
             assert_eq!(restored.history, checkpoint);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn history_checkpoint_turn_replaces_active_history() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            store.append(id, 0, &messages()?, &completed(1))?;
+            // Mid-turn compaction: ordinary turn, full replacement items.
+            let replacement = messages()?[..1].to_vec();
+            let mut turn = completed(2);
+            turn["historyCheckpoint"] = json!(true);
+            store.append(id, 1, &replacement, &turn)?;
+            store.append(id, 2, &messages()?, &completed(3))?;
+            let snap = store.load(id)?;
+            let mut expected = replacement;
+            expected.extend(messages()?);
+            assert_eq!(snap.history, expected);
+            assert_eq!(snap.turns.len(), 3);
             Ok(())
         })
     }

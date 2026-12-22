@@ -50,7 +50,13 @@ async fn check_status(mut response: Response) -> Result<Response> {
     );
     let header = RetryAfter::from_headers(response.headers());
     let mut bytes = Vec::new();
-    while let Ok(Ok(Some(chunk))) = tokio::time::timeout(model_idle(), response.chunk()).await {
+    // A stalled error body is a retryable idle timeout, like the header,
+    // JSON and SSE paths; do not silently truncate it.
+    loop {
+        let chunk = tokio::time::timeout(model_idle(), response.chunk())
+            .await
+            .map_err(anyhow::Error::from)??;
+        let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > 64 * 1024 {
             break;
         }
