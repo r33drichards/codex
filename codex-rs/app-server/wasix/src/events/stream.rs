@@ -211,7 +211,7 @@ impl Drop for Cancel {
             let _permit = permit;
             let _ = request
                 .header("Accept", "application/json, text/event-stream")
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
                 .json(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":params}))
                 .send()
                 .await;

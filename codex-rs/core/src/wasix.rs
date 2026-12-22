@@ -465,7 +465,19 @@ impl NestedTools {
                 if limit.expired() {
                     return None;
                 }
-                tools.call(name, args).await.ok()
+                // A tool failure (including timeout) is a recoverable
+                // error result for the model, not a turn crash or a
+                // dead letter. Only hook/claim errors abort via `?` above.
+                Some(match tools.call(name, args).await {
+                    Ok(value) => value,
+                    Err(err) => serde_json::to_value(CallToolResult {
+                        content: vec![json!({"type":"text","text":format!("Tool error: {err:#}")})],
+                        structured_content: None,
+                        is_error: Some(true),
+                        meta: None,
+                    })
+                    .unwrap_or(Value::Null),
+                })
             } => response,
         };
         let result =

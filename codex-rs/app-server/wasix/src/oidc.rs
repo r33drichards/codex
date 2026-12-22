@@ -228,7 +228,7 @@ impl Oidc {
     async fn fetch(&self, url: &str) -> Option<V> {
         self.client
             .get(url)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .send()
             .await
             .ok()?

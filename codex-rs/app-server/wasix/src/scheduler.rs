@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, timeout_at};
 
-const TICK_BUDGET: Duration = Duration::from_secs(180);
+const TICK_BUDGET: Duration = Duration::from_secs(1800);
 const CLAIM_SECONDS: i64 = 300;
 const MAX_RUNS_PER_TICK: usize = 8;
 
@@ -220,7 +220,7 @@ impl Scheduler {
         // Cold Edge instances may be suspended as soon as the request ends.
         // Give previously interrupted turns a bounded chance to finish here.
         let _ = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_secs(600),
             crate::recovery::scan(&self.store, &self.provider, &self.hooks),
         )
         .await;

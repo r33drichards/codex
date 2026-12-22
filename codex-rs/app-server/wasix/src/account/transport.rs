@@ -97,7 +97,7 @@ impl Transport {
             .get(self.responses.join("/backend-api/wham/accounts/check")?)
             .bearer_auth(&login.access_token)
             .header("ChatGPT-Account-ID", &login.account_id)
-            .timeout(Duration::from_secs(15));
+            .timeout(Duration::from_secs(60));
         let response = send(request).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Ok(None);
@@ -118,7 +118,7 @@ impl Transport {
     fn post(&self, path: &str) -> RequestBuilder {
         self.http
             .post(format!("{}{path}", self.issuer))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(120))
     }
 
     pub(super) async fn start(&self) -> Result<Challenge> {
@@ -219,7 +219,7 @@ impl Transport {
     pub(super) async fn revoke(&self, refresh_token: &str) {
         let _ = self
             .post("/oauth/revoke")
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .json(&json!({
                 "token": refresh_token,
                 "token_type_hint": "refresh_token",

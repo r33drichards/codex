@@ -720,7 +720,7 @@ pub(crate) async fn scan(store: &Store, provider: &Provider, hooks: &Hooks) -> R
         // A busy peer, a bad record or a failed request on one thread must
         // not suppress independent work on other threads.
         let _ = timeout(
-            Duration::from_secs(180),
+            Duration::from_secs(1800),
             recover(store, id, provider, hooks),
         )
         .await;

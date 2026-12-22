@@ -33,12 +33,12 @@ pub fn validate_config() -> Result<()> {
         "MCP prompts require CODEX_QUICKJS_PIPE=0"
     );
     let seconds = match env::var("CODEX_MCP_APPROVAL_TIMEOUT_SECONDS") {
-        Err(env::VarError::NotPresent) => 30,
+        Err(env::VarError::NotPresent) => 600,
         value => value?.parse::<u64>()?,
     };
     ensure!(
-        (1..=60).contains(&seconds),
-        "MCP prompt timeout must be 1..=60 seconds"
+        (1..=3600).contains(&seconds),
+        "MCP prompt timeout must be 1..=3600 seconds"
     );
     POLICY
         .set(Policy {
