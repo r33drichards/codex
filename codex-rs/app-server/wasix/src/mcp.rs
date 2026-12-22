@@ -502,12 +502,27 @@ impl Mcp {
         Some(name.clone())
     }
 
-    pub async fn call(&mut self, server: &str, raw: &str, args: V) -> Result<V> {
+    pub async fn call(&mut self, server: &str, raw: &str, mut args: V) -> Result<V> {
         ensure!(
             self.has_tool(server, raw) && args.is_object(),
             "tool unavailable or invalid arguments"
         );
         let connection = self.servers.get(server).context("unknown MCP server")?;
+        // Model-supplied per-call timeout: a reserved `timeout_ms` argument
+        // (stripped before dispatch) unless the tool declares its own.
+        // Expiry is a recoverable error result, never a turn crash; the
+        // remote outcome is unknown, so verify before retrying side effects.
+        let declared = connection.tools[raw]["inputSchema"]["properties"]
+            .get("timeout_ms")
+            .is_some();
+        let mut limit = connection.server.tool;
+        if !declared {
+            if let Some(value) = args.as_object_mut().and_then(|o| o.remove("timeout_ms")) {
+                let ms = value.as_u64().context("timeout_ms must be an integer")?;
+                ensure!((1..=86_400_000).contains(&ms), "timeout_ms out of range");
+                limit = std::time::Duration::from_millis(ms);
+            }
+        }
         elicitation::approve(self.gate.as_ref(), server, raw, &args).await?;
         // Plugin configuration can change while the user reviews this call.
         ensure!(connection.enabled(), "MCP server disabled");
@@ -518,7 +533,7 @@ impl Mcp {
         }
         let id = connection.seq.fetch_add(1, Ordering::Relaxed) + 1;
         tool_call(
-            connection.server.tool,
+            limit,
             connection
                 .server
                 .clone()
@@ -531,7 +546,7 @@ impl Mcp {
 async fn tool_call(limit: std::time::Duration, call: impl Future<Output = Result<V>>) -> Result<V> {
     tokio::time::timeout(limit, call)
         .await
-        .context("MCP tool timed out; remote outcome unknown, verify before retrying")?
+        .map_err(|_| anyhow::anyhow!("MCP tool timed out after {}ms; remote outcome unknown, verify before retrying, or retry with a larger timeout_ms", limit.as_millis()))?
 }
 
 #[tokio::test]
@@ -565,11 +580,21 @@ impl codex_core::RemoteTools for Mcp {
             .filter(|(_, (server, _))| self.servers[server].enabled())
             .map(|(name, (server, raw))| {
                 let tool = &self.servers[server].tools[raw];
+                let mut parameters = tool["inputSchema"].clone();
+                if parameters["properties"].get("timeout_ms").is_none() {
+                    if !parameters["properties"].is_object() {
+                        parameters["properties"] = json!({});
+                    }
+                    parameters["properties"]["timeout_ms"] = json!({
+                        "type": "integer", "minimum": 1, "maximum": 86400000,
+                        "description": "Optional per-call timeout in milliseconds, supplied by you. Defaults to the server tool timeout (3600s). On expiry you get a recoverable error result; the remote outcome is unknown, so verify before retrying side effects."
+                    });
+                }
                 json!({
                     "type": "function",
                     "name": name,
                     "description": tool["description"].as_str().unwrap_or_default(),
-                    "parameters": tool["inputSchema"],
+                    "parameters": parameters,
                     "strict": false,
                 })
             })

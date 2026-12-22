@@ -70,7 +70,7 @@ impl Vault {
     }
 
     pub(super) async fn lock(&self) -> Result<Guard<'_>> {
-        timeout(Duration::from_secs(180), async {
+        timeout(Duration::from_secs(600), async {
             let local = self.local.lock().await;
             let (volume, state) = match &self.volume {
                 Some(volume) => {
@@ -121,7 +121,7 @@ impl Volume {
                     // A crashed/redeployed writer leaves the lock dir on
                     // the volume forever, wedging every turn with
                     // "account storage busy" (2026-12-22). Refresh HTTP
-                    // is bounded well under 120s, so a lock older than
+                    // is bounded well under 300s, so a lock older than
                     // that is stale and safe to steal.
                     match fs::symlink_metadata(&lock) {
                         Ok(meta) => {
@@ -130,7 +130,7 @@ impl Volume {
                                 .modified()
                                 .ok()
                                 .and_then(|t| t.elapsed().ok())
-                                .is_some_and(|age| age > Duration::from_secs(120))
+                                .is_some_and(|age| age > Duration::from_secs(300))
                             {
                                 let _ = fs::remove_dir(&lock);
                                 continue;

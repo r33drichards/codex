@@ -29,7 +29,7 @@ fn idle_duration(value: Option<&str>) -> Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(300))
+        .unwrap_or(Duration::from_secs(900))
 }
 
 fn is_event_stream(header: &HeaderValue) -> bool {
@@ -277,8 +277,8 @@ mod tests {
 
     #[test]
     fn stream_idle_default_and_override() {
-        assert_eq!(idle_duration(None), Duration::from_secs(300));
-        assert_eq!(idle_duration(Some("0")), Duration::from_secs(300));
+        assert_eq!(idle_duration(None), Duration::from_secs(900));
+        assert_eq!(idle_duration(Some("0")), Duration::from_secs(900));
         assert_eq!(idle_duration(Some("600001")), Duration::from_millis(600001));
     }
 

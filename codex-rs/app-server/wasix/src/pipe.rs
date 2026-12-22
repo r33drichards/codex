@@ -72,7 +72,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({"name": RECV, "description": "Receive the next text frame pieces from a pipe.",
             "inputSchema": {"type": "object", "properties": {
                 "pipe": pipe,
-                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 3600000}},
                 "required": ["pipe", "timeout_ms"], "additionalProperties": false}}),
         json!({"name": CLOSE, "description": "Close a pipe.",
             "inputSchema": {"type": "object", "properties": {"pipe": pipe},
@@ -319,7 +319,7 @@ impl PipeRegistry {
     }
 
     async fn recv(&mut self, args: &Value, deadline: Instant) -> Value {
-        let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(0).min(30_000);
+        let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(0).min(3_600_000);
         let client = match self.client(args) {
             Ok(client) => client,
             Err(value) => return value,

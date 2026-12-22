@@ -250,8 +250,8 @@ fn convert(entries: BTreeMap<String, Entry>) -> Result<Vec<Config>> {
             ensure!(headers.insert(key, value).is_none(), "duplicate MCP header");
         }
         configs.push(Config {
-            startup: duration(entry.startup_timeout_sec, 30)?,
-            tool: duration(entry.tool_timeout_sec, 300)?,
+            startup: duration(entry.startup_timeout_sec, 120)?,
+            tool: duration(entry.tool_timeout_sec, 3600)?,
             headers,
             plugin: None,
             oauth: entry
@@ -408,8 +408,8 @@ mod tests {
         let mut configs = parse(
             r#"{"a":{"url":"https://a"},"b":{"url":"https://b","startup_timeout_sec":0.5,"tool_timeout_sec":700,"http_headers":{"X-Team":"example"}}}"#,
         )?;
-        assert_eq!(configs[0].startup.as_secs(), 30);
-        assert_eq!(configs[0].tool.as_secs(), 300);
+        assert_eq!(configs[0].startup.as_secs(), 120);
+        assert_eq!(configs[0].tool.as_secs(), 3600);
         assert!(configs[0].headers.is_empty());
         let b = configs.pop().unwrap();
         assert_eq!(b.startup.as_millis(), 500);

@@ -136,7 +136,7 @@ impl OAuth {
         let mut response = client
             .post(self.endpoint.clone())
             .form(&form)
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(300))
             .send()
             .await?;
         ensure!(response.status().is_success(), "OAuth exchange failed");
