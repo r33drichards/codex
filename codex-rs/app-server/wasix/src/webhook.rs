@@ -379,6 +379,22 @@ fn retry_contention(error: &anyhow::Error) -> bool {
         && (error.is::<crate::recovery::TurnBusy>() || error.is::<crate::storage::StaleThread>())
 }
 
+fn retire_probe(store: &Store, thread: ThreadId, turn: &str) -> Result<bool> {
+    let mut journal = crate::journal::Journal::open(store, thread)?;
+    if let Some(entry) = journal.active()
+        && (!entry.admission_only || entry.turn_id != turn
+            || entry.phase != crate::journal::Phase::Blocked)
+    {
+        return Ok(false);
+    }
+    // Tombstone before clearing so a crash cannot make the job runnable.
+    webhook_control::retire_ack(store, turn)?;
+    if journal.active().is_some() {
+        journal.clear()?;
+    }
+    Ok(true)
+}
+
 fn queued_delivery(store: &Store, turn: &str) -> Result<bool> {
     Ok(store.read_webhook_job(turn)?.is_some_and(|job| job["queuedBehind"].is_string()))
 }
@@ -644,7 +660,7 @@ impl Receiver {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
-            if webhook_control::stopped(&self.store, turn) {
+            if webhook_control::interrupted(&self.store, turn) {
                 return;
             }
         }
@@ -993,6 +1009,22 @@ impl Receiver {
         } else {
             Mcp::empty()
         };
+        // Never retry an uncertain exec. A later answer can retire a
+        // standalone probe even when admission would reject its own journal.
+        if self.controls_allowed(trust_operator)
+            && progress_route.is_some()
+            && let Some(n) = input["data"]["text"].as_str().and_then(crate::webhook_ack::probe)
+            && let Some(job) = self.store.read_webhook_job(id)?
+            && job["scope"] == self.scope()
+            && crate::webhook_ack::answered(&job, &receipt_hash(&self.scope()), n,
+                &self.store.load(self.thread_id)?.turns)
+            && retire_probe(&self.store, self.thread_id, id)?
+        {
+            if let Some(route) = progress_route.take() {
+                route.run_once(shared.progress_clone(), Notice::Superseded).await;
+            }
+            return Ok(());
+        }
         let mut remote = if self.enable_tools { shared.clone() } else { Mcp::empty() };
         remote.set_reasoning(crate::reasoning::Reasoning::new(thread.effort, started)?);
         // Same local tool set as interactive/background turns (run_js,
@@ -1111,6 +1143,7 @@ impl Receiver {
         };
         let completed = json!({
             "id":id,"items":items,"status":"completed",
+            "webhookScope": receipt_hash(&self.scope()),
             "webhookFollowUpReceipts": &staged.event_receipts,
             "startedAt":started,"completedAt":millis()/1000
         });
@@ -1174,6 +1207,31 @@ mod tests {
             assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));
             assert!(!anyhow::anyhow!("{}", limit).is::<SampleLimit>());
         }
+    }
+
+    #[test]
+    fn stale_probe_retires_own_uncertain_exec_without_replay() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let turn = turn_id("irc", "probe");
+            store.save_webhook_job(&turn, br#"{"queuedBehind":"parent"}"#)?;
+            Journal::open(store, id)?.write(Entry {
+                admission_only: true,
+                turn_id: turn.clone(),
+                revision: 0,
+                phase: Phase::Tools,
+                lease_until: chrono::Utc::now().timestamp() - 10800,
+                attempts: 0,
+            }, Some(br#"{"lastTool":"exec"}"#))?;
+            crate::recovery::precheck_admission(store, id, &turn)?;
+            assert_eq!(Journal::open(store, id)?.active().unwrap().phase, Phase::Blocked);
+            assert!(retire_probe(store, id, &turn)?);
+            assert!(webhook_control::stopped(store, &turn));
+            assert!(!webhook_control::interrupted(store, &turn));
+            assert!(Journal::open(store, id)?.active().is_none());
+            crate::recovery::precheck_admission(store, id, "next")
+        })
     }
 
     #[test]
