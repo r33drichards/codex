@@ -57,7 +57,7 @@ miss details that are still visible in the original transcript.
 - On a [durable volume](DURABILITY.md), a checkpoint uses the same
   stale-writer protection and atomic publication as other revisions. Old
   records stay on disk. Compaction uses one of the 1,024 revision slots
-  and counts toward the 16 MiB storage limit. Volume records still contain
+  and counts toward the 256 MiB storage limit. Volume records still contain
   sensitive conversation data. Older builds cannot resume a thread with
   a checkpoint.
 

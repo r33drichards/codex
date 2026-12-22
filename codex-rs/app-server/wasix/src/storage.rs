@@ -16,7 +16,14 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_TURNS: usize = 1024;
 const MAX_ITEMS: usize = 32_768;
-pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+// Physical transcript bytes across all immutable deltas. Compaction
+// bounds active model context, never these bytes, so a long-lived
+// thread grows monotonically: at 16 MiB the huge #codex thread
+// (revision 82) filled up and every completed turn was rejected at
+// history publication ("thread storage limit reached", 2026-12-22).
+// 256 MiB keeps the 1024-turn cap the binding limit for ordinary
+// turns while still bounding a single thread's volume footprint.
+pub(crate) const MAX_BYTES: usize = 256 * 1024 * 1024;
 const CHECKSUM_BYTES: usize = 20;
 // Shared by the Code Mode adapter and durable records, including object overhead.
 pub(crate) const MAX_SNAPSHOT_KEYS: usize = 1024;

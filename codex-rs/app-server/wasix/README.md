@@ -346,7 +346,7 @@ Prompts and tool content may themselves contain secrets. There is no
 automatic pruning.
 See [thread management](DURABILITY.md#managing-durable-threads) for search, forks, attachments, read receipts, rollback and deletion.
 Each thread is limited to 1,024 revisions, 32,768 model items and
-16 MiB of turn records in addition to the model request limit above.
+256 MiB of turn records in addition to the model request limit above.
 A storage error or a conflicting revision fails the turn before local
 history advances. Reconnect and resume to read the latest committed state.
 
