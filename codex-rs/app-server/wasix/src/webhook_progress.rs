@@ -17,6 +17,7 @@ pub(crate) enum Notice {
     Limit(codex_core::SampleLimit),
     Stopped,
     Blocked,
+    Superseded,
     ContextFull,
 }
 
@@ -31,6 +32,7 @@ impl Notice {
             Self::Failed => "failed",
             Self::Stopped => "stopped",
             Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
+            Self::Superseded => "queued ACK superseded by a later answer; not replayed, prior tool effects unverified",
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
             }
