@@ -63,8 +63,30 @@ pub(crate) fn stop_delivery(
     Ok(())
 }
 
+/// The limit path cannot commit the staged receipt list. Preserve the
+/// original delivery in the DLQ before tombstoning it, all under the parent
+/// admission. Deleting a job alone does not stop an already spawned waiter.
+pub(crate) fn retire_limited(
+    store: &Store,
+    turn: &str,
+    reason: &str,
+    detail: &str,
+) -> Result<()> {
+    let marker = control_root(store, turn)?.join("limited");
+    store.dead_letter_webhook_job(turn, reason, Some(detail));
+    let target = store.root().join("webhook-dead-letter-v1").join(turn);
+    let retained: serde_json::Value = serde_json::from_slice(&read_record(&target, 128 * 1024)?)?;
+    ensure!(
+        retained["failureReason"] == reason && store.read_webhook_job(turn)?.is_none(),
+        "webhook limit retirement incomplete"
+    );
+    publish(store, &marker, reason.as_bytes())
+}
+
 pub(crate) fn stopped(store: &Store, turn: &str) -> bool {
-    control_root(store, turn).is_ok_and(|path| path.join("stop").is_dir())
+    control_root(store, turn).is_ok_and(|path| {
+        path.join("stop").is_dir() || path.join("limited").is_dir()
+    })
 }
 
 #[cfg(test)]

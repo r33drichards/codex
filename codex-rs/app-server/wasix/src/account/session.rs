@@ -293,7 +293,7 @@ impl ChatGptPrompt {
         };
         ensure!(
             serde_json::to_vec(&request)?.len() <= 4 * 1024 * 1024,
-            "context full"
+            codex_core::SampleLimit::Context
         );
         Ok(request)
     }

@@ -125,6 +125,12 @@ impl Fence {
         journal.write(entry, payload)
     }
 
+    /// Compete with cancellation at the last possible boundary. A stale
+    /// journal sequence loses the write; once we win, cancel rejects Tools.
+    pub(crate) fn begin_publication(&self) -> Result<()> {
+        self.update(Some(Phase::Tools), None)
+    }
+
     pub(crate) fn clear(&self) -> Result<()> {
         self.0
             .lock()

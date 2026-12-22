@@ -220,6 +220,17 @@ impl ThreadInfo {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct StaleThread;
+
+impl std::fmt::Display for StaleThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stale thread")
+    }
+}
+
+impl std::error::Error for StaleThread {}
+
 impl Store {
     /// Require the mount itself to exist. A typo must not create a new store
     /// in the ephemeral filesystem when persistence was requested.
@@ -682,7 +693,7 @@ impl Store {
         directory(&path)?;
         ensure!(
             !path.join((revision + 1).to_string()).try_exists()?,
-            "stale thread"
+            StaleThread
         );
         Ok(())
     }
@@ -841,7 +852,7 @@ impl Store {
     /// Move a job out of the replay set after terminal failure. The
     /// payload is retained under webhook-dead-letter-v1 for operator
     /// inspection, enriched with `failureReason` (a stable category:
-    /// blocked_admission, uncertain_tool_outcome, turn_failed or
+    /// blocked_admission, uncertain_tool_outcome, context_full, model_request_limit, turn_failed or
     /// spawn_limit), `failureDetail` (the full error chain, when the
     /// caller has one; capped so the record stays readable) and
     /// `failedAt`/`deadLetteredAt` (the same Unix-millisecond
@@ -855,6 +866,16 @@ impl Store {
         turn_id: &str,
         reason: &str,
         detail: Option<&str>,
+    ) {
+        self.dead_letter_with_diagnostics(turn_id, reason, detail, None);
+    }
+
+    pub(crate) fn dead_letter_with_diagnostics(
+        &self,
+        turn_id: &str,
+        reason: &str,
+        detail: Option<&str>,
+        failure: Option<&anyhow::Error>,
     ) {
         if Self::valid_turn_id(turn_id).is_err() {
             return;
@@ -871,6 +892,16 @@ impl Store {
                 .map(|mut record| {
                     let now = crate::millis();
                     record["failureReason"] = Value::from(reason);
+                    if let Some(error) = failure
+                        && let Some(stage) = error.downcast_ref::<codex_core::FailureStage>()
+                    {
+                        let (kind, status) = stage.classify(error);
+                        record["failureStage"] = Value::from(stage.name());
+                        record["failureKind"] = Value::from(kind);
+                        if let Some(status) = status {
+                            record["failureHttpStatus"] = Value::from(status);
+                        }
+                    }
                     if let Some(detail) = detail {
                         let mut end = detail.len().min(2048);
                         while !detail.is_char_boundary(end) {
@@ -897,7 +928,8 @@ impl Store {
                 let same = match (&record, serde_json::from_slice::<Value>(&existing_bytes)) {
                     (Some(record), Ok(mut existing)) if existing.is_object() => {
                         for field in
-                            ["failureReason", "failureDetail", "failedAt", "deadLetteredAt"]
+                            ["failureReason", "failureDetail", "failureStage", "failureKind",
+                             "failureHttpStatus", "failedAt", "deadLetteredAt"]
                         {
                             match record.get(field) {
                                 Some(value) => existing[field] = value.clone(),
@@ -1501,6 +1533,29 @@ pub(crate) mod tests {
             assert!(reopened.webhook_jobs().is_empty());
             assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
             assert!(reopened.record_webhook_spawn("../escape").is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn webhook_failure_diagnostics_are_optional_and_first_publication_wins() -> Result<()> {
+        with_store(|store, _id| {
+            let job = br#"{"event":{}}"#;
+            let error = anyhow::anyhow!("private response body")
+                .context(codex_core::FailureStage::ModelHttp(503))
+                .context(crate::recovery::UncertainWebhook);
+            store.save_webhook_job("sample", job)?;
+            store.dead_letter_with_diagnostics("sample", "uncertain_tool_outcome", None, Some(&error));
+            let dead = store.root().join("webhook-dead-letter-v1/sample");
+            let record: Value = serde_json::from_slice(&read_record(&dead, 1024)?)?;
+            assert_eq!(record["failureStage"], "model_request");
+            assert_eq!(record["failureKind"], "http_error");
+            assert_eq!(record["failureHttpStatus"], 503);
+            assert!(!record.to_string().contains("private response body"));
+            store.save_webhook_job("sample", job)?;
+            store.dead_letter_webhook_job("sample", "turn_failed", None);
+            assert!(store.webhook_jobs().is_empty());
+            assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
             Ok(())
         })
     }

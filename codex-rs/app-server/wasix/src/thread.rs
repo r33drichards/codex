@@ -555,7 +555,12 @@ impl Thread {
         }
     }
 
-    pub async fn compact(&mut self, model: &ModelClient, completed: &mut Value) -> Result<()> {
+    pub async fn compact(
+        &mut self,
+        model: &ModelClient,
+        completed: &mut Value,
+        fence: Option<&crate::recovery::Fence>,
+    ) -> Result<()> {
         self.check_writable()?;
         let id = self.core.id;
         let revision = self.revision;
@@ -566,6 +571,12 @@ impl Thread {
                 completed["completedAt"] = json!(millis() / 1000);
                 completed["status"] = json!("completed");
                 if let Some(store) = store {
+                    // A peer can cancel manual compaction while the summary is
+                    // in flight without changing the thread revision. Fence the
+                    // actual append, not just the preflight or final cleanup.
+                    if let Some(fence) = fence {
+                        fence.begin_publication()?;
+                    }
                     store.append(id, revision, items, completed)?;
                 } else {
                     ensure!(

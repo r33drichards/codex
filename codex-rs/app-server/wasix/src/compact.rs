@@ -30,7 +30,7 @@ fn checkpoint() -> Value {
 
 pub async fn before_turn(thread: &mut Thread, model: &ModelClient) -> Result<()> {
     if thread.core.should_compact(threshold()?)? {
-        thread.compact(model, &mut checkpoint()).await?;
+        thread.compact(model, &mut checkpoint(), None).await?;
     }
     Ok(())
 }
@@ -65,41 +65,29 @@ pub async fn start(
         .as_str()
         .context("invalid compaction ID")?
         .to_owned();
+    // Keep the same renewable admission lease as ordinary turns through
+    // checkpoint publication. A preflight alone races the webhook sweep.
+    let mut admission = crate::recovery::Execution::new(thread.effort, chrono::Utc::now().timestamp())?;
+    if let Err(err) = admission.start_ordinary(thread, &turn_id) {
+        let message = if err.is::<crate::recovery::BlockedTurn>() {
+            "Thread blocked. Check tool effects and resolve thread recovery before compaction."
+        } else {
+            "Thread changed or busy. Retry compaction."
+        };
+        return send(ws, error(request_id, -32000, message)).await;
+    }
     let item = turn["items"][0].clone();
-    send(ws, json!({"id":request_id,"result":{}})).await?;
-    let mut starting = turn.clone();
-    starting["items"] = json!([]);
-    send(
-        ws,
-        json!({"method":"turn/started","params":{"threadId":thread_id,"turn":starting}}),
+    // Capture even early send/receive failures and close frames before returning.
+    let result = run_admitted(
+        ws, thread, model, request_id, &thread_id, &turn_id, &mut turn, admission.fence(),
     )
-    .await?;
-    send(
-        ws,
-        json!({"method":"item/started","params":{
-            "threadId":thread_id,"turnId":turn_id,"item":item,"startedAtMs":millis()
-        }}),
-    )
-    .await?;
-    let result = {
-        let pending = thread.compact(model, &mut turn);
-        tokio::pin!(pending);
-        loop {
-            tokio::select! {
-                frame = ws.recv_text() => match frame? {
-                    None => return Ok(()),
-                    Some(text) => {
-                        if interrupt_request(ws, &text, &thread_id, &turn_id,None).await? {
-                            break None;
-                        }
-                    }
-                },
-                outcome = &mut pending => break Some(outcome),
-            }
-        }
-    };
-    match result {
-        Some(Ok(())) => {
+    .await;
+    let cleanup = admission.finish();
+    drop(admission);
+    // A cleanup error cannot undo a published checkpoint or suppress its notice.
+    match result? {
+        Outcome::Closed => return cleanup,
+        Outcome::Completed => {
             send(
                 ws,
                 json!({"method":"item/completed","params":{
@@ -111,7 +99,7 @@ pub async fn start(
         failure => {
             turn["items"] = json!([]);
             turn["completedAt"] = json!(millis() / 1000);
-            if failure.is_some() {
+            if matches!(failure, Outcome::Failed) {
                 turn["status"] = json!("failed");
                 turn["error"] = json!({"message":"Unable to compact the thread"});
             } else {
@@ -123,5 +111,58 @@ pub async fn start(
         ws,
         json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":turn}}),
     )
-    .await
+    .await?;
+    cleanup
+}
+
+enum Outcome {
+    Closed,
+    Interrupted,
+    Completed,
+    Failed,
+}
+
+async fn run_admitted(
+    ws: &mut Conn,
+    thread: &mut Thread,
+    model: &ModelClient,
+    request_id: &Value,
+    thread_id: &Value,
+    turn_id: &str,
+    turn: &mut Value,
+    fence: Option<crate::recovery::Fence>,
+) -> Result<Outcome> {
+    send(ws, json!({"id":request_id,"result":{}})).await?;
+    let mut starting = turn.clone();
+    starting["items"] = json!([]);
+    send(
+        ws,
+        json!({"method":"turn/started","params":{"threadId":thread_id,"turn":starting}}),
+    )
+    .await?;
+    send(
+        ws,
+        json!({"method":"item/started","params":{
+            "threadId":thread_id,"turnId":turn_id,"item":turn["items"][0],"startedAtMs":millis()
+        }}),
+    )
+    .await?;
+    let result = {
+        let pending = thread.compact(model, turn, fence.as_ref());
+        tokio::pin!(pending);
+        loop {
+            tokio::select! {
+                frame = ws.recv_text() => match frame? {
+                    None => return Ok(Outcome::Closed),
+                    Some(text) => {
+                        if interrupt_request(ws, &text, thread_id, turn_id, None).await? {
+                            break Outcome::Interrupted;
+                        }
+                    }
+                },
+                outcome = &mut pending => break if outcome.is_ok() { Outcome::Completed } else { Outcome::Failed },
+            }
+        }
+    };
+    Ok(result)
 }
