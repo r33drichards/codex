@@ -1,4 +1,5 @@
 //! Retry only the immutable Responses request, never a tool batch or a turn.
+use crate::wasix_response::model_idle;
 use crate::{ModelClient, TurnEvent, turn_loop::SamplingState, wasix_response::Sample};
 use anyhow::Result;
 use codex_api::ApiError;
@@ -13,6 +14,9 @@ const REQUEST_RETRIES: u64 = 4;
 const STREAM_RETRIES: u64 = 5;
 
 fn advice(error: &anyhow::Error) -> Option<Option<RetryAfter>> {
+    if error.is::<tokio::time::error::Elapsed>() {
+        return Some(None);
+    }
     if let Some(err) = error.downcast_ref::<reqwest::Error>() {
         return (err.is_timeout()
             || err.is_connect()
@@ -46,7 +50,7 @@ async fn check_status(mut response: Response) -> Result<Response> {
     );
     let header = RetryAfter::from_headers(response.headers());
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
+    while let Ok(Ok(Some(chunk))) = tokio::time::timeout(model_idle(), response.chunk()).await {
         if bytes.len() + chunk.len() > 64 * 1024 {
             break;
         }
@@ -81,9 +85,15 @@ impl ModelClient {
         let mut requests = 0;
         let mut streams = 0;
         loop {
-            let response = match self.transport.send(thread, prompt.clone()).await {
-                Ok(response) => check_status(response).await,
-                Err(err) => Err(err),
+            let response = match tokio::time::timeout(
+                model_idle(),
+                self.transport.send(thread, prompt.clone()),
+            )
+            .await
+            {
+                Ok(Ok(response)) => check_status(response).await,
+                Ok(Err(err)) => Err(err),
+                Err(elapsed) => Err(elapsed.into()),
             };
             let (error, count, limit) = match response {
                 Ok(response) => {

@@ -166,7 +166,13 @@ impl Connection {
             .is_none_or(|p| crate::extensions::mcp_active(&p.id, &p.raw))
     }
 
-    async fn open(client: Client, mut config: config::Config) -> Result<Self> {
+    async fn open(client: Client, config: config::Config) -> Result<Self> {
+        tokio::time::timeout(config.startup, Self::discover(client, config))
+            .await
+            .context("MCP startup timed out")?
+    }
+
+    async fn discover(client: Client, mut config: config::Config) -> Result<Self> {
         let allow = std::mem::take(&mut config.tools);
         let events = config.events;
         let uris = std::mem::take(&mut config.resources);
@@ -464,7 +470,12 @@ impl Mcp {
             server.resources.iter().any(|r| r["uri"] == uri),
             "resource unavailable"
         );
-        let result = server.rpc("resources/read", json!({"uri":uri})).await?;
+        let result = tokio::time::timeout(
+            server.server.tool,
+            server.rpc("resources/read", json!({"uri":uri})),
+        )
+        .await
+        .context("MCP resource read timed out")??;
         let contents = result["contents"].as_array().context("missing contents")?;
         ensure!(
             contents.iter().all(|c| c["uri"] == uri),
@@ -506,12 +517,34 @@ impl Mcp {
             guard.check()?;
         }
         let id = connection.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        connection
-            .server
-            .clone()
-            .rpc_with_gate(id, "tools/call", params, self.gate.as_ref())
-            .await
+        tool_call(
+            connection.server.tool,
+            connection
+                .server
+                .clone()
+                .rpc_with_gate(id, "tools/call", params, self.gate.as_ref()),
+        )
+        .await
     }
+}
+
+async fn tool_call(limit: std::time::Duration, call: impl Future<Output = Result<V>>) -> Result<V> {
+    tokio::time::timeout(limit, call)
+        .await
+        .context("MCP tool timed out; remote outcome unknown, verify before retrying")?
+}
+
+#[tokio::test]
+async fn stalled_tool_reports_unknown_outcome_without_replay() {
+    let mut attempts = 0;
+    let err = tool_call(std::time::Duration::from_millis(5), async {
+        attempts += 1;
+        std::future::pending().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(err.to_string().contains("remote outcome unknown"));
 }
 
 impl codex_core::RemoteTools for Mcp {
@@ -575,6 +608,9 @@ mod tests {
         let server = EventServer::new(
             Client::new(),
             config::Config {
+                startup: std::time::Duration::from_secs(30),
+                tool: std::time::Duration::from_secs(300),
+                headers: Default::default(),
                 plugin: None,
                 oauth: None,
                 resources: Vec::new(),

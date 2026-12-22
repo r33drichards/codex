@@ -11,7 +11,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::{Login, updated};
-use std::{env, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, pin::Pin, sync::Arc};
 use transport::{Challenge, Transport};
 use uuid::Uuid;
 use vault::Vault;
@@ -117,7 +117,6 @@ impl Account {
         }
         let http = builder
             .user_agent(concat!("codex_cli_rs/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(90))
             .build()?;
         Ok(Some(Self {
             transport: Transport::new(http.clone())?,

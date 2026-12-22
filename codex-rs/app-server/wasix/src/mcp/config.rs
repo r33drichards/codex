@@ -1,11 +1,21 @@
 //! Only the deployment chooses upstreams and the credentials sent to each one.
-use super::{LEGACY_VERSION, MODERN_VERSION, checked_url, legacy_protocol};
-use anyhow::{Context, Result, anyhow, ensure};
+use super::LEGACY_VERSION;
+use super::MODERN_VERSION;
+use super::checked_url;
+use super::legacy_protocol;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::ensure;
 use reqwest::Url;
-use serde::de::{Error, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use serde::Deserializer;
+use serde::de::Error;
+use serde::de::MapAccess;
+use serde::de::Visitor;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -15,6 +25,12 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    startup_timeout_sec: Option<f64>,
+    tool_timeout_sec: Option<f64>,
+    #[serde(default)]
+    http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
     #[serde(rename = "type")]
     transport: Option<String>,
     url: String,
@@ -69,6 +85,9 @@ pub(super) struct Plugin {
 
 #[derive(Clone)]
 pub(super) struct Config {
+    pub startup: std::time::Duration,
+    pub tool: std::time::Duration,
+    pub headers: reqwest::header::HeaderMap,
     pub plugin: Option<Plugin>,
     pub name: String,
     pub url: Url,
@@ -104,11 +123,33 @@ pub(super) fn token(key: &str) -> Result<String> {
     Ok(value)
 }
 
+fn named_token(key: &str) -> Result<String> {
+    ensure!(
+        key.strip_prefix("MCP_TOKEN_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        }),
+        "expected MCP_TOKEN_ prefixed bearer variable"
+    );
+    token(key)
+}
+
 fn parse(raw: &str) -> Result<Vec<Config>> {
     ensure!(raw.len() <= 64 * 1024, "MCP_SERVERS exceeds 64 KiB");
     let Entries(entries) =
         serde_json::from_str(raw).map_err(|_| anyhow!("invalid MCP_SERVERS configuration"))?;
     convert(entries)
+}
+
+fn duration(seconds: Option<f64>, default: u64) -> Result<std::time::Duration> {
+    let value = std::time::Duration::try_from_secs_f64(seconds.unwrap_or(default as f64))?;
+    ensure!(
+        !value.is_zero() && std::time::Instant::now().checked_add(value).is_some(),
+        "invalid MCP timeout"
+    );
+    Ok(value)
 }
 
 fn convert(entries: BTreeMap<String, Entry>) -> Result<Vec<Config>> {
@@ -159,16 +200,7 @@ fn convert(entries: BTreeMap<String, Entry>) -> Result<Vec<Config>> {
             ensure!(automatic <= 64, "too many automatic MCP subscriptions");
         }
         let bearer = if let Some(key) = entry.token_env {
-            ensure!(
-                key.strip_prefix("MCP_TOKEN_").is_some_and(|suffix| {
-                    !suffix.is_empty()
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                }),
-                "expected MCP_TOKEN_ prefixed bearer variable"
-            );
-            Some(token(&key)?)
+            Some(named_token(&key)?)
         } else {
             None
         };
@@ -183,7 +215,44 @@ fn convert(entries: BTreeMap<String, Entry>) -> Result<Vec<Config>> {
                 .all(|uri| !uri.is_empty() && !uri.chars().any(char::is_control)),
             "invalid resource URI"
         );
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, raw) in entry
+            .http_headers
+            .into_iter()
+            .map(|(k, v)| (k, Ok(v)))
+            .chain(
+                entry
+                    .env_http_headers
+                    .into_iter()
+                    .map(|(k, v)| (k, named_token(&v))),
+            )
+        {
+            let key = reqwest::header::HeaderName::from_bytes(name.as_bytes())?;
+            ensure!(
+                !matches!(
+                    key.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "upgrade"
+                        | "proxy-authorization"
+                        | "accept"
+                        | "content-type"
+                        | "last-event-id"
+                ) && !key.as_str().starts_with("mcp-")
+                    && (key != reqwest::header::AUTHORIZATION
+                        || (bearer.is_none() && entry.oauth.is_none())),
+                "reserved MCP header"
+            );
+            let mut value = reqwest::header::HeaderValue::from_str(&raw?)?;
+            value.set_sensitive(true);
+            ensure!(headers.insert(key, value).is_none(), "duplicate MCP header");
+        }
         configs.push(Config {
+            startup: duration(entry.startup_timeout_sec, 30)?,
+            tool: duration(entry.tool_timeout_sec, 300)?,
+            headers,
             plugin: None,
             oauth: entry
                 .oauth
@@ -219,6 +288,8 @@ fn manifest(raw: &str) -> Result<Vec<Config>> {
     for entry in entries.values() {
         ensure!(
             entry.token_env.is_none()
+                && entry.http_headers.is_empty()
+                && entry.env_http_headers.is_empty()
                 && entry.oauth.is_none()
                 && !entry.events
                 && !entry.wake_on_event
@@ -303,6 +374,9 @@ fn deployment() -> Result<Vec<Config>> {
         return Ok(Vec::new());
     }
     Ok(vec![Config {
+        startup: duration(None, 30)?,
+        tool: duration(None, 300)?,
+        headers: Default::default(),
         plugin: None,
         name: "remote".into(),
         oauth: None,
@@ -328,6 +402,29 @@ fn deployment() -> Result<Vec<Config>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_deadlines_and_headers() -> Result<()> {
+        let mut configs = parse(
+            r#"{"a":{"url":"https://a"},"b":{"url":"https://b","startup_timeout_sec":0.5,"tool_timeout_sec":700,"http_headers":{"X-Team":"example"}}}"#,
+        )?;
+        assert_eq!(configs[0].startup.as_secs(), 30);
+        assert_eq!(configs[0].tool.as_secs(), 300);
+        assert!(configs[0].headers.is_empty());
+        let b = configs.pop().unwrap();
+        assert_eq!(b.startup.as_millis(), 500);
+        assert_eq!(b.tool.as_secs(), 700);
+        let server = super::super::EventServer::new(reqwest::Client::new(), b);
+        let req = server
+            .prepare(&mut serde_json::json!({}), "tools/call")
+            .await?
+            .build()?;
+        assert_eq!(req.headers()["x-team"], "example");
+        assert!(req.headers()["x-team"].is_sensitive());
+        assert!(parse(r#"{"a":{"url":"https://a","tool_timeout_sec":0}}"#).is_err());
+        assert!(parse(r#"{"a":{"url":"https://a","http_headers":{"Host":"bad"}}}"#).is_err());
+        Ok(())
+    }
 
     #[test]
     fn config_rejects_ambiguous_or_unsafe_upstreams() {

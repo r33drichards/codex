@@ -12,6 +12,9 @@ pub struct EventServer {
     pub name: String,
     pub wake_on_event: bool,
     pub subscriptions: Vec<V>,
+    pub(crate) startup: std::time::Duration,
+    pub(super) tool: std::time::Duration,
+    headers: reqwest::header::HeaderMap,
     client: Client,
     pub(super) url: Url,
     token: Option<String>,
@@ -40,6 +43,9 @@ impl EventServer {
     pub(super) fn new(client: Client, config: Config) -> Self {
         Self {
             name: config.name,
+            startup: config.startup,
+            tool: config.tool,
+            headers: config.headers,
             wake_on_event: config.wake_on_event,
             subscriptions: config.subscriptions,
             client,
@@ -56,7 +62,10 @@ impl EventServer {
     }
 
     pub async fn prepare(&self, params: &mut V, method: &str) -> Result<RequestBuilder> {
-        let mut request = self.client.post(self.url.clone());
+        let mut request = self
+            .client
+            .post(self.url.clone())
+            .headers(self.headers.clone());
         if method != "initialize" {
             request = request.header("MCP-Protocol-Version", &self.version);
         }
@@ -143,6 +152,7 @@ impl EventServer {
             .await?
             .header("Accept", "application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+            .timeout(self.tool)
             .send()
             .await?;
         ensure!(response.status().is_success(), "MCP form response failed");

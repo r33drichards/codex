@@ -47,7 +47,7 @@ use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
     env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn flag(name: &str, default: bool) -> Result<bool> {
@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
     let port = env::var("PORT")
         .unwrap_or_else(|_| "9000".into())
         .parse::<u16>()?;
-    let client = http_client()?.timeout(Duration::from_secs(90)).build()?;
+    let client = http_client()?.build()?;
     let storage = env::var_os("CODEX_STATE_DIR")
         .map(|dir| storage::Store::new(dir.into()))
         .transpose()?;

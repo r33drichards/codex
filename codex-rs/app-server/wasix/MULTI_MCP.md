@@ -39,6 +39,10 @@ The legacy server name remains `remote`.
 | --- | --- |
 | `url` | Required HTTPS endpoint. Plain HTTP is restricted to loopback for local tests. Redirects, URL credentials and fragments are disallowed. |
 | `tools` | Exact raw tool names. Empty or omitted disables all calls and skips tool discovery. |
+| `startup_timeout_sec` | Positive seconds (default 30) for handshake and all discovery pages together; also used for event stream startup. |
+| `tool_timeout_sec` | Positive seconds (default 300) per tool call or resource read, including response consumption. Fractions are accepted. Shorter caller deadlines such as QuickJS still apply. A timeout does not cancel remote effects: check remote state before retrying. |
+| `http_headers` | Deployment-only string map, e.g. `{"X-Team":"docs"}`. Keep secrets out of literal values. Transport and MCP protocol headers are reserved; do not combine Authorization with bearer or OAuth. |
+| `env_http_headers` | Deployment-only map from header names to dedicated bearer-style variable names, e.g. `{"X-API-Key":"MCP_TOKEN_DOCS"}`. Same variable and value restrictions as tokenEnv. Header names must be unique across both maps. |
 | `tokenEnv` | Optional name of a bearer variable starting with `MCP_TOKEN_` followed by uppercase letters, digits or underscores. Keep it separate from app, model, heartbeat and encryption credentials. |
 | `protocolVersion` | Defaults to `2025-06-18`. The legacy handshake supports `2025-03-26`, `2025-06-18` and `2025-11-25`. Select `2026-07-28` explicitly for `server/discover`, self-contained request metadata and proxy routing headers. Only completed results are supported in that mode. |
 | `events` | Set to true to allow explicit subscriptions. Defaults to false. |
