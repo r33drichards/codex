@@ -659,26 +659,61 @@ impl Thread {
             staged.hooks.history.push(HistoryHook {
                 name: "wasmer-volume".into(),
                 func: Arc::new(move |payload, history| {
-                    let result = history
+                    // Clone for the async retry loop; publication is
+                    // the last step after tools may already have
+                    // replied in-channel, so a transient store error
+                    // must recover here instead of rejecting a
+                    // completed turn (2026-12-22).
+                    let store = store.clone();
+                    let turn = turn.clone();
+                    let snapshot = snapshot.clone();
+                    let model = model.clone();
+                    let items: Result<Vec<_>> = history
                         .get(offset..)
-                        .context("invalid history offset")
-                        .and_then(|items| {
-                            store.append_with_settings(
-                                payload.session_id,
+                        .map(<[_]>::to_vec)
+                        .context("invalid history offset");
+                    let session_id = payload.session_id;
+                    let turn_id = turn["id"].as_str().map(str::to_owned);
+                    Box::pin(async move {
+                        let items = match items {
+                            Ok(items) => items,
+                            Err(error) => return HookResult::FailedAbort(error.into()),
+                        };
+                        let mut delay = std::time::Duration::from_millis(500);
+                        for attempt in 1..=4 {
+                            match store.append_with_settings(
+                                session_id,
                                 revision,
-                                items,
+                                &items,
                                 &turn,
                                 snapshot.as_deref(),
                                 effort,
                                 settings_generation,
                                 model.clone(),
-                            )
-                        });
-                    Box::pin(async move {
-                        match result {
-                            Ok(()) => HookResult::Success,
-                            Err(error) => HookResult::FailedAbort(error.into()),
+                            ) {
+                                Ok(()) => return HookResult::Success,
+                                Err(error) => {
+                                    // Already published by a peer or an
+                                    // earlier attempt whose error came
+                                    // after the rename: that is success.
+                                    if turn_id.is_some()
+                                        && store.turn_id_at(session_id, revision + 1)
+                                            == turn_id
+                                    {
+                                        return HookResult::Success;
+                                    }
+                                    if attempt == 4 {
+                                        return HookResult::FailedAbort(error.into());
+                                    }
+                                    eprintln!(
+                                        "history publication retry attempt={attempt} error={error:#}"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    delay *= 3;
+                                }
+                            }
                         }
+                        unreachable!()
                     })
                 }),
             });

@@ -92,7 +92,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use codex_api::{ResponsesApiRequest, ResponsesApiTools};
 use codex_hooks::{
-    HookPayload, Hooks, after_agent_payload,
+    HookPayload, HookResult, Hooks, after_agent_payload,
     lifecycle::{Lifecycle, Session},
 };
 use codex_protocol::ThreadId;
@@ -807,10 +807,15 @@ impl CodexThread {
             .hooks
             .dispatch_with_history(turn.payload, &turn.history)
             .await;
-        ensure!(
-            !responses.iter().any(|r| r.result.should_abort_operation()),
-            "turn rejected"
-        );
+        // Preserve the aborting hook's error: a bare "turn rejected"
+        // hid why history publication failed after tools had run
+        // (2026-12-22), making the dead-letter undiagnosable.
+        for response in responses {
+            if let HookResult::FailedAbort(error) = response.result {
+                return Err(anyhow::Error::from_boxed(error)
+                    .context(format!("turn rejected by hook {}", response.hook_name)));
+            }
+        }
         self.history = turn.history;
         Ok(())
     }

@@ -59,6 +59,10 @@ and a reconnect count. Discard provisional deltas on reconnect; only accepted
 messages enter history. Configured webhook progress coalesces reconnect
 notices. Private compaction has no item channel and logs reconnects instead.
 A fresh generation may incur provider usage; WASIX cannot resume an SSE
-cursor. Retries never rerun the previous tool batch. Exhaustion still uses
-the existing failure path, including post-effect webhook blocking when
-outcomes may be uncertain.
+cursor. Retries never rerun the previous tool batch. On exhaustion a webhook
+turn dead-letters with an in-channel notice, but its journal is cleared when
+the outcome is known to the process, and admission auto-reconciles a foreign
+blocked admission-only journal, so a completed or failed turn cannot park
+the thread and dead-letter later messages. History publication after a
+completed turn also retries with backoff. Only a process death mid-tools
+leaves an uncertain outcome, and that job is never replayed.

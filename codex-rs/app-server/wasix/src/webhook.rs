@@ -1097,7 +1097,17 @@ impl Receiver {
                     "webhook post-tool failure source={} receipt={hash} error={error:#}",
                     self.source
                 );
-                return Err(execution.uncertain(error));
+                // The outcome is known to this process: the job
+                // dead-letters with a notice below. Clear the journal
+                // so a completed/replied turn cannot park the thread
+                // and dead-letter the next message blocked_admission.
+                // Only a process death mid-tools leaves a Blocked
+                // journal, which admission auto-reconciles.
+                let error = execution.uncertain(error);
+                if let Err(cleanup) = execution.finish() {
+                    return Err(error.context(cleanup));
+                }
+                return Err(error);
             }
             result => result?,
         };
@@ -1113,7 +1123,15 @@ impl Receiver {
             execution.finish()
         }.await;
         match result {
-            Err(error) if execution.ordinary_effects_started() => Err(execution.uncertain(error)),
+            Err(error) if execution.ordinary_effects_started() => {
+                // As above: known outcome, dead-letter + notice, but
+                // never park the thread behind this turn's journal.
+                let error = execution.uncertain(error);
+                match execution.finish() {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(error.context(cleanup)),
+                }
+            }
             result => result,
         }
     }

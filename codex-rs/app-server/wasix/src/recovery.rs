@@ -255,10 +255,15 @@ impl std::fmt::Display for UncertainWebhook {
 }
 impl std::error::Error for UncertainWebhook {}
 
-/// An earlier turn is Blocked pending recovery cancel. Unlike
-/// `TurnBusy` this never clears by waiting: retrying would spin
-/// forever with no reply, no dead-letter and no notice (2026-12-19
-/// incident), so callers must treat it as terminal.
+/// An earlier persistent turn is Blocked pending recovery cancel.
+/// Unlike `TurnBusy` this never clears by waiting: retrying would
+/// spin forever with no reply, no dead-letter and no notice
+/// (2026-12-19 incident), so callers must treat it as terminal.
+/// A Blocked admission-only (webhook) entry from another turn is
+/// auto-reconciled at admission instead (see
+/// `reconcile_for_admission`): its job already dead-lettered with a
+/// notice, and parking every later message behind it until a human
+/// cancels the journal is the 2026-12-22 failure.
 #[derive(Debug)]
 pub(crate) struct BlockedTurn;
 impl std::fmt::Display for BlockedTurn {
@@ -286,6 +291,39 @@ fn admission(entry: Option<Entry>, turn_id: &str) -> Result<()> {
     }
 }
 
+/// Reconcile, then auto-recover a foreign Blocked admission-only
+/// entry: the turn that owned it is over (its lease expired or its
+/// lease dropped in Tools phase), its outcome was already reported
+/// as a dead-letter plus in-channel notice, and clearing the journal
+/// replays nothing — it only stops a completed/failed turn from
+/// dead-lettering every later trusted message as blocked_admission.
+/// Own Blocked entries stay `UncertainWebhook` (never replay tools)
+/// and persistent Blocked entries stay `BlockedTurn` (their
+/// checkpoint may still be an operator decision).
+fn reconcile_for_admission(
+    journal: &mut Journal,
+    store: &Store,
+    id: ThreadId,
+    now: i64,
+    turn_id: &str,
+) -> Result<Option<Entry>> {
+    let entry = reconcile(journal, store, id, now)?;
+    if let Some(blocked) = &entry
+        && blocked.phase == Phase::Blocked
+        && blocked.admission_only
+        && blocked.turn_id != turn_id
+    {
+        eprintln!(
+            "recovery auto-reconcile thread={id} blocked_turn={} last_tool={} admitting={turn_id}",
+            blocked.turn_id,
+            last_dispatch(journal)
+        );
+        journal.clear()?;
+        return Ok(None);
+    }
+    Ok(entry)
+}
+
 /// Cheap admission check before opening the thread or MCP catalog,
 /// so a queued delivery waiting on a live turn does not reopen the
 /// catalog on every retry. Reconciles exactly as `start_ordinary`
@@ -296,7 +334,7 @@ fn admission(entry: Option<Entry>, turn_id: &str) -> Result<()> {
 pub(crate) fn precheck_admission(store: &Store, id: ThreadId, turn_id: &str) -> Result<()> {
     let now = Utc::now().timestamp();
     let mut journal = Journal::open(store, id)?;
-    match admission(reconcile(&mut journal, store, id, now)?, turn_id) {
+    match admission(reconcile_for_admission(&mut journal, store, id, now, turn_id)?, turn_id) {
         Err(error) if error.is::<BlockedTurn>() || error.is::<UncertainWebhook>() => Ok(()),
         result => result,
     }
@@ -384,7 +422,7 @@ impl Execution {
         let now = Utc::now().timestamp();
         let mut journal = Journal::open(store, thread.core.id)?;
         admission(
-            reconcile(&mut journal, store, thread.core.id, now)?,
+            reconcile_for_admission(&mut journal, store, thread.core.id, now, turn_id)?,
             turn_id,
         ).map_err(|error| {
             if error.is::<UncertainWebhook>() {
@@ -836,18 +874,24 @@ mod tests {
             store.create(id)?;
             let own = Uuid::from_u128(1).to_string();
             let mut journal = Journal::open(store, id)?;
-            // The 2026-12-19 shape: an expired Tools entry reconciles
-            // to Blocked. For another turn that is terminal
-            // BlockedTurn (never TurnBusy, which retries forever);
-            // the pre-check falls through so the full path can send
-            // one notice and dead-letter.
+            // The 2026-12-22 shape: a completed/replied webhook turn
+            // left an expired Tools entry that reconciles to Blocked.
+            // Admission for the next message auto-reconciles a foreign
+            // admission-only Blocked journal instead of dead-lettering
+            // that message blocked_admission; nothing is replayed.
             let mut tools = entry(Phase::Tools);
             tools.admission_only = true;
-            journal.write(tools, Some(b"{}"))?;
+            journal.write(tools, Some(br#"{"lastTool":"exec"}"#))?;
             precheck_admission(store, id, "other-turn")?;
-            // The pre-check's reconcile published Blocked through its
-            // own journal handle; reopen to observe it.
+            assert!(Journal::open(store, id)?.active().is_none());
+
+            // A persistent Blocked entry is still an operator
+            // decision: terminal BlockedTurn for another turn (never
+            // TurnBusy, which retries forever), and the pre-check
+            // falls through so the full path can send one notice and
+            // dead-letter. Own Blocked stays UncertainWebhook.
             let mut journal = Journal::open(store, id)?;
+            journal.write(entry(Phase::Blocked), Some(b"checkpoint"))?;
             let blocked = reconcile(&mut journal, store, id, 101)?;
             assert_eq!(blocked.as_ref().map(|e| e.phase), Some(Phase::Blocked));
             assert!(
@@ -855,14 +899,14 @@ mod tests {
                     .unwrap_err()
                     .is::<BlockedTurn>()
             );
-            // Own Blocked record stays UncertainWebhook, and also
-            // falls through the pre-check to the terminal full path.
             assert!(
                 admission(blocked, &own)
                     .unwrap_err()
                     .is::<UncertainWebhook>()
             );
+            precheck_admission(store, id, "other-turn")?;
             precheck_admission(store, id, &own)?;
+            assert!(Journal::open(store, id)?.active().is_some());
             journal.clear()?;
 
             // A live entry owned by another turn is contention:
