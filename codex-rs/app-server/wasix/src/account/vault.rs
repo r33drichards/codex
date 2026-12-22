@@ -70,7 +70,7 @@ impl Vault {
     }
 
     pub(super) async fn lock(&self) -> Result<Guard<'_>> {
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(180), async {
             let local = self.local.lock().await;
             let (volume, state) = match &self.volume {
                 Some(volume) => {
@@ -118,10 +118,24 @@ impl Volume {
             match fs::create_dir(&lock) {
                 Ok(()) => return Ok(VolumeLock(self)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    // A crashed writer requires operator recovery. A slow
-                    // writer may still own a live refresh, regardless of age.
+                    // A crashed/redeployed writer leaves the lock dir on
+                    // the volume forever, wedging every turn with
+                    // "account storage busy" (2026-12-22). Refresh HTTP
+                    // is bounded well under 120s, so a lock older than
+                    // that is stale and safe to steal.
                     match fs::symlink_metadata(&lock) {
-                        Ok(meta) => ensure!(meta.is_dir(), "invalid account lock"),
+                        Ok(meta) => {
+                            ensure!(meta.is_dir(), "invalid account lock");
+                            if meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age > Duration::from_secs(120))
+                            {
+                                let _ = fs::remove_dir(&lock);
+                                continue;
+                            }
+                        }
                         Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => return Err(error.into()),
                     }
