@@ -420,10 +420,10 @@ fn idle_block(store: &Store, thread: ThreadId, scope: &str, claim: bool) -> Resu
     if job["failureReason"] == "uncertain_tool_outcome"
         && !webhook_control::stall_marker(store, &turn)?.try_exists()?
     {
-        if claim {
-            let marker = webhook_control::stall_marker(store, &turn)?;
-            std::fs::create_dir_all(marker.parent().context("missing marker parent")?)?;
-            store.publish(&marker, b"stalled")?;
+        // A sender crash or failed IRC call must not consume the warning.
+        // This claim expires independently of the original delivery.
+        if claim && !store.claim_webhook(&format!("stall-{turn}"), millis() / 1000, CLAIM_STALE_AFTER)? {
+            return Ok(None);
         }
         return Ok(Some((turn, Notice::Stalled)));
     }
@@ -958,7 +958,16 @@ impl Receiver {
                 &self.source, &self.name, &self.filter, &receipt_hash(&owner),
             )
         {
-            route.run_once(mcp.progress_clone(), notice).await;
+            if matches!(notice, Notice::Stalled) {
+                let store = self.store.clone();
+                route.run_confirmed(mcp.progress_clone(), notice, move || {
+                    if let Err(error) = webhook_control::confirm_stall(&store, &owner) {
+                        eprintln!("webhook stall confirmation failed: {error:#}");
+                    }
+                }).await;
+            } else {
+                route.run_once(mcp.progress_clone(), notice).await;
+            }
         }
         Ok(())
     }
@@ -1321,6 +1330,16 @@ mod tests {
             assert!(idle_block(store, id, "other", true)?.is_none());
             assert!(matches!(idle_block(store, id, "irc", true)?, Some((_, Notice::Stalled))));
             assert!(Journal::open(store, id)?.active().is_some());
+            assert!(idle_block(store, id, "irc", true)?.is_none());
+            // A failed attempt leaves no permanent marker. Simulate
+            // claim expiry without sleeping through the takeover window.
+            assert!(!webhook_control::stall_marker(store, &turn)?.try_exists()?);
+            let claim = format!("stall-{turn}");
+            store.release_webhook_claim(&claim);
+            assert!(store.claim_webhook(&claim, 0, CLAIM_STALE_AFTER)?);
+            assert!(matches!(idle_block(store, id, "irc", true)?, Some((_, Notice::Stalled))));
+            webhook_control::confirm_stall(store, &turn)?;
+            store.release_webhook_claim(&claim);
             assert!(idle_block(store, id, "irc", true)?.is_none());
             let mut answer = completed(1);
             answer["webhookFollowUpReceipts"] = json!([turn]);

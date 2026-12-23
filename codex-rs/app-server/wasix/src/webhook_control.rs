@@ -95,6 +95,10 @@ pub(crate) fn stall_marker(store: &Store, turn: &str) -> Result<PathBuf> {
     Ok(control_root(store, turn)?.join("stall-notice"))
 }
 
+pub(crate) fn confirm_stall(store: &Store, turn: &str) -> Result<()> {
+    publish(store, &stall_marker(store, turn)?, b"delivered")
+}
+
 pub(crate) fn stopped(store: &Store, turn: &str) -> bool {
     interrupted(store, turn)
         || superseded(store, turn).unwrap_or(false)
