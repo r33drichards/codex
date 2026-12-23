@@ -142,6 +142,24 @@ impl Progress {
     }
 
     async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
+        self.emit_confirmed(mcp, notice, || {}).await;
+    }
+
+    pub(crate) async fn run_confirmed(
+        mut self,
+        mut mcp: Mcp,
+        notice: Notice,
+        delivered: impl FnOnce() + Send + 'static,
+    ) {
+        self.emit_confirmed(&mut mcp, notice, delivered).await;
+    }
+
+    async fn emit_confirmed(
+        &mut self,
+        mcp: &mut Mcp,
+        notice: Notice,
+        delivered: impl FnOnce() + Send + 'static,
+    ) {
         let Some(server) = mcp.unique_server_for_tool(TOOL) else {
             return;
         };
@@ -157,7 +175,11 @@ impl Progress {
         await_detached(
             async move {
                 let result = call_mcp.call(&server, TOOL, args).await;
-                if !matches!(result, Ok(ref response) if response["isError"] != true) {
+                // Keep confirmation inside the detached task: a late
+                // success still suppresses retries on subsequent sweeps.
+                if matches!(result, Ok(ref response) if response.is_object() && response["isError"] != true) {
+                    delivered();
+                } else {
                     eprintln!("IRC progress delivery failed receipt={receipt}");
                 }
             },
@@ -233,6 +255,15 @@ mod tests {
         let mcp = Mcp::empty();
         let progress = mcp.progress_clone();
         assert!(mcp.shares_catalog_with(&progress));
+    }
+
+    #[test]
+    fn missing_irc_tool_does_not_confirm_stall_warning() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let progress = Progress::new("irc.test.#dev".into(), "abc").unwrap();
+        runtime.block_on(progress.run_confirmed(Mcp::empty(), Notice::Stalled, || {
+            panic!("missing tool cannot confirm delivery");
+        }));
     }
 
     #[test]
