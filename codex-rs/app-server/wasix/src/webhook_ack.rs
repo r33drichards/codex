@@ -66,6 +66,22 @@ mod tests {
     }
 
     #[test]
+    fn direct_status_request_is_not_a_queued_probe() {
+        // #134: the channel update was observed, but no turn receipt
+        // established that the status request and continuation were handled.
+        let text = "Status check from muse: are you still running wood? Reply exact deposited/carried count, health/food, location, then continue. Last update 766/3456 at 21:18 EST.";
+        assert_eq!(probe(text), None);
+
+        // Isolate the queue guard even when a later ACK would otherwise match.
+        let job = json!({"queuedBehind":null,"acceptedAt":100000,"trust":true,"scope":"irc"});
+        let turns = [
+            json!({"webhookScope":"irc","startedAt":10900,"status":"completed",
+            "items":[{"type":"agentMessage","text":"ACK902"}]}),
+        ];
+        assert!(!answered(&job, "irc", 901, &turns));
+    }
+
+    #[test]
     fn later_answer_supersedes_only_queued_ack() {
         let job = json!({"queuedBehind":"parent","acceptedAt":100000,"trust":true,"scope":"irc"});
         let mut turns = [
