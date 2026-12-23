@@ -58,6 +58,7 @@ mod tests {
             "ACK046A reply ACK046A wood count, then continue wood.",
             "ACK047 timeout test: call any read-only weechat tool with timeout_ms=1, expect a recoverable error result, then reply ACK047 plus the error text, then continue wood with exact count.",
             "ACK048 timeout test via exec: await a read-only weechat tool with timeout_ms=1, expect recoverable timed-out error result, then reply ACK048 plus error text, then continue wood exact count.",
+            "ACK048B inspect only: in exec, print ALL_TOOLS entry and any schema you can see for the read-only weechat tool you tried; does it declare timeout_ms, and what exact call did you make? Reply ACK048B with that, then continue wood.",
             "ACK901 then send the invoice.",
         ] {
             assert_eq!(probe(text), None, "{text}");
