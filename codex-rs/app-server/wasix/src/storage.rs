@@ -977,6 +977,15 @@ impl Store {
         self.release_webhook_claim(turn_id);
     }
 
+    pub(crate) fn has_webhook_dead_letter(&self, turn_id: &str) -> bool {
+        Self::valid_turn_id(turn_id).is_ok()
+            && self
+                .root
+                .join("webhook-dead-letter-v1")
+                .join(turn_id)
+                .is_dir()
+    }
+
     pub(crate) fn heartbeat_root(&self) -> PathBuf {
         self.root.join("heartbeats-v1")
     }
