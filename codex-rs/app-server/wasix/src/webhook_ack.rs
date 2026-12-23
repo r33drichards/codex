@@ -50,20 +50,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn compound_requests_require_more_than_a_later_ack() {
+        // #134: a count doesn't complete a standing task, and a later
+        // equivalent test doesn't establish what an earlier exec did.
+        // Only the incoming messages are verbatim; no reply was preserved.
+        for text in [
+            "ACK046A reply ACK046A wood count, then continue wood.",
+            "ACK047 timeout test: call any read-only weechat tool with timeout_ms=1, expect a recoverable error result, then reply ACK047 plus the error text, then continue wood with exact count.",
+            "ACK048 timeout test via exec: await a read-only weechat tool with timeout_ms=1, expect recoverable timed-out error result, then reply ACK048 plus error text, then continue wood exact count.",
+            "ACK901 then send the invoice.",
+        ] {
+            assert_eq!(probe(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn later_answer_supersedes_only_queued_ack() {
         let job = json!({"queuedBehind":"parent","acceptedAt":100000,"trust":true,"scope":"irc"});
         let mut turns = [
             json!({"webhookScope":"irc","startedAt":10900,"status":"completed",
-            "items":[{"type":"agentMessage","text":"ACK048: recovered"}]}),
+            "items":[{"type":"agentMessage","text":"ACK902"}]}),
         ];
-        assert_eq!(probe("codex: reply only ACK047."), Some(47));
-        assert_eq!(probe("ACK047 and deposit wood"), None);
-        assert!(answered(&job, "irc", 47, &turns));
-        assert!(!answered(&job, "irc", 49, &turns));
+        assert_eq!(probe("codex: reply only ACK901."), Some(901));
+        assert_eq!(probe("ACK901 and deposit wood"), None);
+        assert!(answered(&job, "irc", 901, &turns));
+        assert!(!answered(&job, "irc", 903, &turns));
         turns[0]["webhookScope"] = json!("other");
-        assert!(!answered(&job, "irc", 47, &turns));
+        assert!(!answered(&job, "irc", 901, &turns));
         turns[0]["webhookScope"] = json!("irc");
         turns[0]["startedAt"] = json!(100);
-        assert!(!answered(&job, "irc", 47, &turns));
+        assert!(!answered(&job, "irc", 901, &turns));
     }
 }
