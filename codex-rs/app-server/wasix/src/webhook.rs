@@ -823,6 +823,19 @@ impl Receiver {
                     receiver
                         .store
                         .dead_letter_with_diagnostics(&turn, failure_reason, Some(detail), terminal_error.as_ref());
+                    // Terminal disposition recorded: clear this turn's
+                    // own Blocked admission fence so the thread is not
+                    // silently wedged until a later message happens to
+                    // auto-reconcile it (2026-12-23, issue #134).
+                    // Clearing replays nothing; the dead letter above
+                    // is the durable record of the uncertain outcome.
+                    if failure_reason == "uncertain_tool_outcome" {
+                        let _ = crate::recovery::clear_terminal_admission(
+                            &receiver.store,
+                            receiver.thread_id,
+                            &turn,
+                        );
+                    }
                 }
                 Disposition::Delete => {
                     receiver.store.delete_webhook_job(&turn);

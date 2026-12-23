@@ -597,6 +597,67 @@ fn reconcile(
     Ok(Some(entry))
 }
 
+/// Clear this turn's own Blocked admission-only journal after its
+/// terminal disposition (dead-letter + notice) has been recorded.
+/// The entry is only an admission fence, not a checkpoint: clearing
+/// it replays nothing and cannot undo tool effects, whose uncertain
+/// outcome is exactly what the dead letter records. Leaving it was
+/// the 2026-12-23 silent wedge: the answered resume turn
+/// dead-lettered on re-admission at 01:41 EST, its job was deleted,
+/// and with no later message to auto-reconcile a foreign block the
+/// thread stayed Blocked for six hours. Foreign admission already
+/// clears the same entry; own terminal disposition must too.
+/// Persistent Blocked entries and live entries are never touched.
+pub(crate) fn clear_terminal_admission(
+    store: &Store,
+    id: ThreadId,
+    turn_id: &str,
+) -> Result<bool> {
+    let now = Utc::now().timestamp();
+    let mut journal = Journal::open(store, id)?;
+    let entry = reconcile(&mut journal, store, id, now)?;
+    if let Some(blocked) = entry
+        && blocked.phase == Phase::Blocked
+        && blocked.admission_only
+        && blocked.turn_id == turn_id
+    {
+        eprintln!(
+            "recovery terminal-clear thread={id} blocked_turn={turn_id} last_tool={}",
+            last_dispatch(&journal)
+        );
+        journal.clear()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Scan-side counterpart for a wedge whose terminal disposition
+/// already happened in a process that then died before clearing
+/// (or before this fix existed): a Blocked admission-only entry
+/// whose webhook job is gone and whose dead letter is retained.
+/// Nothing will ever replay or notice it again, so clear the fence
+/// instead of parking the thread until an operator cancels it.
+fn clear_orphaned_admission(store: &Store, id: ThreadId) -> Result<bool> {
+    let now = Utc::now().timestamp();
+    let mut journal = Journal::open(store, id)?;
+    let entry = reconcile(&mut journal, store, id, now)?;
+    if let Some(blocked) = entry
+        && blocked.phase == Phase::Blocked
+        && blocked.admission_only
+        && store.read_webhook_job(&blocked.turn_id)?.is_none()
+        && store.has_webhook_dead_letter(&blocked.turn_id)
+    {
+        eprintln!(
+            "recovery orphan-clear thread={id} blocked_turn={} last_tool={}",
+            blocked.turn_id,
+            last_dispatch(&journal)
+        );
+        journal.clear()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) fn available(thread: &Thread) -> Result<()> {
     if let Some(store) = thread.store() {
         let journal = Journal::open(store, thread.core.id)?;
@@ -717,6 +778,9 @@ pub(crate) async fn scan(store: &Store, provider: &Provider, hooks: &Hooks) -> R
     let reader = store.clone();
     let ids = tokio::task::spawn_blocking(move || Journal::threads(&reader)).await??;
     for id in ids {
+        // A terminally dead-lettered admission-only block with no job
+        // left must not wedge the thread silently (2026-12-23).
+        let _ = clear_orphaned_admission(store, id);
         // A busy peer, a bad record or a failed request on one thread must
         // not suppress independent work on other threads.
         let _ = timeout(
@@ -928,6 +992,42 @@ mod tests {
             // No entry admits through both.
             precheck_admission(store, id, "other-turn")?;
             assert!(admission(None, "other-turn").is_ok());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn terminal_clear_only_own_blocked_admission() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let own = Uuid::from_u128(1).to_string();
+            let mut tools = entry(Phase::Tools);
+            tools.admission_only = true;
+            // Own Blocked admission-only entry: cleared, nothing replayed.
+            Journal::open(store, id)?.write(tools.clone(), Some(br#"{"lastTool":"exec"}"#))?;
+            assert!(clear_terminal_admission(store, id, &own)?);
+            assert!(Journal::open(store, id)?.active().is_none());
+
+            // Another turn's entry is not ours to clear here; foreign
+            // admission reconciliation owns that path.
+            Journal::open(store, id)?.write(tools.clone(), Some(b"{}"))?;
+            assert!(!clear_terminal_admission(store, id, "other-turn")?);
+            assert!(Journal::open(store, id)?.active().is_some());
+            Journal::open(store, id)?.clear()?;
+
+            // Persistent Blocked checkpoint: operator decision, kept.
+            Journal::open(store, id)?.write(entry(Phase::Blocked), Some(b"checkpoint"))?;
+            assert!(!clear_terminal_admission(store, id, &own)?);
+            assert!(Journal::open(store, id)?.active().is_some());
+            Journal::open(store, id)?.clear()?;
+
+            // Live admission entry: never cleared.
+            let mut live = entry(Phase::Tools);
+            live.admission_only = true;
+            live.lease_until = Utc::now().timestamp() + LEASE_SECS;
+            Journal::open(store, id)?.write(live, Some(b"{}"))?;
+            assert!(!clear_terminal_admission(store, id, &own)?);
+            assert!(Journal::open(store, id)?.active().is_some());
             Ok(())
         })
     }
