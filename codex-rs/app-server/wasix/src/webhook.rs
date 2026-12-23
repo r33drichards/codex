@@ -379,6 +379,52 @@ fn retry_contention(error: &anyhow::Error) -> bool {
         && (error.is::<crate::recovery::TurnBusy>() || error.is::<crate::storage::StaleThread>())
 }
 
+// A dead letter removes the job, not the journal. Check the latter even
+// on an empty sweep. The DLQ establishes routing, never completion.
+fn idle_block(store: &Store, thread: ThreadId, scope: &str, claim: bool) -> Result<Option<(String, Notice)>> {
+    use crate::journal::{Journal, Phase};
+    let mut journal = Journal::open(store, thread)?;
+    let Some(entry) = journal.active() else { return Ok(None) };
+    if !entry.admission_only || entry.phase != Phase::Blocked
+        || entry.lease_until > chrono::Utc::now().timestamp()
+    {
+        return Ok(None);
+    }
+    let turn = entry.turn_id.clone();
+    let job = match store.read_webhook_job(&turn)? {
+        Some(job) => job,
+        None => {
+            let path = store.root().join("webhook-dead-letter-v1").join(&turn);
+            if !path.try_exists()? { return Ok(None); }
+            serde_json::from_slice(&crate::storage::read_record(&path, 128 * 1024)?)?
+        }
+    };
+    if job["scope"] != scope || job["threadId"] != thread.to_string() {
+        return Ok(None);
+    }
+    // Avoid loading a huge unchanged thread once a minute. A new receipt
+    // requires at least one committed revision after the original claim.
+    let next = entry.revision.checked_add(1).context("invalid revision")?;
+    let advanced = store.root().join(thread.to_string()).join(next.to_string()).try_exists()?;
+    if webhook_control::superseded(store, &turn)?
+        || (advanced && store.load(thread)?.receipts.iter().any(|r| r == turn.as_str()))
+    {
+        if claim { journal.clear()?; }
+        return Ok(Some((turn, Notice::Reconciled)));
+    }
+    if job["failureReason"] == "uncertain_tool_outcome"
+        && !webhook_control::stall_marker(store, &turn)?.try_exists()?
+    {
+        if claim {
+            let marker = webhook_control::stall_marker(store, &turn)?;
+            std::fs::create_dir_all(marker.parent().context("missing marker parent")?)?;
+            store.publish(&marker, b"stalled")?;
+        }
+        return Ok(Some((turn, Notice::Stalled)));
+    }
+    Ok(None)
+}
+
 fn retire_probe(store: &Store, thread: ThreadId, turn: &str) -> Result<bool> {
     let mut journal = crate::journal::Journal::open(store, thread)?;
     if let Some(entry) = journal.active()
@@ -872,11 +918,39 @@ impl Receiver {
         });
     }
 
+    async fn check_idle_block(&self) -> Result<()> {
+        let scope = self.scope();
+        let Some((turn, _)) = idle_block(&self.store, self.thread_id, &scope, false)? else {
+            return Ok(());
+        };
+        let hash = receipt_hash(&turn);
+        if Progress::for_route(&self.source, &self.name, &self.filter, &hash).is_none() {
+            return Ok(());
+        }
+        let mcp = tokio::time::timeout(
+            Duration::from_secs(10),
+            Mcp::open(self.provider.http.clone()),
+        ).await.context("idle recovery catalog timeout")??;
+        // Discovery can race another replica. Re-evaluate the evidence
+        // and use atomic publication to elect a single sender.
+        if let Some((owner, notice)) = idle_block(&self.store, self.thread_id, &scope, true)?
+            && let Some(route) = Progress::for_route(
+                &self.source, &self.name, &self.filter, &receipt_hash(&owner),
+            )
+        {
+            route.run_once(mcp.progress_clone(), notice).await;
+        }
+        Ok(())
+    }
+
     /// Replay persisted jobs for this source whose claim has gone stale
     /// (worker died after acking) or was never claimed. Jobs belonging
     /// to another source, already committed, or actively claimed are
     /// left alone; the claim arbitrates between replicas and sweeps.
     async fn sweep(&self) {
+        if let Err(error) = self.check_idle_block().await {
+            eprintln!("webhook idle recovery check failed: {error:#}");
+        }
         // Prefer acceptance order within this sweep. Cross-replica claims
         // and live deliveries can still race; this is not a global FIFO.
         let mut jobs: Vec<_> = self.store.webhook_jobs().into_iter().filter_map(|(turn, bytes)| {
@@ -1207,6 +1281,57 @@ mod tests {
             assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));
             assert!(!anyhow::anyhow!("{}", limit).is::<SampleLimit>());
         }
+    }
+
+    #[test]
+    fn empty_sweep_warns_without_proof_and_clears_only_after_receipt() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        use crate::storage::tests::{completed, messages, with_store};
+        with_store(|store, id| {
+            store.create(id)?;
+            let turn = turn_id("irc", "status");
+            let job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":null});
+            store.save_webhook_job(&turn, job.to_string().as_bytes())?;
+            Journal::open(store, id)?.write(Entry {
+                admission_only: true, turn_id: turn.clone(), revision: 0,
+                phase: Phase::Blocked, lease_until: 0, attempts: 0,
+            }, Some(br#"{"lastTool":"exec"}"#))?;
+            store.dead_letter_webhook_job(&turn, "uncertain_tool_outcome", None);
+            assert!(store.read_webhook_job(&turn)?.is_none());
+            assert!(idle_block(store, id, "other", true)?.is_none());
+            assert!(matches!(idle_block(store, id, "irc", true)?, Some((_, Notice::Stalled))));
+            assert!(Journal::open(store, id)?.active().is_some());
+            assert!(idle_block(store, id, "irc", true)?.is_none());
+            let mut answer = completed(1);
+            answer["webhookFollowUpReceipts"] = json!([turn]);
+            store.append(id, 0, &messages()?, &answer)?;
+            assert!(matches!(idle_block(store, id, "irc", true)?, Some((_, Notice::Reconciled))));
+            assert!(Journal::open(store, id)?.active().is_none());
+            assert!(idle_block(store, id, "irc", true)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn idle_sweep_preserves_live_and_persistent_blocks() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        for (admission_only, lease_until) in [(false, 0), (true, i64::MAX)] {
+            crate::storage::tests::with_store(|store, id| {
+                store.create(id)?;
+                let turn = turn_id("irc", "protected");
+                let job = json!({"scope":"irc","threadId":id.to_string()});
+                store.save_webhook_job(&turn, job.to_string().as_bytes())?;
+                Journal::open(store, id)?.write(Entry {
+                    admission_only, turn_id: turn.clone(), revision: 0,
+                    phase: Phase::Blocked, lease_until, attempts: 0,
+                }, Some(b"{}"))?;
+                webhook_control::retire_ack(store, &turn)?;
+                assert!(idle_block(store, id, "irc", true)?.is_none());
+                assert!(Journal::open(store, id)?.active().is_some());
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
