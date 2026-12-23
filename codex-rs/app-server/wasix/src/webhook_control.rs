@@ -87,9 +87,17 @@ pub(crate) fn retire_ack(store: &Store, turn: &str) -> Result<()> {
     publish(store, &control_root(store, turn)?.join("superseded"), b"superseded ACK")
 }
 
+pub(crate) fn superseded(store: &Store, turn: &str) -> Result<bool> {
+    Ok(control_root(store, turn)?.join("superseded").is_dir())
+}
+
+pub(crate) fn stall_marker(store: &Store, turn: &str) -> Result<PathBuf> {
+    Ok(control_root(store, turn)?.join("stall-notice"))
+}
+
 pub(crate) fn stopped(store: &Store, turn: &str) -> bool {
     interrupted(store, turn)
-        || control_root(store, turn).is_ok_and(|path| path.join("superseded").is_dir())
+        || superseded(store, turn).unwrap_or(false)
 }
 
 // An ACK retirement must not interrupt its own in-channel notice.

@@ -18,6 +18,8 @@ pub(crate) enum Notice {
     Stopped,
     Blocked,
     Superseded,
+    Reconciled,
+    Stalled,
     ContextFull,
 }
 
@@ -32,6 +34,8 @@ impl Notice {
             Self::Failed => "failed",
             Self::Stopped => "stopped",
             Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
+            Self::Reconciled => "stale block cleared: receipt committed or superseded; no replay, no ongoing work restarted",
+            Self::Stalled => "turn stopped: no committed receipt; check tool effects and thread recovery before resuming unfinished work",
             Self::Superseded => "queued ACK superseded by a later answer; not replayed, prior tool effects unverified",
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
