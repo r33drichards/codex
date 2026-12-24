@@ -16,6 +16,21 @@ fn settings_path() -> Option<PathBuf> {
     env::var_os("CODEX_STATE_DIR").map(|dir| PathBuf::from(dir).join("codex-extensions-v1.json"))
 }
 
+pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    Ok(result?)
+}
+
 impl Settings {
     pub(super) fn load() -> Result<Self> {
         if let Some(path) = settings_path()
@@ -32,18 +47,7 @@ impl Settings {
         };
         let data = serde_json::to_vec(self)?;
         ensure!(data.len() <= MAX_FILE, "too many extension preferences");
-        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = fs::File::create_new(&tmp)?;
-        let result = (|| {
-            file.write_all(&data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        Ok(result?)
+        atomic_write(&path, &data)
     }
 
     fn set_enabled(&mut self, name: &str, enabled: bool) {
@@ -268,6 +272,10 @@ fn writable() -> Result<RwLockWriteGuard<'static, Catalog>> {
         env::var("CODEX_EXTENSION_MANAGEMENT").as_deref() == Ok("1"),
         "read-only catalog"
     );
+    write_catalog()
+}
+
+pub(super) fn write_catalog() -> Result<RwLockWriteGuard<'static, Catalog>> {
     CATALOG
         .get()
         .context("uninitialized catalog")?
@@ -324,9 +332,14 @@ pub(super) fn mutate(method: &str, params: &Value) -> Result<Value> {
     ) {
         return c.change(method, params);
     }
-    let root = c.mount.as_deref().context("missing extension mount")?;
+
     // Validate the whole replacement before publishing anything, even on refresh.
-    let mut next = Catalog::load(root)?;
+    let mut next = match &c.mount {
+        Some(root) => Catalog::load(root)?,
+        None if c.authored.enabled() => Catalog::default(),
+        None => anyhow::bail!("missing extension mount"),
+    };
+    next.load_authored(c.authored.clone())?;
     next.apply(c.settings.clone());
     next.validate_servers()?;
     let result = match method {

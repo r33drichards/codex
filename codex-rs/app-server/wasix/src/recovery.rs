@@ -104,6 +104,9 @@ fn configuration(provider: &Provider) -> [u8; 32] {
         hash.update(b"provider\0");
         hash.update(routing.as_bytes());
     }
+    if std::env::var("CODEX_AGENT_SKILLS").as_deref() == Ok("1") {
+        hash.update(b"agent-skills-v1");
+    }
     crate::extensions::script_digest(&mut hash);
     hash.finalize().into()
 }

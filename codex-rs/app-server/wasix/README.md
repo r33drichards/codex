@@ -113,6 +113,7 @@ and choose one authentication method.
 | CODEX_PERSISTENT_SUBAGENTS | Defaults to `1` for durable threads. Set `0` to limit [child agents](AGENTS_WASIX.md#durable-children) to the current turn |
 | CODEX_PROVIDER_GATEWAYS | Optional [gateway allowlist](DISCOVERY.md#editing-the-responses-gateway) for API-key mode. Requires config writes and private storage |
 | CODEX_CONFIG_WRITES | Enable [reasoning default writes](DISCOVERY.md) with `1` and private storage |
+| CODEX_AGENT_SKILLS | Set `1` to let parent turns [create and revise shared instruction skills](EXTENSIONS.md#agent-created-skills). Requires `CODEX_STATE_DIR`. Off by default. |
 | CODEX_EXTENSION_MANAGEMENT | Set `1` to allow authenticated clients to install, remove and update mounted bundles |
 | CODEX_SKILL_SCRIPTS | Defaults to `1` with QuickJS. Set `0` to disable [JavaScript and TypeScript skill scripts](SCRIPTS.md) while retaining skill instructions |
 | CODEX_PLUGIN_MCP | Set `1` to allow trusted plugins to contribute [remote MCP servers](MULTI_MCP.md#plugin-managed-servers) |

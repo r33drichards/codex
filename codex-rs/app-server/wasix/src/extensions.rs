@@ -1,5 +1,6 @@
 //! Operator-managed skill and plugin catalog. Only the mounted bundle scanner
 //! resolves files. Client requests select already validated entries by name or ID.
+pub(crate) mod author;
 mod registry;
 pub(crate) mod scripts;
 pub use registry::{changes_catalog, plugin_config, set_plugins_enabled};
@@ -26,6 +27,7 @@ pub const TOOL: &str = "load_skill";
 
 #[derive(Default)]
 struct Catalog {
+    authored: author::Store,
     mount: Option<PathBuf>,
     skills: BTreeMap<String, Skill>,
     plugins: BTreeMap<String, Value>,
@@ -140,6 +142,7 @@ pub fn init() -> Result<()> {
         Catalog::load(root)
             .map_err(|_| anyhow::anyhow!("invalid CODEX_EXTENSIONS_DIR or extension package"))?
     };
+    catalog.load_authored(author::Store::configured()?)?;
     catalog.apply(registry::Settings::load()?);
     catalog.validate_servers()?;
     ensure!(
@@ -203,14 +206,18 @@ fn valid_id(name: &str) -> bool {
 }
 
 fn read(path: &Path) -> Result<String> {
+    read_limit(path, MAX_FILE)
+}
+
+fn read_limit(path: &Path, limit: usize) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && meta.len() <= MAX_FILE as u64,
+        meta.is_file() && meta.len() <= limit as u64,
         "invalid extension file"
     );
     let mut text = String::new();
     fs::File::open(path)?
-        .take(MAX_FILE as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_string(&mut text)?;
     ensure!(
         text.len() as u64 == meta.len() && !text.contains('\0'),
