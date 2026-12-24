@@ -601,9 +601,8 @@ fn reconcile(
     if entry.lease_until > now {
         return Ok(Some(entry));
     }
-    let snapshot = store.load(id)?;
-    if snapshot
-        .receipts
+    let (receipts, revision) = store.load_receipts(id)?;
+    if receipts
         .iter()
         .any(|turn| turn == entry.turn_id.as_str())
     {
@@ -613,7 +612,7 @@ fn reconcile(
     if entry.phase == Phase::Blocked {
         return Ok(Some(entry));
     }
-    if entry.revision != snapshot.revision
+    if entry.revision != revision
         || entry.phase == Phase::Tools
         || entry.attempts >= MAX_RECOVERIES
     {

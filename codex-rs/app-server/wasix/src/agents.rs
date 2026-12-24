@@ -166,7 +166,12 @@ impl Agents {
         let slot = SLOTS.try_acquire()?;
         let store = self.store()?;
         let previous = if resume {
-            Some(store.as_ref().context("missing volume")?.load(id)?)
+            Some(
+                store
+                    .as_ref()
+                    .context("missing volume")?
+                    .load_execution(id)?,
+            )
         } else {
             None
         };
@@ -572,9 +577,8 @@ impl Child {
         let (epoch, mut cancel) = watch::channel(0);
         let initial = if resume {
             snapshot
-                .turns
-                .last()
-                .and_then(|v| v["answer"].as_str())
+                .last_answer
+                .as_deref()
                 .map_or(AgentStatus::Interrupted, |text| {
                     AgentStatus::Completed(Some(text.to_owned()))
                 })

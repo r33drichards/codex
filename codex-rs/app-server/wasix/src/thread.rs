@@ -251,7 +251,7 @@ impl Thread {
         let mut metadata = crate::management::metadata(id, snapshot, ephemeral);
         metadata["model"] = json!(model);
         metadata["reasoningEffort"] = json!(effort);
-        if params["excludeTurns"] != true && !snapshot.paginated {
+        if params["excludeTurns"] != true && !snapshot.paginated && !snapshot.model_context_only {
             metadata["turns"] = Value::Array(snapshot.turns.clone());
         }
         let mut reply = json!({
@@ -359,8 +359,16 @@ impl Thread {
             let id = ThreadId::from_string(raw)?;
             ensure!(id.to_string() == raw, "noncanonical ID");
             let reader = store.clone();
+            // Turn execution opens with excludeTurns and needs only the
+            // model context: use the upstream checkpoint-bounded load.
+            // Display resumes and initial pages keep the full transcript.
+            let execution = params["excludeTurns"] == true && params["initialTurnsPage"].is_null();
             let snapshot = tokio::task::spawn_blocking(move || {
-                crate::management::catalog::Catalog::snapshot(&reader, id)
+                if execution {
+                    crate::management::catalog::Catalog::snapshot_execution(&reader, id)
+                } else {
+                    crate::management::catalog::Catalog::snapshot(&reader, id)
+                }
             })
             .await??;
             ensure!(!snapshot.archived, "thread archived");

@@ -177,6 +177,14 @@ impl Catalog {
         Ok(s)
     }
 
+    /// Model-context snapshot for turn execution (excludeTurns opens):
+    /// upstream checkpoint-bounded load, no public transcript parse.
+    pub(crate) fn snapshot_execution(store: &Store, id: ThreadId) -> Result<Snapshot> {
+        let mut s = store.load_execution(id)?;
+        Self::load(store)?.apply(store, id, &mut s)?;
+        Ok(s)
+    }
+
     fn move_thread(&mut self, store: &Store, p: &Value) -> Result<()> {
         let key = p["threadId"].as_str().context("missing thread")?;
         let id = ThreadId::from_string(key)?;

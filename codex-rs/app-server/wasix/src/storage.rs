@@ -83,6 +83,21 @@ pub struct Snapshot {
     pub(crate) effort: Option<Effort>,
     pub(crate) model: Option<String>,
     pub(crate) settings_generation: u64,
+    // True when loaded via load_execution: history/receipts/retained are
+    // complete, but `turns` holds only a projected stub of the last live
+    // turn (upstream model-context load). Display paths must use load().
+    pub(crate) model_context_only: bool,
+    pub(crate) last_answer: Option<String>,
+    pub(crate) load_stats: Option<LoadStats>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadStats {
+    pub revisions_scanned: usize,
+    pub bytes_scanned: usize,
+    pub bytes_fully_parsed: usize,
+    pub checkpoint_revision: Option<usize>,
+    pub duration_ms: u64,
 }
 
 // Cumulative serialized bytes and model item count before this revision.
@@ -214,6 +229,55 @@ struct Delta {
     code_mode: Option<Value>,
 }
 
+// Muse: upstream model-context projection. Turn execution needs only
+// these fields from a stored turn; bulky public items (command output,
+// MCP results) are skipped during deserialization, mirroring upstream's
+// projection step in thread-store model_context loading.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct TurnProjection {
+    id: Option<String>,
+    retain: Option<u64>,
+    archive: Option<bool>,
+    active: Option<u64>,
+    history_checkpoint: bool,
+    answer: Option<String>,
+    completed_at: Option<u64>,
+    webhook_follow_up_receipts: Vec<Value>,
+    attach: Option<Value>,
+    detach: Option<Value>,
+    thread_info: Option<Value>,
+    properties: Option<Value>,
+    items: Vec<ItemKind>,
+}
+
+#[derive(serde::Deserialize)]
+struct ItemKind {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+impl TurnProjection {
+    fn is_compaction(&self) -> bool {
+        matches!(self.items.as_slice(), [item] if item.kind == "contextCompaction")
+    }
+    fn is_checkpoint(&self) -> bool {
+        self.is_compaction() || self.history_checkpoint
+    }
+}
+
+struct Projection {
+    revision: usize,
+    before: Checkpoint,
+    after: Checkpoint,
+    record_bytes: usize,
+    effort: Option<Effort>,
+    model: Option<String>,
+    settings_generation: u64,
+    has_code_mode: bool,
+    turn: TurnProjection,
+}
+
 impl Snapshot {
     fn apply(&mut self, delta: Delta) {
         self.effort = delta.effort.or(self.effort);
@@ -231,6 +295,7 @@ impl Snapshot {
         } else {
             self.history.extend(delta.items);
         }
+        self.last_answer = delta.turn["answer"].as_str().map(str::to_owned);
         self.turns.push(delta.turn);
     }
 }
@@ -457,6 +522,241 @@ impl Store {
         }
         snapshot.revision = latest;
         Ok(snapshot)
+    }
+
+    fn latest_revision(&self, path: &Path, header: &ThreadHeader) -> Result<usize> {
+        let mut latest = 0;
+        for (index, entry) in fs::read_dir(path)?.enumerate() {
+            ensure!(
+                index <= MAX_TURNS + usize::from(header.fork_context.is_some()),
+                "too many thread entries"
+            );
+            let name = entry?.file_name();
+            if name == "record" || (name == "context" && header.fork_context.is_some()) {
+                continue;
+            }
+            let revision = positive_id(name.to_str().context("invalid revision name")?)?;
+            ensure!(revision <= MAX_TURNS, "invalid thread revision");
+            latest = latest.max(revision);
+        }
+        Ok(latest)
+    }
+
+    /// Upstream model-context load, adapted to revision deltas.
+    ///
+    /// Upstream resume reverse-scans the rollout and stops at the newest
+    /// compaction checkpoint, returning only that checkpoint plus what
+    /// follows; pre-checkpoint history is never parsed. Our records are
+    /// per-revision deltas with fork-specific control records (rollback,
+    /// archive, info, attachments) and receipts that upstream keeps in
+    /// SQLite, so we reverse-scan a small projection of every revision
+    /// (checksum and chain still validated, bulky items skipped), replay
+    /// the projections to find the live set, then fully parse model items
+    /// only from the latest live checkpoint onward. Full-fidelity load()
+    /// remains for display, rollback, fork, and search paths.
+    pub fn load_execution(&self, id: ThreadId) -> Result<Snapshot> {
+        let started = std::time::Instant::now();
+        let (path, header) = self.thread_path(id)?;
+        let latest = self.latest_revision(&path, &header)?;
+        let fork_checkpoint = header.fork_context.as_ref().map(|f| f.checkpoint);
+        // Reverse scan, newest first, projections only.
+        let mut projections: Vec<Projection> = Vec::with_capacity(latest);
+        let mut bytes_scanned = 0usize;
+        let mut expected_after: Option<Checkpoint> = None;
+        for revision in (1..=latest).rev() {
+            let proj = read_projection(&path, id, revision)?;
+            if let Some(after) = expected_after {
+                ensure!(proj.after == after, "inconsistent thread history");
+            }
+            expected_after = Some(proj.before);
+            bytes_scanned += proj.record_bytes;
+            projections.push(proj);
+        }
+        ensure!(
+            expected_after.unwrap_or(fork_checkpoint.unwrap_or((0, 0)))
+                == fork_checkpoint.unwrap_or((0, 0)),
+            "inconsistent thread history"
+        );
+        projections.reverse();
+        let mut snapshot = Snapshot {
+            created_at: Some(header.created_at),
+            paginated: header.paginated,
+            info: ThreadInfo {
+                forked_from: header.forked_from.map(|v| v.to_string()),
+                project_id: header.project_id.clone(),
+                ..Default::default()
+            },
+            effort: header.effort,
+            model: header.model.clone(),
+            model_context_only: true,
+            ..Snapshot::default()
+        };
+        // Replay projections forward for live set and fork-specific state.
+        let mut live: Vec<usize> = Vec::new(); // indices into projections
+        let mut code_mode_revision: Option<usize> = None;
+        for (index, proj) in projections.iter().enumerate() {
+            if let Some(keep) = proj.turn.retain {
+                ensure!(keep <= live.len() as u64, "invalid rollback");
+                live.truncate(keep as usize);
+                snapshot.retained.truncate(keep as usize);
+                ensure!(
+                    proj.after.1 == live.last().map_or(0, |&i| projections[i].after.1),
+                    "bad checkpoint"
+                );
+                snapshot.archived = proj.turn.archive.context("archive flag")?;
+                if let Some(rows) = &proj.turn.attach {
+                    snapshot
+                        .attachments
+                        .extend(serde_json::from_value::<Vec<Attachment>>(rows.clone())?);
+                }
+                if let Some(removed) = &proj.turn.detach {
+                    snapshot.attachments.retain(|a| removed != &a.id);
+                }
+                if let Some(info) = proj
+                    .turn
+                    .thread_info
+                    .as_ref()
+                    .or(proj.turn.properties.as_ref())
+                {
+                    let mut next: ThreadInfo = serde_json::from_value(info.clone())?;
+                    next.forked_from = next.forked_from.or(snapshot.info.forked_from.take());
+                    snapshot.info = next;
+                    ensure!(
+                        snapshot.info.read_through <= proj.revision,
+                        "invalid read receipt"
+                    );
+                }
+            } else {
+                ensure!(!snapshot.archived, "archived thread");
+                snapshot.receipts.push(Value::String(
+                    proj.turn.id.clone().context("missing turn ID")?,
+                ));
+                snapshot.receipts.extend(
+                    proj.turn
+                        .webhook_follow_up_receipts
+                        .iter()
+                        .filter(|v| v.is_string())
+                        .cloned(),
+                );
+                snapshot.retained.push((proj.revision, proj.after.1));
+                live.push(index);
+            }
+        }
+        // Settings/code-mode come from live deltas only, as in load().
+        for &index in &live {
+            let proj = &projections[index];
+            if proj.effort.is_some() {
+                snapshot.effort = proj.effort;
+            }
+            if proj.model.is_some() {
+                snapshot.model = proj.model.clone();
+            }
+            snapshot.settings_generation =
+                snapshot.settings_generation.max(proj.settings_generation);
+            if proj.has_code_mode {
+                code_mode_revision = Some(proj.revision);
+            }
+            snapshot.last_answer = proj.turn.answer.clone();
+        }
+        if let Some(&last) = live.last() {
+            let proj = &projections[last];
+            snapshot.turns = vec![serde_json::json!({
+                "id": proj.turn.id, "status": "completed",
+                "completedAt": proj.turn.completed_at,
+                "answer": proj.turn.answer,
+                "items": proj.turn.items.iter().map(|i| serde_json::json!({"type": i.kind})).collect::<Vec<_>>(),
+            })];
+        }
+        // Stop at the newest live checkpoint: fully parse only from there.
+        let checkpoint_at = live
+            .iter()
+            .rposition(|&i| projections[i].turn.is_checkpoint());
+        let parse_from = checkpoint_at.unwrap_or(0);
+        let mut bytes_fully_parsed = 0usize;
+        if checkpoint_at.is_none() {
+            if let Some(prefix) = &header.fork_context {
+                let bytes = read_record(&path.join("context"), MAX_BYTES)?;
+                ensure!(
+                    prefix.checksum[..] == Sha1::digest(&bytes)[..],
+                    "corrupt fork context"
+                );
+                let (mut history, flags): (Vec<ResponseItem>, Vec<Option<bool>>) =
+                    serde_json::from_slice(&bytes)?;
+                restore_flags(&mut history, flags)?;
+                ensure!(
+                    (bytes.len(), history.len()) == prefix.checkpoint,
+                    "invalid fork context"
+                );
+                bytes_fully_parsed += bytes.len();
+                snapshot.history = history;
+            }
+        }
+        for (position, &index) in live.iter().enumerate().skip(parse_from) {
+            let revision = projections[index].revision;
+            let delta = read_delta(&path, id, revision, MAX_BYTES)?;
+            bytes_fully_parsed += projections[index].record_bytes;
+            if position == parse_from && checkpoint_at.is_some() {
+                snapshot.history = delta.items;
+            } else if is_compaction(&delta.turn) || is_history_checkpoint(&delta.turn) {
+                snapshot.history = delta.items;
+            } else {
+                snapshot.history.extend(delta.items);
+            }
+            if delta.code_mode.is_some() {
+                snapshot.code_mode = delta.code_mode;
+            }
+        }
+        if snapshot.code_mode.is_none() {
+            if let Some(revision) = code_mode_revision {
+                // Latest live Code Mode snapshot predates the checkpoint.
+                let delta = read_delta(&path, id, revision, MAX_BYTES)?;
+                bytes_fully_parsed += projections[revision - 1].record_bytes;
+                snapshot.code_mode = delta.code_mode;
+            }
+        }
+        snapshot.revision = latest;
+        let stats = LoadStats {
+            revisions_scanned: latest,
+            bytes_scanned,
+            bytes_fully_parsed,
+            checkpoint_revision: checkpoint_at.map(|at| projections[live[at]].revision),
+            duration_ms: started.elapsed().as_millis() as u64,
+        };
+        println!(
+            "thread load_execution id={id} revisions={} bytes_scanned={} bytes_parsed={} checkpoint={:?} duration_ms={}",
+            stats.revisions_scanned,
+            stats.bytes_scanned,
+            stats.bytes_fully_parsed,
+            stats.checkpoint_revision,
+            stats.duration_ms
+        );
+        snapshot.load_stats = Some(stats);
+        Ok(snapshot)
+    }
+
+    /// Receipts and revision only, via the projection scan. Webhook,
+    /// scheduler, and recovery callers check this on every turn and must
+    /// not pay a full-history parse for it.
+    pub fn load_receipts(&self, id: ThreadId) -> Result<(Vec<Value>, usize)> {
+        let (path, header) = self.thread_path(id)?;
+        let latest = self.latest_revision(&path, &header)?;
+        let mut receipts = Vec::new();
+        for revision in (1..=latest).rev() {
+            let proj = read_projection(&path, id, revision)?;
+            if proj.turn.retain.is_none() {
+                receipts.extend(
+                    proj.turn
+                        .webhook_follow_up_receipts
+                        .iter()
+                        .filter(|v| v.is_string())
+                        .cloned()
+                        .rev(),
+                );
+                receipts.push(Value::String(proj.turn.id.context("missing turn ID")?));
+            }
+        }
+        receipts.reverse();
+        Ok((receipts, latest))
     }
 
     // A metadata edit competes with turns and rollback for the same revision
@@ -1065,10 +1365,15 @@ impl Store {
                 let existing_bytes = read_record(&destination, 128 * 1024)?;
                 let same = match (&record, serde_json::from_slice::<Value>(&existing_bytes)) {
                     (Some(record), Ok(mut existing)) if existing.is_object() => {
-                        for field in
-                            ["failureReason", "failureDetail", "failureStage", "failureKind",
-                             "failureHttpStatus", "failedAt", "deadLetteredAt"]
-                        {
+                        for field in [
+                            "failureReason",
+                            "failureDetail",
+                            "failureStage",
+                            "failureKind",
+                            "failureHttpStatus",
+                            "failedAt",
+                            "deadLetteredAt",
+                        ] {
                             match record.get(field) {
                                 Some(value) => existing[field] = value.clone(),
                                 None => {
@@ -1283,6 +1588,57 @@ fn restore_flags(items: &mut [ResponseItem], flags: Vec<Option<bool>>) -> Result
     }
     ensure!(flags.next().is_none(), "extra output metadata");
     Ok(())
+}
+
+fn read_projection(path: &Path, id: ThreadId, revision: usize) -> Result<Projection> {
+    let bytes = read_record(&path.join(revision.to_string()), MAX_BYTES)?;
+    let (checksum, payload) = bytes
+        .split_at_checked(CHECKSUM_BYTES)
+        .context("truncated record")?;
+    ensure!(
+        checksum == &Sha1::digest(payload)[..],
+        "corrupt thread record"
+    );
+    // Items and flags are counted, never retained; the turn is projected
+    // to execution fields. This is the bulky-field stripping step.
+    // Legacy records have six fields; the Code Mode snapshot is optional.
+    #[derive(serde::Deserialize)]
+    struct ProjectedRecord(
+        String,
+        usize,
+        TurnMetadata,
+        Vec<serde::de::IgnoredAny>,
+        Vec<serde::de::IgnoredAny>,
+        TurnProjection,
+        #[serde(default)] Option<Box<RawValue>>,
+    );
+    let ProjectedRecord(thread, number, metadata, items, _flags, turn, snapshot) =
+        serde_json::from_slice(payload)?;
+    let before = (metadata.bytes, metadata.items);
+    ensure!(
+        thread == id.to_string() && number == revision,
+        "misplaced thread record"
+    );
+    ensure!(before.0 <= MAX_BYTES - bytes.len(), "invalid thread size");
+    let active = if turn.retain.is_some() {
+        ensure!(items.is_empty(), "invalid thread control");
+        turn.active.context("missing active count")? as usize
+    } else if turn.is_checkpoint() {
+        items.len()
+    } else {
+        before.1 + items.len()
+    };
+    Ok(Projection {
+        revision,
+        before,
+        after: (before.0 + bytes.len(), active),
+        record_bytes: bytes.len(),
+        effort: metadata.effort,
+        model: metadata.model,
+        settings_generation: metadata.settings_generation,
+        has_code_mode: snapshot.is_some(),
+        turn,
+    })
 }
 
 fn read_delta(path: &Path, id: ThreadId, revision: usize, limit: usize) -> Result<Delta> {
@@ -1735,7 +2091,12 @@ pub(crate) mod tests {
                 .context(codex_core::FailureStage::ModelHttp(503))
                 .context(crate::recovery::UncertainWebhook);
             store.save_webhook_job("sample", job)?;
-            store.dead_letter_with_diagnostics("sample", "uncertain_tool_outcome", None, Some(&error));
+            store.dead_letter_with_diagnostics(
+                "sample",
+                "uncertain_tool_outcome",
+                None,
+                Some(&error),
+            );
             let dead = store.root().join("webhook-dead-letter-v1/sample");
             let record: Value = serde_json::from_slice(&read_record(&dead, 1024)?)?;
             assert_eq!(record["failureStage"], "model_request");
@@ -1745,7 +2106,10 @@ pub(crate) mod tests {
             store.save_webhook_job("sample", job)?;
             store.dead_letter_webhook_job("sample", "turn_failed", None);
             assert!(store.webhook_jobs().is_empty());
-            assert_eq!(serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?, record);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&read_record(&dead, 1024)?)?,
+                record
+            );
             Ok(())
         })
     }
@@ -2032,6 +2396,81 @@ pub(crate) mod tests {
             expected.extend(messages()?);
             assert_eq!(snap.history, expected);
             assert_eq!(snap.turns.len(), 3);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn execution_load_stops_at_checkpoint_like_upstream() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            // Many bulky pre-checkpoint revisions.
+            let bulky: Vec<ResponseItem> = serde_json::from_value(json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(4096)}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"y".repeat(4096)}]}
+            ]))?;
+            for n in 1..=40u128 {
+                let mut turn = completed(n);
+                turn["items"] = json!([{"id":"a","type":"agentMessage","text":"z".repeat(4096)}]);
+                store.append_with_state(
+                    id,
+                    (n - 1) as usize,
+                    &bulky,
+                    &turn,
+                    (n == 1).then(|| json!({"counter":1})).as_ref(),
+                    None,
+                )?;
+            }
+            let replacement = messages()?[..1].to_vec();
+            let mut checkpoint = completed(100);
+            checkpoint["historyCheckpoint"] = json!(true);
+            store.append(id, 40, &replacement, &checkpoint)?;
+            let mut last = completed(101);
+            last["answer"] = json!("done");
+            last["webhookFollowUpReceipts"] = json!(["follow-up"]);
+            store.append(id, 41, &messages()?, &last)?;
+
+            let full = store.load(id)?;
+            let exec = store.load_execution(id)?;
+            assert!(exec.model_context_only);
+            assert_eq!(exec.history, full.history);
+            assert_eq!(exec.receipts, full.receipts);
+            assert_eq!(exec.retained, full.retained);
+            assert_eq!(exec.revision, full.revision);
+            assert_eq!(exec.code_mode, full.code_mode);
+            assert_eq!(exec.last_answer.as_deref(), Some("done"));
+            let stats = exec.load_stats.context("stats")?;
+            assert_eq!(stats.checkpoint_revision, Some(41));
+            assert_eq!(stats.revisions_scanned, 42);
+            // Fully parsed bytes are bounded by checkpoint-onward records
+            // plus the one pre-checkpoint Code Mode record, far below the
+            // scanned total. This is the upstream load discipline.
+            assert!(
+                stats.bytes_fully_parsed * 4 < stats.bytes_scanned,
+                "parsed {} of scanned {}",
+                stats.bytes_fully_parsed,
+                stats.bytes_scanned
+            );
+            let (receipts, revision) = store.load_receipts(id)?;
+            assert_eq!(receipts, full.receipts);
+            assert_eq!(revision, 42);
+
+            // Rollback across the checkpoint: checkpoint no longer live,
+            // execution load must reconstruct pre-checkpoint history.
+            store.change(id, &full, 2, false, false)?;
+            let full = store.load(id)?;
+            let exec = store.load_execution(id)?;
+            assert_eq!(exec.history, full.history);
+            assert_eq!(exec.retained, full.retained);
+            assert_eq!(exec.receipts, full.receipts);
+            assert_eq!(exec.load_stats.context("stats")?.checkpoint_revision, None);
+
+            // A gap still fails the execution load, never truncates.
+            let path = store.thread_path(id)?.0.join("2");
+            fs::remove_file(path.join("record"))?;
+            fs::remove_dir(&path)?;
+            assert!(store.load_execution(id).is_err());
+            assert!(store.load_receipts(id).is_err());
             Ok(())
         })
     }
