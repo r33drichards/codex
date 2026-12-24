@@ -33,7 +33,9 @@ pub(crate) struct Entry {
     pub admission_only: bool,
 }
 
-fn is_false(value: &bool) -> bool { !*value }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Blob {
@@ -60,7 +62,7 @@ pub(crate) struct Journal {
 // The slots are contiguous and append-only. Probe rather than enumerating
 // every header on each tick. A concurrent append can only produce a stale
 // reader, whose next publication will fail.
-fn latest(path: &Path) -> Result<usize> {
+pub(crate) fn latest(path: &Path) -> Result<usize> {
     let mut lo = 0;
     let mut hi = 1usize;
     while path.join(hi.to_string()).try_exists()? {
@@ -122,6 +124,12 @@ impl Journal {
         if sequence == 0 {
             return Ok(journal);
         }
+        journal.sequence = sequence;
+        journal.state = Self::read_slot(&path, id, sequence)?;
+        Ok(journal)
+    }
+
+    fn read_slot(path: &Path, id: ThreadId, sequence: usize) -> Result<State> {
         let bytes = read_record(&path.join(sequence.to_string()), MAX_HEADER)?;
         let (digest, header) = bytes
             .split_at_checked(32)
@@ -142,9 +150,42 @@ impl Journal {
                 "invalid recovery record"
             );
         }
-        journal.sequence = sequence;
-        journal.state = state;
-        Ok(journal)
+        Ok(state)
+    }
+
+    pub(crate) fn next_slot(&self) -> usize {
+        self.sequence + 1
+    }
+
+    /// The first journal publication is the queue admission commit point.
+    /// A crash can leave the reservation ahead of that publication. Before
+    /// changing the queue, seal a vacant slot so a delayed writer can never
+    /// start a submission that another client has since edited or removed.
+    pub(crate) fn queued_turn_won(
+        store: &Store,
+        id: ThreadId,
+        slot: usize,
+        turn: &str,
+        writing: bool,
+    ) -> Result<bool> {
+        let path = store.recovery_root().join(id.to_string());
+        if !path.join(slot.to_string()).try_exists()? {
+            if !writing {
+                return Ok(false);
+            }
+            let mut journal = Self::open(store, id)?;
+            if journal.next_slot() == slot {
+                ensure!(journal.active().is_none(), "queue reserved an active slot");
+                if journal.sequence == 0 {
+                    let dir = path.join("payloads");
+                    fs::create_dir_all(&dir)?;
+                    directory(&dir)?;
+                }
+                journal.publish(None)?;
+                return Ok(false);
+            }
+        }
+        Ok(Self::read_slot(&path, id, slot)?.is_some_and(|(entry, _)| entry.turn_id == turn))
     }
 
     pub(crate) fn active(&self) -> Option<&Entry> {

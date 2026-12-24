@@ -87,6 +87,7 @@ SAMPLES = [
     [call("call_repeat", "allowed once")],
     [call("call_repeat", "never repeat")],  # Same turn, distinct response and item IDs.
     [call("call_eof", "never committed")],
+    [message("reconnected")],
     [message("after errors")],
 ]
 
@@ -246,6 +247,9 @@ def check_requests(server):
     assert any(word in denied for word in errors), denied
     assert outputs(12)[-1]["call_id"] == "call_repeat"
     assert "allowed once" in json.dumps(outputs(12)[-1]["output"])
+    # A dropped stream retries the same prompt without dispatching partial calls.
+    assert server.samples[12] == server.samples[13]
+    assert "reconnected" in json.dumps(server.samples[14]["input"])
     # Failed turns must never leave dangling calls in the next successful prompt.
     final_input = json.dumps(server.samples[-1]["input"])
     assert "after interrupt" in final_input
@@ -435,8 +439,8 @@ def check(ws, server, expect_hooks):
     expect_hooks(prompt, *done)
     client.turn(tid, "Reject repeated tool call", calls=("call_repeat",))
     expect_hooks(prompt, *tool)
-    client.turn(tid, "Missing terminal event")
-    expect_hooks(prompt)
+    client.turn(tid, "Missing terminal event", "reconnected")
+    expect_hooks(prompt, *done)
     client.turn(tid, "Continue after failures", "after errors")
     expect_hooks(prompt, *done)
     check_requests(server)

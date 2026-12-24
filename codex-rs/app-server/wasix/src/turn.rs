@@ -17,6 +17,9 @@ use tokio::sync::mpsc;
 pub(crate) struct Options {
     pub output_schema: Option<Value>,
     pub client_message_id: Option<String>,
+    // The queue reservation only applies at initial admission, never on replay.
+    #[serde(skip)]
+    pub queued: Option<crate::queue::Ticket>,
 }
 
 impl Options {
@@ -36,6 +39,7 @@ impl Options {
         );
         Ok(Self {
             client_message_id,
+            queued: serde_json::from_value(params["_queueTicket"].clone())?,
             output_schema: schema.as_object().map(|_| schema.clone()),
         })
     }
@@ -93,7 +97,10 @@ impl ActiveTurn<'_> {
             }
         };
         let mut reply = if let Some(store) = self.store.clone() {
-            let snapshot = tokio::task::spawn_blocking(move || store.load(id)).await??;
+            let snapshot = tokio::task::spawn_blocking(move || {
+                crate::management::catalog::Catalog::snapshot(&store, id)
+            })
+            .await??;
             project(&snapshot)?
         } else {
             let snapshot = self
@@ -471,6 +478,11 @@ pub async fn run(
                 turn["error"] = json!({"message":"Turn could not be committed. Reconnect and verify thread state before retrying."});
                 json!("failed")
             }
+        }
+        Some(Err(_)) if run.uncertain_mcp() => {
+            // Leave the journal intact. Dropping the lease blocks replay.
+            turn["error"] = json!({"message":"MCP outcome unknown. Check thread/recovery/get."});
+            json!("failed")
         }
         Some(Err(_)) => {
             run.finish()?;

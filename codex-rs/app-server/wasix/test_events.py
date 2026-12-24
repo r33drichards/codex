@@ -334,9 +334,9 @@ def webhook_restart():
             replies.put(step)
 
     def wait_for_commit(url, tid, count):
-        # A busy thread triggers the worker's 30-second retry backoff. The
-        # model reply precedes the commit, so check the durable transcript.
-        assert replies.get(timeout=60) == count + 1
+        # A busy thread can park the job until the next 60-second sweep.
+        # Allow time for the sweep and reply, then check the durable commit.
+        assert replies.get(timeout=80) == count + 1
         with session(url) as client:
             params = {"threadId": tid, "includeTurns": True}
             deadline = time.monotonic() + 10
@@ -475,11 +475,11 @@ def webhook_restart():
             wait_for_commit(url, tid, 3)
 
 
-    check_consumed_limit(post, opted_in, event)
+    check_consumed_long_turn(post, opted_in, event)
 
 
-def check_consumed_limit(post, config, event):
-    """A signed queued child is consumed, triggers an effect, then hits the sample limit."""
+def check_consumed_long_turn(post, config, event):
+    """A queued child triggers one effect across the former 32-sample limit and a restart."""
     from test_recovery import recovery
 
     channel = "irc.fixture.#room"
@@ -490,7 +490,7 @@ def check_consumed_limit(post, config, event):
              "data": {**first["data"], "message_id": "after-limit", "text": "independent"}}
     consumed = Event()
 
-    class Limited(test.Mock):
+    class LongTurn(test.Mock):
         def respond(self, step):
             prompt = json.dumps(self.server.samples[-1]["input"])
             if step == 1:
@@ -508,7 +508,7 @@ def check_consumed_limit(post, config, event):
             self.wfile.write(json.dumps(data).encode())
 
     with test.fixture() as server, TemporaryDirectory() as volume:
-        server.RequestHandlerClass = Limited
+        server.RequestHandlerClass = LongTurn
         with test.host(server, volume) as url, session(url) as client:
             tid = start(client)
         env = {**config, "CODEX_EVENTS_WEBHOOK_THREAD": tid, "CODEX_EVENTS_WEBHOOK_SOURCE": "weechat",
@@ -529,8 +529,11 @@ def check_consumed_limit(post, config, event):
                 assert time.monotonic() < deadline
                 time.sleep(0.1)
             records = list((store / "webhook-dead-letter-v1").glob("*/record"))
-            assert len(records) == 2, (len(records), len(server.samples))
-            assert all(b"model_request_limit" in path.read_bytes() for path in records)
+            assert not records, records
+            assert len(server.samples) == 33
+            params = {"threadId": tid, "includeTurns": True}
+            thread = observer.rpc("thread/read", params, "ThreadReadResponse")["thread"]
+            assert [turn["status"] for turn in thread["turns"]] == ["completed"]
         # A different replica or a duplicate delivery must not resurrect either job.
         with test.host(server, volume, extra_env=env) as url, session(url) as observer:
             observer.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
@@ -540,7 +543,7 @@ def check_consumed_limit(post, config, event):
             while list((store / "webhook-jobs-v1").glob("*/record")):
                 assert time.monotonic() < deadline
                 time.sleep(0.1)
-            assert len(server.samples) == 33
+            assert len(server.samples) == 34
             assert "after-limit" in json.dumps(server.samples[-1]["input"])
             assert sum("child-effect" in json.dumps(r) for r in server.mcp_requests) == 1
             assert recovery(observer, tid)["recovery"] is None

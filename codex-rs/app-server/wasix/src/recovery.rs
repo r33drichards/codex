@@ -3,6 +3,8 @@
 //! A safe checkpoint is the next inference request, never a pending tool call.
 //! Each transition uses the same atomic publication protocol as committed turns.
 //! An expired writer cannot dispatch a tool or commit after losing its lease.
+mod mcp;
+
 use crate::{
     input,
     journal::{Entry, Journal, Phase},
@@ -47,7 +49,7 @@ fn content_hash(input: &TurnInput) -> Result<[u8; 32]> {
 
 // Do not redirect an unfinished task to a changed provider, owner or tool set.
 // Only a digest of routing configuration is stored. Credentials are read anew.
-fn configuration() -> [u8; 32] {
+fn configuration(provider: &Provider) -> [u8; 32] {
     let mut hash = Sha256::new();
     for name in [
         "OPENAI_MODEL",
@@ -85,6 +87,23 @@ fn configuration() -> [u8; 32] {
     if crate::agents::persistent() {
         hash.update(b"CODEX_PERSISTENT_SUBAGENTS=1\0");
     }
+    for key in [
+        "CODEX_CODE_MODE_TIMEOUT_SECS",
+        "CODEX_SUBAGENT_MAX_DEPTH",
+        "CODEX_AVAILABLE_MODELS",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            hash.update(key);
+            hash.update([1]);
+            hash.update(value.as_bytes());
+            hash.update([0]);
+        }
+    }
+    let routing = provider.routing_fingerprint();
+    if !routing.is_empty() {
+        hash.update(b"provider\0");
+        hash.update(routing.as_bytes());
+    }
     crate::extensions::script_digest(&mut hash);
     hash.finalize().into()
 }
@@ -99,6 +118,8 @@ async fn login(provider: &Provider) -> Result<Option<Uuid>> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<mcp::Batch>,
     original: Original,
     reasoning: Reasoning,
     progress: TurnProgress,
@@ -390,9 +411,10 @@ impl Execution {
             content_hash: content_hash(input)?,
             started,
             login: login(provider).await?,
-            configuration: configuration(),
+            configuration: configuration(provider),
         };
         let saved = Saved {
+            batch: None,
             original,
             reasoning: self.reasoning.clone(),
             progress: TurnProgress::default(),
@@ -410,6 +432,9 @@ impl Execution {
             lease_until: Utc::now().timestamp() + LEASE_SECS,
             admission_only: false,
         };
+        if let Some(ticket) = &self.options.queued {
+            ticket.reserve(store, thread.core.id, journal.next_slot(), turn_id)?;
+        }
         journal.write(entry, Some(&serde_json::to_vec(&saved)?))?;
         self.recovery = Some((Lease::start(journal), saved));
         Ok(())
@@ -443,6 +468,9 @@ impl Execution {
             lease_until: now + LEASE_SECS,
             admission_only: true,
         };
+        if let Some(ticket) = &self.options.queued {
+            ticket.reserve(store, thread.core.id, journal.next_slot(), turn_id)?;
+        }
         if let Err(error) = journal.write(entry, Some(b"{}")) {
             // If a peer won publication, this delivery can wait, not fail.
             if Journal::open(store, thread.core.id)?.active().is_some() {
@@ -489,6 +517,7 @@ impl Execution {
         let Some((lease, saved)) = &mut self.recovery else {
             return Ok(());
         };
+        saved.batch = None;
         let Ok(cells) = cells else {
             // A pending child or yielded JS cell cannot be reconstructed yet.
             return lease.fence.update(Some(Phase::Tools), None);
@@ -680,11 +709,18 @@ pub(crate) fn manage(thread: &Thread, method: &str, params: &Value) -> Result<Va
                 Phase::Ready => "ready",
                 _ => "running",
             };
-            json!({"turnId":e.turn_id,"status":status,"attempts":e.attempts})
+            let mut view = json!({"turnId":e.turn_id,"status":status,"attempts":e.attempts});
+            if let Some(call) = mcp::pending_call(&journal, &e) {
+                view["pendingCall"] = call;
+            }
+            view
         });
         return Ok(json!({"recovery":current}));
     }
     let entry = entry.context("no pending turn")?;
+    if method == "thread/recovery/resolve" {
+        return mcp::resolve(&mut journal, entry, id, params);
+    }
     ensure!(
         method == "thread/recovery/cancel"
             && params == &json!({"threadId":id,"turnId":entry.turn_id}),
@@ -708,10 +744,12 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
     if entry.admission_only || entry.phase == Phase::Blocked || entry.lease_until > now {
         return Ok(());
     }
-    let saved: Saved = serde_json::from_slice(&journal.payload()?)?;
+    let mut saved: Saved = serde_json::from_slice(&journal.payload()?)?;
+    let provider = &provider.for_turn()?;
+    saved.apply_results()?;
     let input = input::parse(&Value::Array(saved.original.input.clone()));
     if saved.reasoning.effort() != Some(Effort::Persistent)
-        || saved.original.configuration != configuration()
+        || saved.original.configuration != configuration(provider)
         || login(provider).await.ok() != Some(saved.original.login)
         || input.as_ref().ok().and_then(|i| content_hash(i).ok())
             != Some(saved.original.content_hash)
@@ -775,6 +813,19 @@ async fn recover(store: &Store, id: ThreadId, provider: &Provider, hooks: &Hooks
 // A cold import, a warm instance and an authenticated scheduler tick all use
 // the same claim protocol. Never create a new user turn just because time passed.
 pub(crate) async fn scan(store: &Store, provider: &Provider, hooks: &Hooks) -> Result<()> {
+    scan_principal(store, provider, hooks).await?;
+    if let Some(account) = &provider.account
+        && let Some(binding) = account
+            .secondary_binding(provider, Some(store), false)
+            .await?
+        && let Some(secondary) = binding.store.as_ref()
+    {
+        scan_principal(secondary, &binding.provider, hooks).await?;
+    }
+    Ok(())
+}
+
+async fn scan_principal(store: &Store, provider: &Provider, hooks: &Hooks) -> Result<()> {
     let reader = store.clone();
     let ids = tokio::task::spawn_blocking(move || Journal::threads(&reader)).await??;
     for id in ids {

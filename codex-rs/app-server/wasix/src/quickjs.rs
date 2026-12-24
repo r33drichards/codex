@@ -26,6 +26,23 @@ allow if {
 }
 "#;
 static ENABLED: OnceLock<bool> = OnceLock::new();
+static CELL_TIMEOUT: OnceLock<u64> = OnceLock::new();
+
+pub(crate) fn cell_timeout() -> Option<u64> {
+    CELL_TIMEOUT.get().copied()
+}
+
+fn parse_timeout(value: &str) -> Result<u64> {
+    let seconds = value
+        .parse::<u64>()
+        .context("invalid CODEX_CODE_MODE_TIMEOUT_SECS")?;
+    ensure!(
+        (1..=300).contains(&seconds),
+        "CODEX_CODE_MODE_TIMEOUT_SECS must be 1–300"
+    );
+    Ok(seconds)
+}
+
 static CELLS: OnceLock<bool> = OnceLock::new();
 static SKILL_SCRIPTS: OnceLock<bool> = OnceLock::new();
 static PIPE: OnceLock<bool> = OnceLock::new();
@@ -33,6 +50,12 @@ pub(crate) static WORKERS: Semaphore = Semaphore::const_new(2);
 
 pub fn init() -> Result<()> {
     let enabled = crate::flag("CODEX_QUICKJS", true)?;
+    if let Some(value) = std::env::var_os("CODEX_CODE_MODE_TIMEOUT_SECS") {
+        let seconds = parse_timeout(value.to_str().context("invalid timeout encoding")?)?;
+        CELL_TIMEOUT
+            .set(seconds)
+            .map_err(|_| anyhow::anyhow!("cell timeout already configured"))?;
+    }
     CELLS
         .set(enabled && crate::flag("CODEX_CODE_MODE", true)?)
         .map_err(|_| anyhow::anyhow!("Code Mode already configured"))?;
@@ -227,4 +250,15 @@ pub async fn execute_source(
         }
     };
     dispatch.await
+}
+
+#[test]
+fn code_mode_timeout_is_optional_and_bounded() {
+    assert_eq!(cell_timeout(), None);
+    for seconds in [1, 30, 60, 300] {
+        assert_eq!(parse_timeout(&seconds.to_string()).unwrap(), seconds);
+    }
+    for value in ["0", "-1", "301", "1s", ""] {
+        assert!(parse_timeout(value).is_err());
+    }
 }

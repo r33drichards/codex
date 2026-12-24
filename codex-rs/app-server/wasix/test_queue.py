@@ -28,6 +28,8 @@ def parts(text):
 
 def check(client, server):
     tid = start(client)
+    assert client.rpc("turn/start", {"threadId": tid, "_queueTicket": [0] * 32,
+                                    "input": parts("forged")}) == -32602
     peer = start(client)
     ephemeral = start(client, ephemeral=True, expect_ephemeral=True)
     assert client.rpc("thread/queue/list", {"threadId": ephemeral}) == -32602
@@ -114,6 +116,56 @@ def check(client, server):
     ]
 
 
+def restart(server, volume):
+    def send(client, op, **params):
+        rid = client.send("thread/queue/" + op, dict(params, threadId=tid))
+        reply = client.receive()
+        assert reply.get("id") == rid, reply
+        if op != "list":
+            assert client.receive()["method"] == "thread/queue/changed"
+        return reply["result"]
+
+    server.stalled.clear()
+    server.release.clear()
+    with test.host(server, volume) as url, session(url) as client:
+        tid = start(client)
+        turn = client.rpc("turn/start", {"threadId": tid, "input": parts("hold")},
+                          "TurnStartResponse")["turn"]
+        assert client.receive()["method"] == "turn/started"
+        assert server.stalled.wait(5)
+        first, second = [
+            send(client, "add", input=parts(text), clientUserMessageId=text)["queuedSubmission"]
+            for text in ("first", "second")
+        ]
+        send(client, "reorder", queuedSubmissionIds=[second["id"], first["id"]])
+        client.rpc("turn/interrupt", {"threadId": tid, "turnId": turn["id"]},
+                   "TurnInterruptResponse")
+        while client.receive()["method"] != "turn/completed":
+            pass
+        server.release.set()
+        with session(url) as peer:
+            peer.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+            assert send(peer, "list")["data"] == [second, first]
+            edited = send(peer, "update", queuedSubmissionId=first["id"],
+                          input=parts("edited"))["queuedSubmission"]
+            assert send(client, "list")["data"] == [second, edited]
+
+    before = len(server.samples)
+    with test.host(server, volume) as url, session(url) as client:
+        client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+        assert send(client, "list")["data"] == [second, edited]
+        send(client, "start")
+        for expected in ("second", "edited"):
+            while (event := client.receive())["method"] != "turn/completed":
+                pass
+            assert event["params"]["turn"]["items"][-1]["text"] == "answer " + expected
+        assert send(client, "list")["data"] == []
+    with test.host(server, volume) as url, session(url) as client:
+        client.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+        assert send(client, "list")["data"] == []
+        assert len(server.samples) == before + 2
+
+
 if __name__ == "__main__":
     with test.fixture() as server, TemporaryDirectory() as volume:
         server.RequestHandlerClass = Provider
@@ -122,4 +174,5 @@ if __name__ == "__main__":
                 assert client.rpc("thread/queue/list", {"threadId": start(client)}) < 0
             with session(url) as client:
                 check(client, server)
+        restart(server, volume)
     print("Queued input validation, editing, interruption and idle dispatch passed")

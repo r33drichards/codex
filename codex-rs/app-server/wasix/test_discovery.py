@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import test
-from test_resume import session
+from test_resume import session, start
 
 EFFORT = "model_reasoning_effort"
 
@@ -152,7 +152,62 @@ def plugin_settings(server, volume, root):
         assert read(client) == after
 
 
+class Gateway(test.Mock):
+    def do_POST(self):
+        if self.path not in ("/v1/responses", "/responses"):
+            return super().do_POST()
+        assert self.headers["Authorization"] == (
+            "Bearer alternate-test" if self.path == "/v1/responses" else "Bearer model-test"
+        )
+        self.server.samples.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.start()
+        response = {"id": "resp_1", "output": [test.message(self.path)]}
+        self.wfile.write(json.dumps(response).encode())
+
+
+def gateways(server, volume):
+    server.RequestHandlerClass = Gateway
+    url = f"http://127.0.0.1:{server.server_port}/v1"
+    route = {"baseUrl": url, "envKey": "ALT_KEY"}
+    env = {
+        "CODEX_CONFIG_WRITES": "1",
+        "CODEX_PROVIDER_GATEWAYS": json.dumps([route]),
+        "ALT_KEY": "alternate-test",
+    }
+    method = "modelProvider/config/write"
+
+    def patch(**fields):
+        return {"settings": {"type": "customGateway", "providerId": "openai", **fields}}
+
+    with test.host(server, volume) as ws, session(ws) as client:
+        assert client.rpc(method, patch(**route)) == -32602
+    with test.host(server, volume, extra_env=env) as ws, session(ws) as client:
+        tid = start(client)
+        client.turn(tid, "default", "/responses")
+        response = client.rpc(method, patch(**route), "ModelProviderConfigWriteResponse")
+        assert response["provider"]["canEdit"] and response["provider"]["baseUrl"] == url
+        assert "alternate-test" not in json.dumps(response)
+        renamed = client.rpc(method, patch(name="Team"), "ModelProviderConfigWriteResponse")
+        assert renamed["provider"]["settings"]["auth"]["envKey"] == "ALT_KEY"
+        for invalid in (
+            patch(envKey="OPENAI_API_KEY"), patch(baseUrl=url + "/unlisted"),
+            patch(envKey=None), patch(apiKey="invalid"), patch(providerId="other"),
+        ):
+            assert client.rpc(method, invalid) == -32602
+        client.turn(tid, "after edit", "/v1/responses")
+        assert "alternate-test" not in (Path(volume) / "codex-provider-v1.json").read_text()
+    with test.host(server, volume, extra_env=env) as ws, session(ws) as client:
+        listing = client.rpc("modelProvider/list", {}, "ModelProviderListResponse")
+        assert listing["data"] == [renamed["provider"]]
+        tid = start(client)
+        client.turn(tid, "after restart", "/v1/responses")
+        client.rpc(method, patch(baseUrl=None, envKey=None), "ModelProviderConfigWriteResponse")
+        client.turn(tid, "reset", "/responses")
+
+
 if __name__ == "__main__":
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        gateways(server, volume)
     env = {"CODEX_OPERATOR_INSTRUCTIONS": "private instructions"}
     with test.fixture() as server, TemporaryDirectory() as volume:
         with test.host(server, extra_env=env) as url, session(url) as client:

@@ -10,9 +10,15 @@ No JavaScript service, native V8 binary or gRPC host is required.
 | Output | One JSON report with console output | Ordered text, inline image and audio output, plus progress via `notify()` |
 | Allowed MCP tools | `mcp.listTools('host')` and `mcp.callTool` | `ALL_TOOLS` and `tools.<name>(args)` through the same MCP bridge |
 | Values between calls | None | Explicit JSON values in the thread store |
-| Guest execution limit | none | none; yield/observation timing only, like stock Code Mode |
+| Guest execution limit | none | none by default, optional per-cell deadline |
 
 ## Code Mode
+
+By default, cells run without an execution deadline. Set
+`CODEX_CODE_MODE_TIMEOUT_SECS` to 1–300 to limit each cell's total runtime
+in seconds, including time between observations. Invalid values prevent
+startup. Waiting again does not renew the deadline. The setting leaves
+observation timing, `run_js` and skill scripts unchanged.
 
 Parent turns use the native [session traits](../../code-mode-protocol/src/session.rs)
 through the [QuickJS adapter](src/code_mode/session.rs). Both paths use
@@ -74,8 +80,8 @@ ID. Background computation keeps running and finished output stays
 buffered until collected. Up to eight cells per thread can have pending
 observations. After 64 submissions without draining all pending cells,
 collect them with `wait` before starting another cell. This protects
-unread output from the runtime's history eviction. Cells have no execution
-deadline, like stock Code Mode.
+unread output from the runtime's history eviction. A configured cell
+deadline still applies.
 MCP calls use the launching turn's permissions and hooks.
 Complete them before that turn ends. Later notifications fall back to the
 cell's buffered output. Interrupting a turn discards its runtime, as does
@@ -167,7 +173,7 @@ Semantics are deliberately naive:
 - `recv(timeoutMs)` returns the next whole frame unchanged, in order, or
   `null` once the server has closed and queued frames are drained. It
   throws on timeout. Without a timeout it waits until the execution
-  deadline (none by default; only an explicit `timeoutMs`). `ws.closed`
+  deadline, if configured. `ws.closed`
   holds `{code, reason}` after a server close; code 1006 means the server
   task ended without a close frame.
 - The host does not parse JSON-RPC, assign IDs, initialize, retry, or
@@ -176,7 +182,7 @@ Semantics are deliberately naive:
 - A pipe multiplexes threads like a WebSocket. Match replies by ID and
   handle lifecycle notices or opt out during initialization. A `turn/start` on a pipe runs a
   real turn whose own guest code can open further pipes; the shared
-  two-worker QuickJS limit and each execution's deadline bound recursion.
+  two-worker QuickJS limit bounds recursion.
 - Each execution can hold four pipes. Pipes close when the execution ends.
   Abandoning a pipe mid-turn is a disconnect: that turn is not committed.
   Finish and close pipes before ending a cell.
@@ -185,18 +191,12 @@ Semantics are deliberately naive:
   A single server frame over 4 MiB closes the pipe with an error instead
   of being delivered.
 
-Two host limits shape how much a pipe can move per execution. Host tool
-results are capped at 1 MiB, so the host splits larger frames and the
-wrapper reassembles them; JS still sees whole frames. Discovery and host
-calls also share a budget of 16 operations per execution, and pipe
-operations count against it. One host receive drains every frame already
-queued, so bursts of notifications cost one operation, but a trickle of
-frames can still exhaust the budget. Raising that budget for pipe
-operations needs a change in mcp-js-runtime.
+Host tool results are capped at 1 MiB. The host splits larger frames and
+the wrapper reassembles them so JS sees whole frames. One host receive
+drains the frames already queued up to the result size limit.
 
-Pipe operations are host-local. They do not appear in `ALL_TOOLS`, do not
-emit `mcpToolCall` items, do not run tool hooks, and do not count toward
-the nested MCP tool-call budget. The frames themselves, including anything
+Pipe operations are host-local. They do not appear in `ALL_TOOLS`, emit
+`mcpToolCall` items or run tool hooks. The frames themselves, including anything
 the guest sends or receives, can still appear in the parent transcript
 through the script source and its output.
 
@@ -220,17 +220,16 @@ through the script source and its output.
   The catalog excludes `run_js` itself, other host functions and subagents.
   Choose narrow MCP allowlists. Allowed remote actions can have side effects.
 - Both paths share two worker slots per process. Each call allows 32 KiB
-  of source, a 16 MiB QuickJS heap and 256 KiB of output. The app waits up
-  until the script finishes; there is no execution deadline. A Code
-  Mode cell allows 4096 events. Output, notifications and private writes
+  of source, a 16 MiB QuickJS heap and 256 KiB of output. By default, the app
+  waits until the script finishes. A Code Mode cell allows 4096 events.
+  Output, notifications and private writes
   share this event and byte budget. Each explicit yield costs two events
   including its private boundary marker. A thread can store up to 1024 keys
   in 256 KiB of JSON. Each observation defaults to 10,000 tokens.
 - QuickJS accepts a catalog of up to 256 tools and 1 MiB in total.
-  Each tool result is limited to 1 MiB. Discovery and calls share a budget
-  of 16 operations. There is no per-step tool-call limit. A timeout or
-  invalid result can follow a successful
-  remote action. Check its state before retrying.
+  Each tool result is limited to 1 MiB. There is no per-step tool-call
+  limit. A timeout or invalid result can follow a successful remote
+  action. Check its state before retrying.
 - When quoted JSON and source together exceed the runtime's 256 KiB request
   limit, the adapter supplies the map through a local, read-only callback.
   This uses one catalog slot and a local call. It sends no state to any
@@ -238,7 +237,7 @@ through the script source and its output.
   cell can still read its state but cannot discover or call remote tools.
 - Interrupting the turn closes the dispatch channel. An already-started
   remote action may complete. A running guest can occupy its slot until
-  the interpreter deadline. The engine, TypeScript compiler and app share
+  it finishes or reaches a configured deadline. The engine, TypeScript compiler and app share
   a process. The JS heap limit does not cap total process memory.
   A fatal interpreter error can stop the app server.
 - This dependency is [AGPL-3.0-only](licenses/mcp-js-runtime-AGPL-3.0-only.txt).

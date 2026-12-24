@@ -33,6 +33,10 @@ impl Scans {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub fn start(
         &mut self,
         store: &Store,

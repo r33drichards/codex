@@ -570,6 +570,32 @@ def check_cross_turn_media(server, client, tid):
     assert direct["output"][-1] == {"type": "input_image", "image_url": PNG, "detail": "high"}
 
 
+def check_cell_timeout():
+    import time
+
+    for seconds in (1, 45):
+        with (
+            test.fixture() as server,
+            test.host(server, extra_env={"CODEX_CODE_MODE_TIMEOUT_SECS": str(seconds)}) as url,
+            session(url) as client,
+        ):
+            server.RequestHandlerClass = CodeModel
+            tid = start(client, expect_ephemeral=True)
+            delay = 31000 if seconds == 45 else 2000
+            source = f'await yield_control(); await new Promise(r => setTimeout(r, {delay})); text("finished")'
+            _, (pending,) = turn(server, client, tid, "launch", source)
+            assert pending[0].startswith(RUNNING), pending
+            definition = next(t for t in server.samples[0]["tools"] if t["name"] == "exec")
+            assert f"{seconds}-second execution limit" in definition["description"]
+            time.sleep(delay / 1000 + 0.5)
+            run_turn(server, client, tid, "collect", [{"cell_id": pending[0].removeprefix(RUNNING)}])
+            output = server.samples[-1]["input"][-1]["output"]
+            if seconds == 45:
+                assert "finished" in output, output
+            else:
+                assert "timed out" in output.lower(), output
+
+
 def check(server, volume):
     server.RequestHandlerClass = CodeModel
     with test.host(server, volume) as url, session(url) as client:
@@ -657,6 +683,7 @@ def check(server, volume):
 if __name__ == "__main__":
     with TemporaryDirectory() as volume, test.fixture() as server:
         check(server, volume)
+    check_cell_timeout()
     check_legacy_provider()
     check_late_notification()
     check_cancel_pending()

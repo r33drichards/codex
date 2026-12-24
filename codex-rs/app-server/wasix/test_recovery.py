@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import test
 import test_code_mode
+import test_elicitation
 from test_resume import session, start
 
 
@@ -46,7 +47,7 @@ class Model(test.Mock):
         if body["method"] == "tools/call":
             prompt = body["params"]["arguments"]["text"]
             self.server.effects.append(prompt)
-            if prompt == "uncertain":
+            if prompt in ("uncertain", "resolve"):
                 # Simulate a write that took effect but whose acknowledgement was lost.
                 self.server.in_flight.set()
                 self.server.killed.wait(30)
@@ -95,7 +96,11 @@ def crash(server, volume):
         with session(url) as client:
             blocked = begin(client, "uncertain")
             assert server.in_flight.wait(10), "MCP did not see the pending call"
-        # The uncertain MCP connection stays stalled while a separate thread advances.
+        server.in_flight.clear()
+        with session(url) as client:
+            resolved = begin(client, "resolve")
+            assert server.in_flight.wait(10), "MCP did not see the second pending call"
+        # The uncertain MCP connections stay stalled while a separate thread advances.
         with session(url) as client:
             pending = begin(client, "resume")
             assert server.checkpoint.wait(10), "No follow-up model request"
@@ -104,10 +109,10 @@ def crash(server, volume):
             with patch.object(subprocess.Popen, "terminate", subprocess.Popen.kill):
                 host.close()
             server.killed.set()
-    return cancelled, blocked, pending
+    return cancelled, blocked, resolved, pending
 
 
-def check_recovered(url, pending):
+def check_recovered(url, pending, prompt="resume"):
     tid, turn_id = pending
     deadline = time.monotonic() + 10
     while True:
@@ -122,7 +127,7 @@ def check_recovered(url, pending):
     (completed,) = turns
     assert completed["id"] == turn_id and completed["status"] == "completed"
     user, tool, message = completed["items"]
-    assert user["type"] == "userMessage" and user["content"][0]["text"] == "resume"
+    assert user["type"] == "userMessage" and user["content"][0]["text"] == prompt
     assert tool["type"] == "mcpToolCall" and tool["id"] == "echo"
     assert tool["tool"] == "echo" and tool["status"] == "completed"
     assert message["type"] == "agentMessage" and message["text"] == "recovered"
@@ -148,6 +153,28 @@ def check_blocked(url, blocked):
         assert recovery(client, tid) == {"recovery": None}
 
 
+def check_resolved(url, pending):
+    tid, turn_id = pending
+    with session(url) as client:
+        assert not resume(client, tid)
+        state = recovery(client, tid)["recovery"]
+        assert state["status"] == "blocked"
+        call = state["pendingCall"]
+        assert call["id"] == call["tool"] == "echo"
+        assert call["arguments"] == {"text": "resolve"}
+        params = dict(turnId=turn_id, callId="echo", status="completed", text="confirmed write")
+        request = {"threadId": tid, **params}
+        for patch in [
+            {"turnId": "stale"}, {"callId": "stale"}, {"text": ""},
+            {"status": "retry"}, {"extra": True},
+        ]:
+            assert client.rpc("thread/recovery/resolve", {**request, **patch}) == -32000
+        assert recovery(client, tid)["recovery"] == state
+        assert recovery(client, tid, "resolve", **params) == {}
+        assert client.rpc("thread/recovery/resolve", request) == -32000
+    check_recovered(url, pending, "resolve")
+
+
 def check(server, volume):
     server.RequestHandlerClass = Model
     server.effects = []
@@ -157,7 +184,7 @@ def check(server, volume):
     server.killed = Event()
     server.retried = Event()
     try:
-        cancelled, blocked, pending = crash(server, volume)
+        cancelled, blocked, resolved, pending = crash(server, volume)
     finally:
         server.killed.set()
     # Explicitly selecting the same defaults must preserve the checkpoint.
@@ -171,12 +198,14 @@ def check(server, volume):
         assert server.retried.wait(45), "Missing automatic recovery after lease expiry"
         check_recovered(peer, pending)
         check_blocked(url, blocked)
+        check_resolved(url, resolved)
         with session(url) as client:
             assert not resume(client, cancelled)
             assert recovery(client, cancelled) == {"recovery": None}
-    assert server.effects == ["uncertain", "resume"]
-    assert server.prompts == ["interrupt", "uncertain", "resume", "resume", "resume"]
-    before, after = server.samples[-2:]
+    assert server.effects == ["uncertain", "resolve", "resume"]
+    assert server.prompts == ["interrupt", "uncertain", "resolve", "resume", "resume", "resume", "resolve"]
+    before, after, resolution = server.samples[-3:]
+    assert "Operator-confirmed completed: confirmed write" in json.dumps(resolution["input"][-1]["output"])
     assert before["input"] == after["input"]
     assert after["input"][-1]["call_id"] == "echo"
     assert after["reasoning"]["effort"] == "disabled"
@@ -234,7 +263,61 @@ def check_disconnected_cell(server, volume):
             assert replies == [(test_code_mode.COMPLETE, "42")]
 
 
+def check_lost_ack_timeout(server, volume):
+    class SlowTool(test.Mock):
+        def respond(self, step):
+            output = test.call("echo", "write") if step == 1 else test.message("unexpected retry")
+            if step == 1:
+                output["arguments"] = json.dumps({"text": "write", "timeout_ms": 500})
+            self.start()
+            self.wfile.write(json.dumps({"id": f"resp_{step}", "output": [output]}).encode())
+
+        def mcp(self, body):
+            if body["method"] != "tools/call":
+                return super().mcp(body)
+            server.effects.append(body["params"]["arguments"])
+            server.release.wait(10)
+
+    server.RequestHandlerClass = SlowTool
+    server.effects = []
+    with test.host(server, volume) as url, session(url) as client:
+        tid = start(client, reasoningEffort="persistent")
+        try:
+            failed = client.turn(tid, "lost acknowledgement")
+        finally:
+            server.release.set()
+        assert "MCP outcome unknown" in failed["error"]["message"]
+        state = recovery(client, tid)["recovery"]
+        assert state["status"] == "blocked" and state["pendingCall"]["id"] == "echo"
+        assert server.effects == [{"text": "write"}]
+        assert len(server.samples) == 1
+
+
+class ApprovalModel(test.Mock):
+    def respond(self, step):
+        output = test.call("echo", "decline") if step == 1 else test.message("all done")
+        self.start()
+        self.wfile.write(json.dumps({"id": f"resp_{step}", "output": [output]}).encode())
+
+
+def check_denied(server, volume):
+    server.RequestHandlerClass = ApprovalModel
+    with (
+        test.host(server, volume, extra_env={"CODEX_MCP_APPROVALS": "1"}) as url,
+        session(url) as client,
+    ):
+        tid, turn = begin(client, "decline")
+        test_elicitation.exchange(client, tid, {"text": "decline"}, "decline", turn=turn)
+        assert recovery(client, tid) == {"recovery": None}
+        assert "No request sent" in json.dumps(server.samples[-1]["input"][-1]["output"])
+        assert all(item["method"] != "tools/call" for item in server.mcp_requests)
+
+
 if __name__ == "__main__":
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        check_denied(server, volume)
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        check_lost_ack_timeout(server, volume)
     with test.fixture() as server, TemporaryDirectory() as volume:
         check(server, volume)
     with test.fixture() as server, TemporaryDirectory() as volume:

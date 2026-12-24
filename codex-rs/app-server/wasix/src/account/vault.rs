@@ -1,4 +1,4 @@
-//! One account per private server. Hold the guard across refresh, including
+//! One encrypted vault per private server. Hold the guard across refresh, including
 //! publication of the rotated token. Never cache a volume record between locks.
 use super::State;
 use crate::storage::{directory, read_record};

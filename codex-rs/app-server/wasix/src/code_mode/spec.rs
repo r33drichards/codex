@@ -32,7 +32,7 @@ const EXEC_DESCRIPTION: &str = r#"Run raw JavaScript or TypeScript in a fresh Qu
 - setTimeout and clearTimeout are available. Await asynchronous work before the script ends.
 - Use await yield_control() to return accumulated output while execution continues. If exec yields a cell ID, use wait to collect new output or terminate it, even in a later turn on this open thread. Finish MCP calls during the launching turn.
 - You can adjust the default observation limits on the first line with // @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}
-- Each cell has a 32 KiB source limit and no execution or yield time limit."#;
+- Each cell has a 32 KiB source limit."#;
 
 pub(super) fn definitions() -> [Value; 2] {
     let pipe = if crate::quickjs::pipe_enabled() {
@@ -40,7 +40,13 @@ pub(super) fn definitions() -> [Value; 2] {
     } else {
         ""
     };
-    let exec_description = format!("{EXEC_DESCRIPTION}{pipe}");
+    let limit = match crate::quickjs::cell_timeout() {
+        Some(seconds) => {
+            format!("The {seconds}-second execution limit includes time between waits.")
+        }
+        None => "There is no execution time limit.".to_string(),
+    };
+    let exec_description = format!("{EXEC_DESCRIPTION} {limit}{pipe}");
     let wait_description = format!(
         "Waits on a yielded `{PUBLIC_TOOL_NAME}` cell and returns new output or completion.\n{}",
         build_wait_tool_description().trim()

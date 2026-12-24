@@ -6,7 +6,7 @@ perform a model call.
 
 - `modelProvider/list` returns the fixed provider ID `openai`, also used by
   thread responses. A deployment with `RESPONSES_URL` reports a custom gateway
-  with externally configured authentication. The endpoint URL stays private.
+  with externally configured authentication. The deployment URL stays private. See [gateway edits](#editing-the-responses-gateway) for optional overrides.
   `modelProvider/capabilities/read` reports no built-in web search or image
   generation. Separately configured MCP tools can provide those capabilities.
 - `model/list` filters the [native catalog](../../models-manager/models.json)
@@ -69,7 +69,37 @@ Plugin settings use the separate extension registry. See [remote MCP](MULTI_MCP.
 for reloading connections after changing plugins.
 
 The deployment controls the available-model allowlist, provider selection,
-credentials and connection policy. Arbitrary config keys and provider edits
-are unavailable. Per-thread model/effort selection within the allowlist is
+credentials and connection policy. Arbitrary config keys are unavailable. Per-thread model/effort selection within the allowlist is
 covered under [thread settings](PERSISTENT.md#select-a-model-per-thread),
 including the WASIX `reasoningEffort` alias and `null`-reset extensions.
+
+## Editing the Responses gateway
+
+A private API-key deployment can allow direct WebSocket clients to edit
+its single provider (`openai`). Enable `CODEX_CONFIG_WRITES=1`, set
+`CODEX_STATE_DIR`, and set `CODEX_PROVIDER_GATEWAYS` to a JSON array of
+1–32 allowed base URL and environment variable pairs. For example, use
+`[{"baseUrl":"https://models.example.org/v1","envKey":"TEAM_API_KEY"}]`.
+Set the credential itself in the named deployment variable. Never put a
+secret in the URL. Clients can see the selected base URL and key name.
+
+Call `modelProvider/config/write` with the following parameters.
+
+```json
+{"settings":{"type":"customGateway","providerId":"openai","name":"Team","baseUrl":"https://models.example.org/v1","envKey":"TEAM_API_KEY"}}
+```
+
+The server appends `/responses`. It requires HTTPS except for loopback,
+rejects embedded credentials, queries and fragments, and checks the exact
+URL and key name together. Omitted fields retain their values. Set both
+`baseUrl` and `envKey` to null to restore the original deployment endpoint
+and key. The original endpoint remains private. `modelProvider/list`
+returns the current selection. Failed edits leave it unchanged.
+
+The server stores the selection in `codex-provider-v1.json` without key
+values and revalidates it on restart. Reset the route before removing its
+allowlist entry. Edits affect subsequent turns across all threads, including
+scheduled turns. Running turns keep their route. Changing the route blocks
+recovery of a pending Persistent turn and may require canceling it. Drain pending work before changing routes.
+The server does not support creating additional providers, Bedrock, GCP
+or edits to the ChatGPT backend.

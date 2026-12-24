@@ -1,6 +1,7 @@
 //! Managed device login for a private, single-owner WASIX instance.
 mod lite;
 mod routing;
+mod saved;
 mod session;
 mod transport;
 mod vault;
@@ -24,14 +25,24 @@ const LOOPBACK_ONLY: bool = matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"loop
 struct State {
     // Retained on logout so a new owner cannot inherit another account's schedules.
     owner: Option<[u8; 32]>,
+    // The primary always owns legacy storage, schedules and webhooks.
     active: Option<Login>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other: Option<Login>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    selected_other: bool,
     pending: Option<Uuid>,
 }
 
+#[derive(Clone)]
 pub struct Account {
     http: Client,
-    transport: Transport,
-    vault: Vault,
+    transport: Arc<Transport>,
+    vault: Arc<Vault>,
+    pub(crate) switching: bool,
+    // A connection's provider and store are bound to one principal. Background
+    // requests and existing connections never silently change providers.
+    secondary: Option<[u8; 32]>,
 }
 
 fn encryption_key(raw: &str) -> Result<[u8; 32]> {
@@ -119,27 +130,51 @@ impl Account {
             .user_agent(concat!("codex_cli_rs/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Some(Self {
-            transport: Transport::new(http.clone())?,
+            transport: Arc::new(Transport::new(http.clone())?),
             http,
-            vault: Vault::new(root, key)?,
+            vault: Arc::new(Vault::new(root, key)?),
+            switching: crate::flag("CODEX_CHATGPT_SAVED_ACCOUNTS", false)?,
+            secondary: None,
         }))
     }
 
-    async fn start(&self) -> Result<(Uuid, Challenge)> {
-        ensure!(
-            self.vault.lock().await?.state.active.is_none(),
-            "already signed in"
-        );
+    async fn start(&self, adding: bool) -> Result<(Uuid, Challenge)> {
+        let check = |state: &State| -> Result<()> {
+            if adding {
+                ensure!(
+                    self.switching
+                        && self.secondary.is_none()
+                        && state.active.is_some()
+                        && state.other.is_none(),
+                    "cannot add account"
+                );
+            } else {
+                ensure!(
+                    self.secondary.is_none() && state.active.is_none(),
+                    "already signed in"
+                );
+            }
+            Ok(())
+        };
+        let initiator = {
+            let guard = self.vault.lock().await?;
+            check(&guard.state)?;
+            guard.state.active.as_ref().map(|l| l.generation)
+        };
         let challenge = self.transport.start().await?;
         let mut guard = self.vault.lock().await?;
-        ensure!(guard.state.active.is_none(), "already signed in");
+        check(&guard.state)?;
+        ensure!(
+            initiator == guard.state.active.as_ref().map(|l| l.generation),
+            "login changed"
+        );
         let id = Uuid::new_v4();
         guard.state.pending = Some(id);
         guard.save()?;
         Ok((id, challenge))
     }
 
-    async fn complete(&self, id: Uuid, challenge: Challenge) -> Result<Value> {
+    async fn complete(&self, id: Uuid, challenge: Challenge, adding: bool) -> Result<Value> {
         // No lock during the user's approval window. A later login, cancellation
         // or logout on any replica invalidates this attempt before publication.
         let result = self
@@ -166,7 +201,11 @@ impl Account {
         ensure!(guard.state.pending == Some(id), "login superseded");
         guard.state.pending = None;
         let login = result.and_then(|login| {
-            guard.state.install(login).context("account install")
+            if adding {
+                guard.state.add(login).context("account install")
+            } else {
+                guard.state.install(login).context("account install")
+            }
         });
         guard.save().context("account storage")?;
         login?;
@@ -187,11 +226,12 @@ impl Account {
         let previous = {
             let mut guard = self.vault.lock().await?;
             guard.state.pending = None;
-            let previous = guard.state.active.take();
+            guard.state.selected_other = false;
+            let previous = [guard.state.active.take(), guard.state.other.take()];
             guard.save()?;
             previous
         };
-        if let Some(login) = previous {
+        for login in previous.into_iter().flatten() {
             self.transport.revoke(&login.refresh_token).await;
         }
         Ok(())
@@ -314,23 +354,49 @@ impl LoginFlow {
                 };
                 messages.push(reply(account.read(refresh).await?));
             }
-            "account/login/start" => {
-                if params["type"] != "chatgptDeviceCode" {
+            "accountSession/list" => {
+                if !params.is_object()
+                    || !matches!(
+                        params.get("refreshWorkspaceMetadata"),
+                        None | Some(Value::Bool(false))
+                    )
+                {
+                    return Ok(vec![error(
+                        id,
+                        -32602,
+                        "Workspace discovery is unavailable",
+                    )]);
+                }
+                messages.push(reply(account.sessions().await?));
+            }
+            "account/login/start" | "accountSession/add" => {
+                let adding = method == "accountSession/add";
+                if adding
+                    && !matches!(params, Value::Object(p) if p.is_empty() || params == &json!({"switchToAddedAccount":false}))
+                {
+                    return Ok(vec![error(id, -32602, "Add without switching first")]);
+                }
+                if !adding && params["type"] != "chatgptDeviceCode" {
                     return Ok(vec![error(
                         id,
                         -32602,
                         "Only chatgptDeviceCode login is supported",
                     )]);
                 }
-                let (login_id, challenge) = account.start().await?;
-                messages.push(reply(json!({"type":"chatgptDeviceCode","loginId":login_id,
-                    "verificationUrl":challenge.verification_url,"userCode":challenge.user_code})));
+                let (login_id, challenge) = account.start(adding).await?;
+                let mut data = json!({"type":"chatgptDeviceCode","loginId":login_id,
+                    "verificationUrl":challenge.verification_url,"userCode":challenge.user_code});
+                if adding {
+                    data["authUrl"] = json!(challenge.verification_url);
+                }
+                messages.push(reply(data));
                 self.stop(&mut messages);
                 let account = Arc::clone(account);
                 self.attempt = Some((
                     login_id,
                     Box::pin(async move {
-                        match account.complete(login_id, challenge).await {
+                        match account.complete(login_id, challenge, adding).await {
+                            Ok(_) if adding => vec![completed(login_id, true)],
                             Ok(update) => vec![completed(login_id, true), update],
                             Err(error) => vec![completed_with(
                                 login_id,

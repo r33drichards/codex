@@ -97,6 +97,30 @@ impl RemoteTools for Tools<'_> {
             .prepare(prompt, progress, snapshot, self.agents.submission_count())
     }
 
+    fn prepare_mcp_batch(
+        &mut self,
+        output: &[codex_protocol::models::ResponseItem],
+        public: Vec<Value>,
+    ) {
+        self.run.prepare_mcp_batch(output, public);
+    }
+
+    fn before_tool_item(&mut self, item: &Value) -> Result<()> {
+        self.run.before_tool_item(item)
+    }
+
+    fn mcp_outcome_unknown(&self, error: &anyhow::Error) -> bool {
+        error.is::<crate::mcp::UnconfirmedCall>() && self.run.uncertain_mcp()
+    }
+
+    fn record_mcp_result(
+        &mut self,
+        id: &str,
+        result: Option<&codex_protocol::mcp::CallToolResult>,
+    ) -> Result<()> {
+        self.run.record_mcp_result(id, result)
+    }
+
     fn before_tools(&mut self) -> Result<()> {
         self.run.before_effects()
     }
@@ -167,8 +191,12 @@ impl RemoteTools for Tools<'_> {
         name: &str,
         args: Value,
         nested: &mut NestedTools,
+        fork: Option<Vec<codex_protocol::models::ResponseItem>>,
     ) -> Result<Value> {
         self.run.record_dispatch(name)?;
+        if self.agents.handles(name) {
+            return self.agents.call(name, args, fork).await;
+        }
         if CodeMode::handles(name) && quickjs::cells_enabled() {
             return self
                 .code_mode
@@ -191,7 +219,7 @@ impl RemoteTools for Tools<'_> {
 
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
         if self.agents.handles(name) {
-            self.agents.call(name, args).await
+            self.agents.call(name, args, None).await
         } else if extensions::enabled() && name == extensions::TOOL {
             let result = extensions::call(args)?;
             ensure!(
@@ -201,7 +229,14 @@ impl RemoteTools for Tools<'_> {
             Ok(result["content"][0]["text"].clone())
         } else {
             self.run.record_dispatch(name)?;
-            RemoteTools::call(&mut self.remote, name, args).await
+            match RemoteTools::call(&mut self.remote, name, args).await {
+                Err(error) if self.run.durable() && error.is::<crate::mcp::ApprovalMissing>() => {
+                    Ok(json!({"isError":true, "content":[{
+                        "type":"text","text":"MCP call not approved. No request sent."
+                    }]}))
+                }
+                result => result,
+            }
         }
     }
 }

@@ -1,11 +1,19 @@
 //! v2 history reads project only the committed display transcript. Cursors bind
 //! to stable turn IDs and offsets, so new appends don't shift previous pages.
-use crate::management::{metadata, read_state, records, search};
-use crate::storage::{Snapshot, Store};
+use crate::management::catalog::Catalog;
+use crate::management::metadata;
+use crate::management::read_state;
+use crate::management::records;
+use crate::management::search;
+use crate::storage::Snapshot;
+use crate::storage::Store;
 use crate::thread::Thread;
-use anyhow::{Context, Result, ensure};
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
 use codex_protocol::ThreadId;
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 
 pub fn is_read(method: &str) -> bool {
     matches!(
@@ -45,9 +53,14 @@ pub async fn request(
     active: Option<&mut Thread>,
     method: &str,
     p: &Value,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let id = ThreadId::from_string(p["threadId"].as_str().context("missing thread ID")?)?;
     ensure!(id.to_string() == p["threadId"], "invalid thread ID");
+    let project = if method == "thread/metadata/update" && !p["projectId"].is_null() {
+        Some(Catalog::load(storage.context("no project storage")?)?.project_id(&p["projectId"])?)
+    } else {
+        None
+    };
     let active = active.filter(|t| t.core.id == id);
     if let Some(t) = active.as_deref().filter(|t| !t.is_durable()) {
         let mut s = t.transcript.lock().unwrap_or_else(|e| e.into_inner());
@@ -55,16 +68,17 @@ pub async fn request(
         s.model = Some(t.effective_model().to_owned());
         s.created_at = Some(t.opened_at);
         if is_read(method) {
-            return read(id, &s, method, p, true);
+            return Ok((read(id, &s, method, p, true)?, false));
         }
-        return update(id, &mut s, method, p, true);
+        let changed = project.as_ref().is_some_and(|v| v != &s.info.project_id);
+        return Ok((update(id, &mut s, method, p, true, project)?, changed));
     }
     let store = storage.context("durability required")?.clone();
     let revision = active.as_deref().map(Thread::revision);
     let method = method.to_owned();
     let p = p.clone();
-    let (reply, changed) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut s = store.load(id)?;
+    let (reply, changed, project_changed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut s = Catalog::snapshot(&store, id)?;
         if matches!(
             method.as_str(),
             "thread/name/set" | "thread/metadata/update"
@@ -79,22 +93,23 @@ pub async fn request(
                     .is_none(),
                 "pending turn"
             );
-            let reply = update(id, &mut s, &method, &p, false)?;
+            let changed = project.as_ref().is_some_and(|v| v != &s.info.project_id);
+            let reply = update(id, &mut s, &method, &p, false, project)?;
             store.save_info(id, s.revision, &s.retained, &s.info)?;
-            return Ok((reply, Some(s.revision + 1)));
+            return Ok((reply, Some(s.revision + 1), changed));
         }
         let mut reply = read(id, &s, &method, &p, false)?;
         if method == "thread/read" && revision.is_none() {
             reply["thread"]["status"] = json!({"type":"notLoaded"});
         }
-        Ok((reply, None))
+        Ok((reply, None, false))
     })
     .await??;
     if let (Some(t), Some(revision)) = (active, changed) {
         // Metadata changes leave the in-memory model history and child handles intact.
         t.revision = revision;
     }
-    Ok(reply)
+    Ok((reply, project_changed))
 }
 
 fn update(
@@ -103,15 +118,16 @@ fn update(
     method: &str,
     p: &Value,
     ephemeral: bool,
+    project: Option<Option<String>>,
 ) -> Result<Value> {
     let mut info = s.info.clone();
     match method {
         "thread/name/set" => info.name = Some(text(&p["name"])?.to_owned()),
         "thread/metadata/update" => {
-            ensure!(
-                p["projectId"].is_null() || p["projectId"] == "",
-                "unknown project"
-            );
+            if let Some(assignment) = project {
+                info.project_id = assignment;
+                info.project_revision = s.revision + 1;
+            }
             if !p["daybreakEnabled"].is_null() {
                 info.daybreak_enabled =
                     Some(p["daybreakEnabled"].as_bool().context("invalid choice")?);
@@ -120,7 +136,7 @@ fn update(
                 update_git(&mut info.git_info, p)?;
             } else {
                 ensure!(
-                    p["projectId"] == "" || !p["daybreakEnabled"].is_null(),
+                    !p["projectId"].is_null() || !p["daybreakEnabled"].is_null(),
                     "empty metadata"
                 );
             }
@@ -510,7 +526,9 @@ fn page(id: ThreadId, s: &Snapshot, method: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::tests::{completed, messages, with_store};
+    use crate::storage::tests::completed;
+    use crate::storage::tests::messages;
+    use crate::storage::tests::with_store;
 
     #[test]
     fn turns_are_paged_by_stable_anchors_in_both_directions() -> Result<()> {

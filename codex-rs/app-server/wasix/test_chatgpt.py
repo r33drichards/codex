@@ -16,6 +16,7 @@ from uuid import UUID
 
 import chatgpt_login
 import test
+from test_events import session as experimental_session
 from test_heartbeat import TOKEN, heartbeat, tick
 from test_resume import session, start
 from websockets.sync.client import connect
@@ -36,13 +37,13 @@ def encode(value):
 JWT_HEADER = encode({"typ": "JWT", "alg": "RS256"})
 
 
-def tokens(version):
+def tokens(version, account=ACCOUNT):
     claims = {
-        "email": EMAIL,
+        "email": EMAIL if account == ACCOUNT else "second@example.invalid",
         "exp": int(time.time()) + 3600,
         "https://api.openai.com/auth": {
-            "chatgpt_account_id": ACCOUNT,
-            "chatgpt_user_id": "fixture-user",
+            "chatgpt_account_id": account,
+            "chatgpt_user_id": "fixture-user" if account == ACCOUNT else "second-user",
             "chatgpt_plan_type": "plus",
         },
     }
@@ -79,14 +80,15 @@ class ChatGPT(test.Mock):
     def do_GET(self):
         assert self.path == "/backend-api/wham/accounts/check"
         assert self.headers["Authorization"] == "Bearer " + self.server.tokens["access_token"]
-        assert self.headers["ChatGPT-Account-ID"] == ACCOUNT
+        account = getattr(self.server, "expected", ACCOUNT)
+        assert self.headers["ChatGPT-Account-ID"] == account
         assert "X-OpenAI-Account-Routing-Override" not in self.headers
         self.server.discoveries.append(len(self.server.grants))
         return self.reply(
             200,
             accounts=[
                 {
-                    "id": ACCOUNT,
+                    "id": account,
                     "account_routing_override": "us_cr",
                     "workspace_backend_origin": "NO_CONSTRAINT",
                 }
@@ -391,6 +393,113 @@ def check(server, volume, trace):
         assert server.grants == ["authorization_code"]
 
 
+class Saved(ChatGPT):
+    def do_POST(self):
+        if self.path not in ("/oauth/token", "/oauth/revoke", "/backend-api/codex/responses"):
+            return super().do_POST()
+        server = self.server
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/oauth/token":
+            if self.headers.get_content_type() == "application/x-www-form-urlencoded":
+                assert dict(parse_qsl(raw.decode()))["code"] == CODE
+            else:
+                assert json.loads(raw)["refresh_token"] == server.tokens["refresh_token"]
+            server.grants.append(server.expected)
+            server.tokens = tokens(len(server.grants), server.expected)
+            server.logins[server.expected] = server.tokens
+            return self.reply(200, **server.tokens)
+        if self.path == "/oauth/revoke":
+            server.revocations.append(json.loads(raw)["token"])
+            return self.reply(200)
+        assert self.headers["Authorization"] == "Bearer " + server.tokens["access_token"]
+        assert self.headers["ChatGPT-Account-ID"] == server.expected
+        check_private(raw)
+        self.start(stream=True)
+        item = dict(test.message(server.expected), id="item_0")
+        self.event("response.output_item.done", output_index=0, item=item)
+        self.event("response.completed", response={"id": "resp_0", "status": "completed"})
+
+
+def check_saved(server, volume):
+    server.RequestHandlerClass = Saved
+    server.grants, server.logins, server.revocations = [], {}, []
+    server.expected = ACCOUNT
+    server.approved.set()
+    opts = {"chatgpt_key": AUTH_KEY, "extra_env": {"CODEX_CHATGPT_SAVED_ACCOUNTS": "1"}}
+
+    def request(client, method, params):
+        rid = client.send(method, params)
+        reply = client.receive()
+        assert reply.get("id") == rid and "result" in reply
+        if method != "accountSession/add":
+            check_private(reply)
+        return reply["result"]
+
+    def completed(client, result, success=True):
+        notification(
+            client, "account/login/completed", "AccountLoginCompletedNotification",
+            loginId=result["loginId"], success=success,
+        )
+
+    def changed(client):
+        notification(client, "account/updated", "AccountUpdatedNotification", authMode="chatgpt")
+
+    with test.host(server, volume, **opts) as url, experimental_session(url) as client:
+        with session(url) as peer:
+            assert peer.rpc("accountSession/list", {}) == -32601
+        assert client.rpc("accountSession/add", {}) == -32000
+        completed(client, client.rpc("account/login/start", DEVICE, "LoginAccountResponse"))
+        changed(client)
+        primary = server.tokens
+        assert client.rpc("accountSession/add", {"switchToAddedAccount": True}) == -32602
+        completed(client, request(client, "accountSession/add", {}), success=False)
+        server.logins[ACCOUNT] = primary
+        server.expected = "second-workspace"
+        added = request(client, "accountSession/add", {})
+        assert added["userCode"] == server.device["user_code"]
+        completed(client, added)
+        listing = request(client, "accountSession/list", {})
+        first, second = listing["sessions"]
+        assert listing["activeSessionId"] == first["sessionId"]
+        assert client.rpc("accountSession/add", {}) == -32000
+        second_params = {"sessionId": second["sessionId"], "accountId": "second-workspace"}
+        first_params = {"sessionId": first["sessionId"], "accountId": ACCOUNT}
+        assert client.rpc("accountSession/switch", dict(second_params, accountId=ACCOUNT)) == -32000
+        with experimental_session(url) as peer:
+            first_thread = start(peer)
+            assert peer.rpc("accountSession/switch", second_params) == -32000
+            switched = request(client, "accountSession/switch", second_params)
+            assert switched["activeSessionId"] == second["sessionId"]
+            changed(client)
+            assert client.rpc("thread/resume", {"threadId": first_thread}) < 0
+            secondary_thread = start(client)
+            client.turn(secondary_thread, "Which account?", server.expected)
+            # A peer with the original thread keeps its original billing and storage.
+            server.expected, server.tokens = ACCOUNT, primary
+            peer.turn(first_thread, "Which account?", ACCOUNT)
+
+    for path in Path(volume).rglob("*"):
+        if path.is_file():
+            check_private(path.read_bytes())
+    server.expected = "second-workspace"
+    server.tokens = server.logins[server.expected]
+    with test.host(server, volume, **opts) as url, experimental_session(url) as client:
+        user = client.rpc("account/read", {"refreshToken": True}, "GetAccountResponse")
+        assert user["userId"] == "second-user"
+        with experimental_session(url) as peer:
+            peer.rpc("thread/resume", {"threadId": secondary_thread}, "ThreadResumeResponse")
+            peer.turn(secondary_thread, "Still selected?", server.expected)
+        server.expected, server.tokens = ACCOUNT, primary
+        request(client, "accountSession/switch", first_params)
+        changed(client)
+        client.rpc("thread/resume", {"threadId": first_thread}, "ThreadResumeResponse")
+        client.turn(first_thread, "Switched back?", ACCOUNT)
+        request(client, "account/logout", {})
+        notification(client, "account/updated", "AccountUpdatedNotification", authMode=None)
+        assert request(client, "accountSession/list", {})["sessions"] == []
+        assert set(server.revocations) == {grant["refresh_token"] for grant in server.logins.values()}
+
+
 def check_release():
     # Run the exact artifact destined for Edge. No network or credentials needed.
     env = {
@@ -436,7 +545,9 @@ def main():
         return check_release()
     with TemporaryDirectory() as volume, test.fixture() as server, TemporaryFile() as trace:
         check(server, volume, trace)
-    print("Wasmer ChatGPT device login, refresh, restart, heartbeat and logout checks passed")
+        with TemporaryDirectory() as saved_volume:
+            check_saved(server, saved_volume)
+    print("ChatGPT device login, refresh, restart, heartbeat, account switching and logout checks passed")
 
 
 if __name__ == "__main__":

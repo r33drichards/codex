@@ -290,10 +290,8 @@ impl Scheduler {
             self.hooks.clone(),
         )
         .await?;
-        let model = self
-            .provider
-            .client_for(thread.effective_model())
-            .await?;
+        let provider = self.provider.for_turn()?;
+        let model = provider.client_for(thread.effective_model()).await?;
         let result = match thread.check_writable() {
             Ok(()) => {
                 turn::heartbeat(
@@ -302,7 +300,7 @@ impl Scheduler {
                     &mut remote,
                     turn_id,
                     envelope,
-                    &self.provider,
+                    &provider,
                 )
                 .await
             }

@@ -74,6 +74,9 @@ jobs:
           python test_agents.py
           python test_workflows.py
           python test_multiplex.py
+          python protocol_inventory.py --check
+          python test_compatibility.py wasix
+          python test_organization.py
           python test_sessions.py
           python test_queue.py
           python test_history.py

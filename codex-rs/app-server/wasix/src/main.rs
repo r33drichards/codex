@@ -253,8 +253,22 @@ async fn serve_requests(
             streams.automatic(m);
         }
     }
-    let heartbeat_store = storage.filter(|_| env::var_os("CODEX_HEARTBEAT_TOKEN").is_some());
+    let (base_provider, base_store) = (provider, storage);
+    let mut binding = match (&ws, &provider.account) {
+        (Conn::Ws(_), Some(account)) if account.switching => {
+            account.secondary_binding(provider, storage, true).await?
+        }
+        _ => None,
+    };
     loop {
+        let (provider, storage) = match &binding {
+            Some(bound) => (&bound.provider, bound.store.as_ref()),
+            None => (base_provider, base_store),
+        };
+        let heartbeat_store = storage.filter(|_| {
+            env::var_os("CODEX_HEARTBEAT_TOKEN").is_some()
+                && provider.account.as_ref().is_none_or(|a| a.primary())
+        });
         // An unsubscribe received during a turn first interrupts that turn.
         if let Conn::Thread { unsubscribe, .. } = &mut ws
             && let Some(id) = unsubscribe.take()
@@ -337,6 +351,7 @@ async fn serve_requests(
                     // model after picking up any pending settings.
                     active.refresh_pending_settings();
                     let selected = active.effective_model().to_owned();
+                    let provider = &provider.for_turn()?;
                     if let Ok(model) = provider.client_for(&selected).await {
                         turn::run(&mut ws, active, &model, m, provider, turn::Trigger::Event(item), &broker).await?;
                     }
@@ -354,7 +369,11 @@ async fn serve_requests(
             continue;
         }
         let Some(id) = req.get("id") else { continue };
-        // A null ID is reserved for automatic queue admission inside the hub.
+        // Only the hub can attach a queue ticket or use a null ID.
+        if worker.is_none() && req["params"].get("_queueTicket").is_some() {
+            send(&mut ws, error(id, -32602, "Reserved queue field")).await?;
+            continue;
+        }
         if worker.is_none() && !id.is_i64() && !id.is_string() {
             send(&mut ws, error(&V::Null, -32600, "Invalid request ID")).await?;
             continue;
@@ -362,6 +381,7 @@ async fn serve_requests(
         let params = &req["params"];
         let method = req["method"].as_str().unwrap_or("");
         if text.len() > 256 * 1024
+            && params.get("_queueTicket").is_none()
             && !(method == "turn/start"
                 && params["input"].as_array().is_some_and(|items| {
                     items
@@ -460,6 +480,64 @@ async fn serve_requests(
             }
             continue;
         }
+        if !experimental
+            && (method.starts_with("project/")
+                || (matches!(
+                    method,
+                    "thread/start" | "thread/metadata/update" | "thread/list"
+                ) && !params["projectId"].is_null())
+                || (method == "thread/fork" && params["attachToSource"] == true)
+                || (method == "thread/delete" && !params["savedSideChatIds"].is_null()))
+        {
+            send(&mut ws, error(id, -32602, "Experimental API required")).await?;
+            continue;
+        }
+        if management::catalog::handles(method) {
+            let Some(store) = storage.cloned() else {
+                send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
+                continue;
+            };
+            let op = method.to_owned();
+            let p = params.clone();
+            match tokio::task::spawn_blocking(move || management::catalog::request(&store, &op, &p))
+                .await?
+            {
+                Ok((reply, notices)) => {
+                    send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    for msg in notices {
+                        hub.notice(&mut ws, msg).await?;
+                    }
+                }
+                Err(_) => {
+                    send(
+                        &mut ws,
+                        error(
+                            id,
+                            -32602,
+                            "Invalid project or section request or stale revision",
+                        ),
+                    )
+                    .await?
+                }
+            }
+            continue;
+        }
+        if method == "thread/delete"
+            && params["savedSideChatIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|child| hub.contains(child)))
+        {
+            send(
+                &mut ws,
+                error(
+                    id,
+                    -32602,
+                    "Unsubscribe saved side chats before deleting them",
+                ),
+            )
+            .await?;
+            continue;
+        }
         if method == "thread/search" || experimental && method == "thread/search/stream" {
             let Some(store) = storage else {
                 send(&mut ws, error(id, -32601, "Thread storage disabled")).await?;
@@ -481,6 +559,11 @@ async fn serve_requests(
                 searches.cancel(id, &params["requestId"], method.contains("/stream/")),
             )
             .await?;
+            continue;
+        }
+        // Only an external client can attest to a lost MCP acknowledgement.
+        if method == "thread/recovery/resolve" && matches!(ws, Conn::Pipe(_)) {
+            send(&mut ws, error(id, -32601, "Operator connection required")).await?;
             continue;
         }
         // Gate reads before routing, including reads while a turn owns the thread.
@@ -576,8 +659,29 @@ async fn serve_requests(
             continue;
         }
         if let Some(account) = &provider.account
-            && method.starts_with("account/")
+            && (method.starts_with("account/")
+                || (method.starts_with("accountSession/")
+                    && experimental
+                    && account.switching
+                    && matches!(ws, Conn::Ws(_))))
         {
+            if method == "accountSession/switch" {
+                // Never hand a loaded thread, pending search or queued turn
+                // to a different account. Existing peer sockets stay pinned.
+                if hub.has_threads() || searches.pending() || login.pending() {
+                    send(&mut ws, error(id, -32000, "Unsubscribe threads and finish pending searches and login before switching")).await?;
+                    continue;
+                }
+                match account.switch(base_provider, base_store, params).await {
+                    Ok((next, result, notice)) => {
+                        binding = Some(next);
+                        send(&mut ws, json!({"id":id,"result":result})).await?;
+                        hub.notice(&mut ws, notice).await?;
+                    }
+                    Err(_) => send(&mut ws, error(id, -32000, "Account switch failed")).await?,
+                }
+                continue;
+            }
             let messages = login.request(account, id, method, params).await;
             if method == "account/logout" {
                 hub.publish(m);
@@ -585,6 +689,14 @@ async fn serve_requests(
             for message in messages {
                 hub.notice(&mut ws, message).await?;
             }
+            continue;
+        }
+        if method == "modelProvider/config/write" && !matches!(ws, Conn::Ws(_)) {
+            send(
+                &mut ws,
+                error(id, -32601, "Provider edits require a direct connection"),
+            )
+            .await?;
             continue;
         }
         if let Some(reply) = discovery::handle(method, id, params, provider) {
@@ -608,11 +720,16 @@ async fn serve_requests(
         }
         if history::handles(method) {
             match history::request(storage, thread.as_mut(), method, params).await {
-                Ok(mut reply) => {
+                Ok((mut reply, project_changed)) => {
                     if method == "thread/read" && worker.is_none() {
                         hub.set_status(&mut reply["thread"]);
                     }
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if project_changed {
+                        hub.notice(&mut ws, json!({"method":"thread/project/updated","params":{
+                            "threadId":params["threadId"],"projectId":reply["thread"]["projectId"]
+                        }})).await?;
+                    }
                     if let Some(msg) = history::notification(method, params) {
                         hub.notice(&mut ws, msg).await?;
                     }
@@ -703,6 +820,17 @@ async fn serve_requests(
                     }
                     let notice = management::notification(method, params, &mut reply);
                     send(&mut ws, json!({"id":id,"result":reply})).await?;
+                    if method == "thread/delete"
+                        && let Some(ids) = params["savedSideChatIds"].as_array()
+                    {
+                        for child in ids {
+                            hub.notice(
+                                &mut ws,
+                                json!({"method":"thread/deleted","params":{"threadId":child}}),
+                            )
+                            .await?;
+                        }
+                    }
                     if let Some(msg) = notice {
                         hub.notice(&mut ws, msg).await?;
                     }
@@ -865,7 +993,7 @@ async fn serve_requests(
                     }
                 }
             }
-            "thread/recovery/get" | "thread/recovery/cancel" => {
+            "thread/recovery/get" | "thread/recovery/cancel" | "thread/recovery/resolve" => {
                 let Some(active) = thread
                     .as_ref()
                     .filter(|t| t.is_durable() && params["threadId"] == t.core.id.to_string())
@@ -1028,6 +1156,10 @@ async fn serve_requests(
                 active.refresh_pending_settings();
                 let selected =
                     explicit_model.unwrap_or_else(|| active.effective_model().to_owned());
+                let Ok(ref provider) = provider.for_turn() else {
+                    send(&mut ws, error(id, -32000, "Model provider unavailable")).await?;
+                    continue;
+                };
                 let Ok(model) = provider.client_for(&selected).await else {
                     let message = if provider.account.is_some() {
                         "ChatGPT sign-in required or account unavailable"
