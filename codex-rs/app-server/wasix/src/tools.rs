@@ -1,7 +1,15 @@
 //! One bounded tool set per parent turn. Children get MCP and bounded delegation.
 use crate::{
-    agents::Agents, code_mode::CodeMode, extensions, extensions::scripts, mcp::Mcp,
-    model::Provider, pipe::SelfPipe, quickjs, recovery::Execution, thread::Thread,
+    agents::Agents,
+    code_mode::CodeMode,
+    extensions,
+    extensions::{author, scripts},
+    mcp::Mcp,
+    model::Provider,
+    pipe::SelfPipe,
+    quickjs,
+    recovery::Execution,
+    thread::Thread,
 };
 use anyhow::{Result, ensure};
 use codex_core::{NestedTools, RemoteTools, TurnProgress};
@@ -139,6 +147,7 @@ impl RemoteTools for Tools<'_> {
         let mut definitions = self.remote.definitions();
         definitions.extend(self.agents.definitions());
         definitions.extend(extensions::definition());
+        definitions.extend(author::definitions());
         definitions.extend(scripts::definition(&self.selected_skills));
         if quickjs::enabled() {
             definitions.push(quickjs::definition());
@@ -203,6 +212,9 @@ impl RemoteTools for Tools<'_> {
                 .call(call_id, name, args, &self.remote, nested)
                 .await;
         }
+        if author::handles(name) {
+            return author::call(name, args);
+        }
         if name == scripts::TOOL {
             return scripts::run(
                 &args,
@@ -245,5 +257,6 @@ fn dynamic_tool(name: &str) -> bool {
     (name == quickjs::TOOL && quickjs::enabled())
         || (CodeMode::handles(name) && quickjs::cells_enabled())
         || (name == scripts::TOOL && quickjs::skill_scripts_enabled())
+        || author::handles(name)
         || (name == extensions::TOOL && extensions::enabled())
 }

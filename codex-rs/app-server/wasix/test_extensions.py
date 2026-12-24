@@ -1,6 +1,7 @@
 """Exercise the mounted skill and plugin catalog with a synthetic Responses provider."""
 
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
@@ -131,6 +132,7 @@ def check(server, root, volume, trace):
                 assert event["params"]["turn"]["status"] == "completed"
                 break
         first, denied, loaded = server.samples
+        assert not {"register_skill", "edit_skill"} & {t["name"] for t in first["tools"]}
         (tool,) = [t for t in first["tools"] if t["name"] == "load_skill"]
         assert tool["parameters"]["properties"]["name"]["enum"] == ["demo", "docs:guide"]
         assert "docs@wasix" in json.dumps(first["input"])
@@ -279,6 +281,54 @@ def lifecycle(server, root, volume):
         assert not skills(client)
 
 
+class AuthorModel(test.Mock):
+    def respond(self, step):
+        args = {"name": "totals", "description": "Verify totals", "instructions": "Check sums."}
+        if step == 1:
+            tool = "register_skill"
+        elif step == 3:
+            tool, args = "load_skill", {"name": "totals"}
+        elif step == 4:
+            tool = "edit_skill"
+            output = json.dumps(self.server.samples[-1]["input"][-1])
+            args["revision"] = re.search(r"<revision>([0-9a-f-]+)</revision>", output)[1]
+            args["instructions"] = "Check sums and currencies."
+        else:
+            tool = None
+        if tool:
+            item = test.call(f"skill-{step}", "", tool)
+            item["arguments"] = json.dumps(args)
+        else:
+            item = test.message("ok")
+        self.start()
+        response = {"id": f"resp-{step}", "output": [dict(item, id=f"item-{step}")]}
+        self.wfile.write(json.dumps(response).encode())
+
+
+def authoring(server, volume):
+    server.RequestHandlerClass = AuthorModel
+    env = {"CODEX_AGENT_SKILLS": "1"}
+    for prompt in ("Save this workflow", "Improve the totals workflow"):
+        with test.host(server, volume, extra_env=env) as url, session(url) as client:
+            parts = [{"type": "text", "text": prompt, "text_elements": []}]
+            client.rpc("turn/start", {"threadId": start(client), "input": parts}, "TurnStartResponse")
+            while True:
+                event = client.receive()
+                if event["method"] == "turn/completed":
+                    assert event["params"]["turn"]["status"] == "completed"
+                    break
+            (row,) = client.rpc("skills/list", {}, "SkillsListResponse")["data"]
+            (skill,) = row["skills"]
+            assert skill["name"] == "totals" and skill["enabled"]
+    first, _, second, loaded, edited = server.samples
+    assert {"register_skill", "edit_skill"} <= {t["name"] for t in first["tools"]}
+    assert "Verify totals" in json.dumps(second["tools"])
+    assert "Check sums." in json.dumps(loaded["input"][-1])
+    assert "revision" in json.dumps(edited["input"][-1])
+    store = json.loads(Path(volume, "codex-agent-skills-v1.json").read_text())
+    assert store["totals"]["instructions"] == "Check sums and currencies."
+
+
 if __name__ == "__main__":
     with (
         test.fixture() as server,
@@ -292,4 +342,6 @@ if __name__ == "__main__":
         lifecycle(server, root, volume)
     with test.fixture() as server, TemporaryDirectory() as root:
         plugin_hook(server, root)
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        authoring(server, volume)
     print("Wasmer mounted plugins, marketplace lifecycle, skill policy and restart checks passed")

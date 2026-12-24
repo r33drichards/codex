@@ -53,6 +53,40 @@ array of `./` paths can select individual skill directories or collections
 within the plugin. For example, if `guide/SKILL.md` declares `name: guide`,
 the model and clients see `docs:guide`. The plugin ID is `docs@wasix`.
 
+## Agent-created skills
+
+For a trusted deployment, mount a writable volume at `/data` and set these
+environment variables before starting the server.
+
+```sh
+CODEX_STATE_DIR=/data
+CODEX_AGENT_SKILLS=1
+```
+
+This enables two model tools in parent turns, independent of extension
+management. No marketplace or MCP server is required for skill storage.
+All users and automated turns on the instance share these instructions.
+Enable this only when every caller can be trusted to influence future
+turns. Use one writer per volume. Keep secrets and private data out of skills.
+
+- `register_skill` takes a new `name`, a one-line `description` and Markdown
+  `instructions`. The model is encouraged to save verified reusable workflows.
+- `load_skill` returns the current instructions with a revision for agent
+  skills. When the model verifies an improvement, it can call `edit_skill`
+  with the same three fields and the current `revision`. Edits replace the
+  full text. A stale edit fails. Reload the skill before retrying.
+- The model decides when to save improvements during a turn. There is no
+  background training or review job. Mounted skills, plugins and scripts
+  remain read-only. Disabled or uninstalled skills cannot be edited.
+
+Successful writes appear in `skills/list` immediately. Refresh the list after
+a turn. Model tool descriptions refresh on the next turn. The path
+`/agent-skills/<name>/SKILL.md` is a virtual selector for explicit skill input.
+The server atomically replaces `$CODEX_STATE_DIR/codex-agent-skills-v1.json`
+(up to 1 MiB total). The 64-skill limit includes mounted entries. Duplicate
+names across sources fail catalog loading. Turning off `CODEX_AGENT_SKILLS`
+hides the saved entries and removes the authoring tools without deleting data.
+
 ## Client protocol
 
 After [initialization](README.md#client-flow), use the native discovery RPCs.
