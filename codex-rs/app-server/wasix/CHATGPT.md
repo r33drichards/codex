@@ -133,10 +133,12 @@ poller. Other sockets can read the current state with `account/read`.
   This encryption covers account state only. Thread history, tool output
   and schedules have separate storage. Anyone who can access both the key
   and the volume can recover the credentials.
-- Logout clears local tokens and attempts revocation. The owner's digest
-  remains bound to the volume. Logout keeps threads and schedules and
-  cannot undo requests already sent. Delete unwanted schedules before
-  logging out. Use a separate app and volume for another owner.
+- Logout clears local tokens and attempts revocation. Logout keeps threads
+  and schedules and cannot undo requests already sent. Delete unwanted
+  schedules before logging out. A fresh device login after logout may bind
+  a different ChatGPT account (the operator is the pinned OIDC subject
+  either way); a token rotation while signed in can never switch accounts.
+  Login failures name the stage that failed, without provider detail.
 - A wrong key, damaged record or busy lock blocks account access. Restore
   the matching key and record together. The lock relies on exclusive
   directory creation and atomic file rename. After a crash, **stop all
