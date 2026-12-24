@@ -262,7 +262,12 @@ mod tests {
                 .is_err()
         );
         c.apply(c.settings.clone());
-        fs::remove_dir_all(root)?;
+        // WASIX remove_dir_all fails on nested directories; remove leaves first.
+        fs::remove_file(dir.join("SKILL.md"))?;
+        fs::remove_file(root.join("codex-agent-skills-v1.json"))?;
+        fs::remove_dir(&dir)?;
+        fs::remove_dir(root.join("skills"))?;
+        fs::remove_dir(&root)?;
         assert!(
             c.author(EDIT, request("report", Some(old.clone())))
                 .is_err()
