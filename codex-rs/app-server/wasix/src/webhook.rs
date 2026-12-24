@@ -619,7 +619,7 @@ impl Receiver {
         let scope = self.scope();
         let thread = self.thread_id.to_string();
         let accepted = job["acceptedAt"].as_u64().unwrap_or(0);
-        let receipts = self.store.load(self.thread_id)?.receipts;
+        let receipts = self.store.load_receipts(self.thread_id)?.0;
         let mut pending: Vec<_> = self.store.webhook_jobs().into_iter().filter_map(|(id, bytes)| {
             if id == parent || consumed.contains(&id)
                 || receipts.iter().any(|receipt| receipt == id.as_str())
@@ -920,8 +920,8 @@ impl Receiver {
     fn committed(&self, turn: &str) -> Result<bool> {
         Ok(self
             .store
-            .load(self.thread_id)?
-            .receipts
+            .load_receipts(self.thread_id)?
+            .0
             .iter()
             .any(|t| t == turn))
     }

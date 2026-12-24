@@ -338,8 +338,8 @@ fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal
                 && run.status == Status::Running
             {
                 run.status = if store
-                    .load(id)?
-                    .receipts
+                    .load_receipts(id)?
+                    .0
                     .iter()
                     .any(|turn| turn == run.turn_id.as_str())
                 {
