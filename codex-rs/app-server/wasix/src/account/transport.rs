@@ -4,7 +4,7 @@
 #[path = "../../../../login/src/device_code_wire.rs"]
 mod wire;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -171,7 +171,8 @@ impl Transport {
     ) -> Result<TokenReply> {
         let code = timeout_at(challenge.deadline, self.poll(&challenge, check_pending))
             .await
-            .map_err(|_| anyhow!("ChatGPT device code expired"))??;
+            .map_err(|_| anyhow!("ChatGPT device code expired"))?
+            .map_err(|e| e.context("device code approval"))?;
         ensure!(
             !code.authorization_code.is_empty()
                 && !code.code_challenge.is_empty()
@@ -186,7 +187,9 @@ impl Transport {
             ("redirect_uri", &redirect_uri),
             ("code_verifier", &code.code_verifier),
         ]);
-        success(send(request).await?).await
+        success(send(request).await?)
+            .await
+            .context("token exchange")
     }
 
     pub(super) async fn refresh(

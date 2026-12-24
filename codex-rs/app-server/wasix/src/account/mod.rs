@@ -188,25 +188,26 @@ impl Account {
             })
             .await;
         let result = async {
-            let login = Login::from_tokens(result?, None)?;
+            let login = Login::from_tokens(result?, None).context("account identity")?;
             self.transport
                 .route(&login)
-                .await?
+                .await
+                .context("account routing")?
                 .context("account unavailable")?;
             Ok(login)
         }
         .await;
-        let mut guard = self.vault.lock().await?;
+        let mut guard = self.vault.lock().await.context("account storage")?;
         ensure!(guard.state.pending == Some(id), "login superseded");
         guard.state.pending = None;
         let login = result.and_then(|login| {
             if adding {
-                guard.state.add(login)
+                guard.state.add(login).context("account install")
             } else {
-                guard.state.install(login)
+                guard.state.install(login).context("account install")
             }
         });
-        guard.save()?;
+        guard.save().context("account storage")?;
         login?;
         Ok(updated(guard.state.active.as_ref()))
     }
@@ -238,10 +239,59 @@ impl Account {
 }
 
 fn completed(login_id: Uuid, success: bool) -> Value {
+    completed_with(login_id, success, None)
+}
+
+fn completed_with(login_id: Uuid, success: bool, error: Option<String>) -> Value {
     json!({"method":"account/login/completed","params":{
         "loginId":login_id, "success":success, "onboardingEntrypoint":null,
-        "error":(!success).then_some("Login was not completed")
+        "error":(!success).then(|| error.unwrap_or_else(|| "Login was not completed".into()))
     }})
+}
+
+/// Stage-labelled login failure for the operator. Only fixed labels from
+/// this module and the transport are surfaced; provider bodies, decoder
+/// errors and token material never reach the notification.
+fn login_error(error: &anyhow::Error) -> String {
+    const STAGES: &[&str] = &[
+        "device code approval",
+        "token exchange",
+        "account identity",
+        "account routing",
+        "account unavailable",
+        "account install",
+        "account storage",
+        "login superseded",
+        "ChatGPT device code expired",
+    ];
+    const REASONS: &[&str] = &[
+        "different account",
+        "account changed",
+        "missing workspace",
+        "missing account owner",
+        "missing ID token",
+        "missing refresh token",
+        "empty token",
+        "unsupported account routing",
+        "account storage busy",
+        "ChatGPT authorization request failed",
+        "Invalid ChatGPT authorization response",
+        "ChatGPT response interrupted",
+        "ChatGPT authorization response too large",
+        "Invalid ChatGPT device authorization",
+    ];
+    let chain: Vec<String> = error.chain().map(|e| e.to_string()).collect();
+    let stage = chain.iter().find(|m| STAGES.contains(&m.as_str()));
+    let reason = chain.iter().find(|m| {
+        REASONS.contains(&m.as_str())
+            || m.starts_with("ChatGPT authorization failed (")
+    });
+    match (stage, reason) {
+        (Some(stage), Some(reason)) => format!("Login failed at {stage}: {reason}"),
+        (Some(stage), None) => format!("Login failed at {stage}"),
+        (None, Some(reason)) => format!("Login failed: {reason}"),
+        (None, None) => "Login was not completed".into(),
+    }
 }
 
 type Completion = Pin<Box<dyn Future<Output = Vec<Value>> + Send>>;
@@ -348,7 +398,11 @@ impl LoginFlow {
                         match account.complete(login_id, challenge, adding).await {
                             Ok(_) if adding => vec![completed(login_id, true)],
                             Ok(update) => vec![completed(login_id, true), update],
-                            Err(_) => vec![completed(login_id, false)],
+                            Err(error) => vec![completed_with(
+                                login_id,
+                                false,
+                                Some(login_error(&error)),
+                            )],
                         }
                     }),
                 ));
@@ -382,5 +436,26 @@ impl LoginFlow {
             _ => messages.push(error(id, -32601, "Unknown account method")),
         }
         Ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn login_error_names_stage_without_leaking_detail() {
+        let error = anyhow!("different account").context("account install");
+        assert_eq!(
+            login_error(&error),
+            "Login failed at account install: different account"
+        );
+        let error = anyhow!("provider body with secret").context("token exchange");
+        assert_eq!(login_error(&error), "Login failed at token exchange");
+        assert_eq!(
+            login_error(&anyhow!("anything else")),
+            "Login was not completed"
+        );
     }
 }

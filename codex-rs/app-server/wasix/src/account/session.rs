@@ -121,8 +121,14 @@ impl Login {
 
 impl State {
     pub(super) fn install(&mut self, login: Login) -> Result<()> {
+        // A token rotation must never switch accounts. A fresh login (no
+        // active session, e.g. after the operator explicitly logged out)
+        // may rebind the volume to a different ChatGPT account: the
+        // WebSocket OIDC subject is the operator either way, and blocking
+        // this made account switching impossible with a generic error.
         ensure!(
-            self.owner.is_none_or(|owner| owner == login.owner),
+            self.active.is_none()
+                || self.owner.is_none_or(|owner| owner == login.owner),
             "different account"
         );
         self.owner = Some(login.owner);
@@ -439,18 +445,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_owner_changes_even_after_logout() -> Result<()> {
+    fn owner_change_requires_fresh_login_not_rotation() -> Result<()> {
         let login = Login::from_tokens(grant("user", "workspace"), None)?;
         let mut state = State::default();
         state.install(login.clone())?;
-        state.active = None;
+        // Rotation while signed in can never switch accounts.
         for (user, workspace) in [("other", "workspace"), ("user", "other")] {
             assert!(Login::from_tokens(grant(user, workspace), Some(&login)).is_err());
             let other = Login::from_tokens(grant(user, workspace), None)?;
             assert!(state.install(other).is_err());
         }
-        state.install(Login::from_tokens(grant("user", "workspace"), None)?)?;
+        // After explicit logout, a fresh login rebinds to the new account.
+        state.active = None;
+        state.install(Login::from_tokens(grant("other", "workspace"), None)?)?;
         assert_ne!(state.active.as_ref().unwrap().generation, login.generation);
+        assert_ne!(state.active.as_ref().unwrap().owner, login.owner);
         Ok(())
     }
 }
