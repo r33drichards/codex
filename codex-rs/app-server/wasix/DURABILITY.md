@@ -13,11 +13,17 @@ authorized WebSocket clients share the same storage. Thread IDs do not
 provide tenant isolation.
 
 Ordinary webhook turns also checkpoint completed model/tool steps at each
-inference boundary, and checkpoint the staged final turn before publication.
-A crash after a recorded tool result resumes from that boundary; a crash
-after the final answer commits the staged turn without sampling or dispatching
-tools again. A crash inside an unrecorded tool dispatch remains uncertain and
-dead-letters rather than replaying the tool.
+inference boundary, checkpoint each tool step before dispatch, and checkpoint
+the staged final turn before publication. A crash after a recorded tool
+result resumes from that boundary; a crash after the final answer commits the
+staged turn without sampling or dispatching tools again. A crash inside a
+dispatched call whose outcome was never recorded resumes upstream-style:
+that call is answered `aborted` (outcome unknown; verify current state before
+repeating any side effect), later calls in the step are skipped, recorded
+answers are kept, and nothing is re-dispatched. A live unconfirmed MCP
+dispatch returns the same aborted result in-turn. Recovery attempts remain
+bounded; exhausting them, a changed thread revision, or a missing/tombstoned
+job still dead-letters rather than replaying.
 
 [Persistent mode](PERSISTENT.md) also saves checkpoints for unfinished
 interactive turns. A disconnect can leave work running. Use

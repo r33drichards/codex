@@ -137,6 +137,42 @@ impl TurnProgress {
         Ok(())
     }
 
+    /// Fold a recovered tool step into progress. Every call in `model`
+    /// must already be paired with an answer in call order; the host
+    /// synthesizes aborted/skipped answers for calls whose outcome was
+    /// never recorded, so nothing here is re-dispatched.
+    pub fn resolve_step(
+        &mut self,
+        model: Vec<ResponseItem>,
+        answers: Vec<ResponseItem>,
+    ) -> Result<()> {
+        let mut paired = answers.iter();
+        for item in &model {
+            let call_id = match item {
+                ResponseItem::Reasoning { .. } => continue,
+                ResponseItem::Message { role, .. } if role == "assistant" => continue,
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } => call_id,
+                _ => bail!("unexpected recovered model output"),
+            };
+            let answer = paired.next().context("missing recovered answer")?;
+            let matched = match answer {
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(id), ..
+                } => id == call_id,
+                ResponseItem::CustomToolCallOutput { call_id: id, .. } => id == call_id,
+                _ => false,
+            };
+            ensure!(matched, "unmatched recovered answer");
+        }
+        ensure!(
+            !answers.is_empty() && paired.next().is_none(),
+            "unmatched recovered answers"
+        );
+        self.record(model, answers);
+        Ok(())
+    }
+
     pub(super) fn record(&mut self, model: Vec<ResponseItem>, answers: Vec<ResponseItem>) {
         let success = answers
             .iter()
