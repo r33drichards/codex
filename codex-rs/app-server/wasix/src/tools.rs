@@ -203,30 +203,34 @@ impl RemoteTools for Tools<'_> {
         fork: Option<Vec<codex_protocol::models::ResponseItem>>,
     ) -> Result<Value> {
         self.run.record_dispatch(name)?;
-        if self.agents.handles(name) {
-            return self.agents.call(name, args, fork).await;
-        }
-        if CodeMode::handles(name) && quickjs::cells_enabled() {
-            return self
-                .code_mode
+        let result = if self.agents.handles(name) {
+            self.agents.call(name, args, fork).await
+        } else if CodeMode::handles(name) && quickjs::cells_enabled() {
+            self.code_mode
                 .call(call_id, name, args, &self.remote, nested)
-                .await;
-        }
-        if author::handles(name) {
-            return author::call(name, args);
-        }
-        if name == scripts::TOOL {
-            return scripts::run(
+                .await
+        } else if author::handles(name) {
+            author::call(name, args)
+        } else if name == scripts::TOOL {
+            scripts::run(
                 &args,
                 &mut self.remote,
                 Some((&self.selected_skills, nested)),
             )
-            .await;
+            .await
+        } else if name == quickjs::TOOL && quickjs::enabled() {
+            quickjs::execute(args, &mut self.remote, nested, self.pipes.clone()).await
+        } else {
+            // `call` records its own dispatch and return.
+            return self.call(name, args).await;
+        };
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::mcp::UnconfirmedCall>())
+        {
+            self.run.record_dispatch_returned(name);
         }
-        if name == quickjs::TOOL && quickjs::enabled() {
-            return quickjs::execute(args, &mut self.remote, nested, self.pipes.clone()).await;
-        }
-        self.call(name, args).await
+        result
     }
 
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
@@ -241,14 +245,21 @@ impl RemoteTools for Tools<'_> {
             Ok(result["content"][0]["text"].clone())
         } else {
             self.run.record_dispatch(name)?;
-            match RemoteTools::call(&mut self.remote, name, args).await {
+            let result = match RemoteTools::call(&mut self.remote, name, args).await {
                 Err(error) if self.run.durable() && error.is::<crate::mcp::ApprovalMissing>() => {
                     Ok(json!({"isError":true, "content":[{
                         "type":"text","text":"MCP call not approved. No request sent."
                     }]}))
                 }
                 result => result,
+            };
+            if !result
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::mcp::UnconfirmedCall>())
+            {
+                self.run.record_dispatch_returned(name);
             }
+            result
         }
     }
 }

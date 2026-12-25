@@ -96,6 +96,43 @@ pub(crate) fn uncertain(store: &Store, turn: &str) -> bool {
     control_root(store, turn).is_ok_and(|path| path.join("uncertain").is_dir())
 }
 
+/// Retire an uncertain turn without replaying it, verified: the
+/// no-replay tombstone first, then the dead letter, and only then
+/// may the caller clear the admission fence. Idempotent across a
+/// crash at any step: a job found beside an existing dead letter is
+/// deleted, never respawned (a second dead-letter publish would
+/// also fail against the immutable first record and wedge the job
+/// in the sweep). A turn with no webhook job and no dead letter
+/// (a client or heartbeat turn, or one already disposed of) has no
+/// payload to retain, so the tombstone alone is terminal. Any
+/// other outcome is an error: the caller must park behind the
+/// still-Blocked journal instead of clearing it, because clearing
+/// first is what left the parent job runnable with no dead letter
+/// and no tombstone (2026-12-25, issue #134).
+pub(crate) fn retire_uncertain_job(
+    store: &Store,
+    turn: &str,
+    detail: Option<&str>,
+    error: Option<&anyhow::Error>,
+) -> Result<()> {
+    retire_uncertain(store, turn)?;
+    ensure!(uncertain(store, turn), "uncertain tombstone not published");
+    let job = store.root().join("webhook-jobs-v1").join(turn);
+    if store.has_webhook_dead_letter(turn) {
+        store.delete_webhook_job(turn);
+        store.release_webhook_claim(turn);
+    } else if job.try_exists()? {
+        store.dead_letter_with_diagnostics(turn, "uncertain_tool_outcome", detail, error);
+    } else {
+        return Ok(());
+    }
+    ensure!(
+        store.has_webhook_dead_letter(turn) && !job.try_exists()?,
+        "uncertain dead letter not retained"
+    );
+    Ok(())
+}
+
 pub(crate) fn retire_ack(store: &Store, turn: &str) -> Result<()> {
     publish(store, &control_root(store, turn)?.join("superseded"), b"superseded ACK")
 }

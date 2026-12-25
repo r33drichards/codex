@@ -285,8 +285,8 @@ impl std::error::Error for UncertainWebhook {}
 /// (2026-12-19 incident), so callers must treat it as terminal.
 /// A Blocked admission-only (webhook) entry from another turn is
 /// auto-reconciled at admission instead (see
-/// `reconcile_for_admission`): its job already dead-lettered with a
-/// notice, and parking every later message behind it until a human
+/// `reconcile_for_admission`), which retires the parent job before
+/// clearing: parking every later message behind it until a human
 /// cancels the journal is the 2026-12-22 failure.
 #[derive(Debug)]
 pub(crate) struct BlockedTurn;
@@ -317,10 +317,22 @@ fn admission(entry: Option<Entry>, turn_id: &str) -> Result<()> {
 
 /// Reconcile, then auto-recover a foreign Blocked admission-only
 /// entry: the turn that owned it is over (its lease expired or its
-/// lease dropped in Tools phase), its outcome was already reported
-/// as a dead-letter plus in-channel notice, and clearing the journal
-/// replays nothing — it only stops a completed/failed turn from
+/// lease dropped in Tools phase), and clearing the journal replays
+/// nothing — it only stops a completed/failed turn from
 /// dead-lettering every later trusted message as blocked_admission.
+/// But clearing alone is not enough: the parent job may not have
+/// reached its own terminal disposition yet (a child pre-check can
+/// win the race against the parent's dead-letter), and a cleared
+/// fence would leave that job runnable by the sweep with no
+/// tombstone and no dead letter — replaying uncertain tools or
+/// silently losing the record (2026-12-25, issue #134). So the
+/// parent is retired first, verified tombstone + dead letter, and
+/// the fence clears only after that. If retirement fails the
+/// entry stays Blocked: queued children park behind it
+/// (`queued_for_recovery`) and the sweep retries, rather than the
+/// parent becoming runnable again. The retained dead letter also
+/// drives the pending uncertain notice, so the channel is told
+/// even though the parent never dead-lettered itself.
 /// Own Blocked entries stay `UncertainWebhook` (never replay tools)
 /// and persistent Blocked entries stay `BlockedTurn` (their
 /// checkpoint may still be an operator decision).
@@ -337,6 +349,25 @@ fn reconcile_for_admission(
         && blocked.admission_only
         && blocked.turn_id != turn_id
     {
+        let detail = format!(
+            "blocked journal on foreign admission; previous execution ended \
+             without a recorded outcome; {}; retired before clearing the \
+             admission fence",
+            last_dispatch_detail(journal)
+        );
+        if let Err(error) = crate::webhook_control::retire_uncertain_job(
+            store,
+            &blocked.turn_id,
+            Some(&detail),
+            None,
+        ) {
+            eprintln!(
+                "recovery auto-reconcile parked thread={id} blocked_turn={} \
+                 admitting={turn_id}: {error:#}",
+                blocked.turn_id
+            );
+            return Ok(entry);
+        }
         eprintln!(
             "recovery auto-reconcile thread={id} blocked_turn={} last_tool={} admitting={turn_id}",
             blocked.turn_id,
@@ -382,6 +413,27 @@ fn last_dispatch(journal: &Journal) -> String {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|data| data["lastTool"].as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".into())
+}
+
+// Whether the last recorded dispatch returned to this process. This
+// is diagnostic only: the phase stays Tools and no path may replay
+// or clear on it, because an ordinary turn has no progress
+// checkpoint — replaying it would re-dispatch every earlier tool,
+// returned or not. It only separates "died inside the last tool"
+// from "last tool returned, turn never committed" in the dead
+// letter, which is the answered-parent shape of issue #134.
+fn last_dispatch_detail(journal: &Journal) -> String {
+    let returned = journal.payload().ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|data| data["dispatchReturned"] == true);
+    if returned {
+        format!(
+            "last tool={} (dispatch returned; turn uncommitted)",
+            last_dispatch(journal)
+        )
+    } else {
+        format!("last tool={}", last_dispatch(journal))
+    }
 }
 
 impl Execution {
@@ -455,8 +507,8 @@ impl Execution {
         ).map_err(|error| {
             if error.is::<UncertainWebhook>() {
                 error.context(format!(
-                    "blocked journal on re-admission; previous execution ended without a recorded outcome; last tool={}",
-                    last_dispatch(&journal)
+                    "blocked journal on re-admission; previous execution ended without a recorded outcome; {}",
+                    last_dispatch_detail(&journal)
                 ))
             } else {
                 error
@@ -546,12 +598,30 @@ impl Execution {
         Ok(())
     }
 
+    /// Best-effort known-return checkpoint for ordinary turns: the
+    /// dispatch came back, but the phase stays Tools and nothing may
+    /// replay on this (see `last_dispatch_detail`). A failed write
+    /// must not fail the turn — the tool already ran, and surfacing
+    /// an error here would invite the model to dispatch it again.
+    pub(crate) fn record_dispatch_returned(&self, name: &str) {
+        if let Some(lease) = &self.admission {
+            let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+            let data = json!({"lastTool":name,"dispatchReturned":true});
+            if let Err(error) = serde_json::to_vec(&data)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| lease.fence.update(Some(Phase::Tools), Some(&bytes)))
+            {
+                eprintln!("recovery dispatch-returned record failed: {error:#}");
+            }
+        }
+    }
+
     pub(crate) fn uncertain(&self, error: anyhow::Error) -> anyhow::Error {
-        let tool = self.admission.as_ref()
+        let detail = self.admission.as_ref()
             .and_then(|lease| lease.fence.0.lock().ok())
-            .map(|journal| last_dispatch(&journal))
-            .unwrap_or_else(|| "unknown".into());
-        error.context(format!("last tool={tool}")).context(UncertainWebhook)
+            .map(|journal| last_dispatch_detail(&journal))
+            .unwrap_or_else(|| "last tool=unknown".into());
+        error.context(detail).context(UncertainWebhook)
     }
 
     pub(crate) fn ordinary_effects_started(&self) -> bool {
