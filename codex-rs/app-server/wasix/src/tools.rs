@@ -113,12 +113,27 @@ impl RemoteTools for Tools<'_> {
         self.run.prepare_mcp_batch(output, public);
     }
 
+    fn prepare_step(
+        &mut self,
+        output: &[codex_protocol::models::ResponseItem],
+        public: Vec<Value>,
+    ) {
+        self.run.prepare_step(output, public);
+    }
+
+    fn record_step_answer(
+        &mut self,
+        answer: &codex_protocol::models::ResponseItem,
+    ) -> Result<()> {
+        self.run.record_step_answer(answer)
+    }
+
     fn before_tool_item(&mut self, item: &Value) -> Result<()> {
         self.run.before_tool_item(item)
     }
 
     fn mcp_outcome_unknown(&self, error: &anyhow::Error) -> bool {
-        error.is::<crate::mcp::UnconfirmedCall>() && self.run.uncertain_mcp()
+        error.is::<crate::mcp::UnconfirmedCall>() && self.run.aborted_recovery()
     }
 
     fn record_mcp_result(

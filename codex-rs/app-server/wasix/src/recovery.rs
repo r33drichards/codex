@@ -155,6 +155,8 @@ struct Saved {
     dispatch_returned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<mcp::Batch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<mcp::Step>,
     original: Original,
     reasoning: Reasoning,
     progress: TurnProgress,
@@ -264,7 +266,9 @@ impl Drop for Lease {
         self.timer.abort();
         // Explicit interrupts and committed turns already cleared their claim.
         // A dropped connection releases immediately. A killed process relies
-        // on lease expiry. Never replay a batch whose effects are uncertain.
+        // on lease expiry. An ordinary webhook step whose pending call
+        // outcome is unrecorded resumes with that call answered
+        // `aborted`, never re-dispatched; other Tools-phase turns block.
         if let Ok(mut journal) = self.fence.0.lock()
             && let Some(mut entry) = journal.active().cloned()
         {
@@ -272,7 +276,13 @@ impl Drop for Lease {
                 let _ = journal.clear();
                 return;
             }
-            entry.phase = if entry.phase == Phase::Tools
+            let resumable = entry.admission_only
+                && entry.checkpointed
+                && entry.attempts < MAX_RECOVERIES
+                && saved_payload(&journal).is_some_and(|saved| saved.resumable_aborted());
+            entry.phase = if resumable {
+                Phase::Ready
+            } else if entry.phase == Phase::Tools
                 || (entry.attempts >= MAX_RECOVERIES && entry.phase != Phase::Committing)
             {
                 Phase::Blocked
@@ -281,7 +291,11 @@ impl Drop for Lease {
             } else {
                 Phase::Ready
             };
-            entry.lease_until = Utc::now().timestamp() + i64::from(entry.attempts) * 5;
+            entry.lease_until = if resumable {
+                Utc::now().timestamp()
+            } else {
+                Utc::now().timestamp() + i64::from(entry.attempts) * 5
+            };
             let _ = journal.write(entry, None);
         }
     }
@@ -545,6 +559,7 @@ impl Execution {
             last_tool: None,
             dispatch_returned: false,
             batch: None,
+            step: None,
             original,
             reasoning: self.reasoning.clone(),
             progress: TurnProgress::default(),
@@ -596,6 +611,7 @@ impl Execution {
             last_tool: None,
             dispatch_returned: false,
             batch: None,
+            step: None,
             original: Original {
                 options: self.options.clone(),
                 input: vec![],
@@ -772,6 +788,7 @@ impl Execution {
         };
         saved.progress = progress;
         saved.batch = None;
+        saved.step = None;
         saved.terminal = Some(terminal);
         lease
             .fence
@@ -779,12 +796,14 @@ impl Execution {
     }
     pub(crate) fn checkpoint_safe(&self) -> bool {
         self.admission.as_ref().is_some_and(|(lease, saved)| {
-            saved.is_some()
-                && lease.fence.0.lock().is_ok_and(|journal| {
+            saved.as_ref().is_some_and(|saved| {
+                lease.fence.0.lock().is_ok_and(|journal| {
                     journal.active().is_some_and(|e| {
                         matches!(e.phase, Phase::Running | Phase::Ready | Phase::Committing)
+                            || (e.phase == Phase::Tools && saved.resumable_aborted())
                     })
                 })
+            })
         })
     }
 
@@ -804,8 +823,21 @@ impl Execution {
             return Ok(());
         };
         saved.batch = None;
+        saved.step = None;
         saved.terminal = None;
         let Ok(cells) = cells else {
+            if saved.ordinary.is_some() {
+                // Live cell/child: cell snapshot is stale, but saving
+                // progress lets the next tool step checkpoint and
+                // resume aborted instead of dead-lettering (issue #134).
+                saved.submissions = submissions;
+                saved.reasoning = reasoning;
+                saved.progress = progress.clone();
+                saved.dispatch_returned = false;
+                return lease
+                    .fence
+                    .update(Some(Phase::Tools), Some(&serde_json::to_vec(saved)?));
+            }
             return lease.fence.update(Some(Phase::Tools), None);
         };
         if let Some(snapshot) = cells {
@@ -932,6 +964,26 @@ fn reconcile(
     {
         journal.clear()?;
         return Ok(None);
+    }
+    // An ordinary webhook checkpoint whose pending call outcome was
+    // never recorded resumes with that call answered `aborted`
+    // (issue #134), as long as its durable job still exists, was not
+    // tombstoned, the thread revision is unchanged, and the crash
+    // budget is not exhausted. This also rescues a legacy Blocked
+    // entry written before aborted recovery existed.
+    let resumable = entry.admission_only
+        && entry.checkpointed
+        && entry.attempts < MAX_RECOVERIES
+        && entry.revision == revision
+        && saved_payload(journal).is_some_and(|saved| saved.resumable_aborted())
+        && !crate::webhook_control::uncertain(store, &entry.turn_id)
+        && store.read_webhook_job(&entry.turn_id)?.is_some();
+    if resumable {
+        if entry.phase != Phase::Ready {
+            entry.phase = Phase::Ready;
+            journal.write(entry.clone(), None)?;
+        }
+        return Ok(Some(entry));
     }
     if entry.phase == Phase::Blocked {
         return Ok(Some(entry));

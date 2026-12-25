@@ -179,6 +179,11 @@ pub use wasix_progress::TurnProgress;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
 
+/// Synthetic answer for a dispatched call whose outcome was never
+/// recorded (upstream Codex inserts `aborted` the same way). The model
+/// must verify current state before repeating any side effect.
+pub const ABORTED_TOOL_TEXT: &str = "aborted: this tool call was dispatched but its outcome was not recorded, so it may or may not have taken effect. Verify the current state before repeating any side effect; do not blindly retry it.";
+
 /// Format one host invocation using the native scheduler's envelope and size budget.
 pub fn heartbeat_input(automation_id: &str, timestamp: &str, instructions: &str) -> Result<String> {
     let envelope = format!(
@@ -281,6 +286,18 @@ pub trait RemoteTools: Send {
     /// A recoverable host may retain the accepted model output and its public
     /// prefix so interrupted calls can be resolved without re-dispatch.
     fn prepare_mcp_batch(&mut self, _output: &[ResponseItem], _public: Vec<Value>) {}
+
+    /// Retain any accepted tool step (direct MCP or host tools such as
+    /// exec/run_js) before dispatch, so a crash inside a call resumes
+    /// with a synthetic aborted answer for that call instead of
+    /// dead-lettering the turn (upstream Codex history repair).
+    fn prepare_step(&mut self, _output: &[ResponseItem], _public: Vec<Value>) {}
+
+    /// Record one dispatched call's answer durably before the next
+    /// dispatch, so recovery never replays a completed call.
+    fn record_step_answer(&mut self, _answer: &ResponseItem) -> Result<()> {
+        Ok(())
+    }
 
     fn before_tool_item(&mut self, _item: &Value) -> Result<()> {
         self.before_tools()
@@ -550,9 +567,16 @@ impl NestedTools {
                 // dead letter. Only hook/claim errors abort via `?` above.
                 Some(match tools.call(name, args).await {
                     Ok(value) => value,
-                    // A synthetic error cannot stand in for an acknowledgement
-                    // when a persistent batch has an outstanding dispatch.
-                    Err(err) if tools.mcp_outcome_unknown(&err) => return None,
+                    // Upstream-style aborted recovery: an unconfirmed
+                    // dispatch returns a synthetic aborted result and
+                    // the model proceeds, verifying state before any
+                    // repeated side effect, instead of dead-lettering.
+                    Err(err) if tools.mcp_outcome_unknown(&err) => {
+                        serde_json::to_value(CallToolResult::from_error_text(
+                            ABORTED_TOOL_TEXT.to_owned(),
+                        ))
+                        .unwrap_or(Value::Null)
+                    }
                     Err(err) => serde_json::to_value(CallToolResult {
                         content: vec![json!({"type":"text","text":format!("Tool error: {err:#}")})],
                         structured_content: None,
@@ -1175,7 +1199,7 @@ impl<T: RemoteTools> RemoteTurn<'_, T> {
                         call_id: call_id.clone(),
                         output,
                     },
-                    None => failure("MCP request failed. Execution status is unknown."),
+                    None => failure(ABORTED_TOOL_TEXT),
                 }
             }
         };
@@ -1276,29 +1300,33 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
             )
         });
         self.nested.seed(self.call_ids.len());
-        if self.tools.needs_checkpoint()
-            && calls.clone().next().is_some()
-            && calls.clone().all(|item| {
+        if self.tools.needs_checkpoint() && calls.clone().next().is_some() {
+            // Checkpoint every tool step before dispatch: direct MCP
+            // batches and host calls (exec/run_js/agents) alike. A
+            // crash inside a call then resumes with that call answered
+            // `aborted` and later siblings skipped, never replayed.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.events.send(TurnEvent::Checkpoint(tx)).await?;
+            let public = rx.await?;
+            if calls.clone().all(|item| {
                 matches!(
                     item, ResponseItem::FunctionCall { name, arguments, .. }
                     if self.tools.server(name).is_some()
                         && serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
                 )
-            })
-        {
-            // Nested or mixed host calls can carry unsaved child/VM state.
-            // Only a batch of direct MCP calls admits result-only recovery.
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.events.send(TurnEvent::Checkpoint(tx)).await?;
-            self.tools.prepare_mcp_batch(&output, rx.await?);
+            }) {
+                self.tools.prepare_mcp_batch(&output, public.clone());
+            }
+            self.tools.prepare_step(&output, public);
         }
         let mut answers = vec![];
         for item in calls {
-            answers.push(
-                self.dispatch(item)
-                    .await
-                    .context(FailureStage::ToolDispatch)?,
-            );
+            let answer = self
+                .dispatch(item)
+                .await
+                .context(FailureStage::ToolDispatch)?;
+            self.tools.record_step_answer(&answer)?;
+            answers.push(answer);
         }
         let completed_tools = !answers.is_empty();
         self.progress.record(output, answers);
@@ -1400,6 +1428,7 @@ mod tests {
     struct TestMcp {
         calls: usize,
         lose_claim_after: Option<usize>,
+        unconfirmed: bool,
     }
 
     impl RemoteTools for TestMcp {
@@ -1419,9 +1448,15 @@ mod tests {
             );
             Ok(())
         }
+        fn mcp_outcome_unknown(&self, error: &anyhow::Error) -> bool {
+            self.unconfirmed && error.to_string() == "unconfirmed"
+        }
         async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
             assert_eq!(name, "mcp__test__echo");
             self.calls += 1;
+            if self.unconfirmed {
+                anyhow::bail!("unconfirmed");
+            }
             if arguments["stall"] == true {
                 return std::future::pending().await;
             }
@@ -1464,6 +1499,42 @@ mod tests {
         assert!(matches!(rx.try_recv()?, TurnEvent::Started(item) if item["id"] == "first"));
         assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["id"] == "first"));
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_mcp_dispatch_returns_aborted_and_proceeds() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let nested = NestedTools::new(
+            Lifecycle::default(),
+            ThreadId::from_u128(1),
+            "test",
+            "turn",
+            &tx,
+        );
+        let mut mcp = TestMcp {
+            unconfirmed: true,
+            ..Default::default()
+        };
+        let result = nested
+            .call_mcp(
+                &mut mcp,
+                "one",
+                "mcp__test__echo",
+                "echo",
+                json!({}),
+                CallLimit::Direct,
+            )
+            .await?
+            .context("aborted result")?;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            serde_json::to_string(&result)?.contains("aborted:"),
+            "aborted text reaches the model"
+        );
+        assert!(!nested.turn.aborted.is_cancelled());
+        assert!(matches!(rx.try_recv()?, TurnEvent::Started(_)));
+        assert!(matches!(rx.try_recv()?, TurnEvent::Completed(item) if item["status"] == "failed"));
         Ok(())
     }
 
