@@ -82,6 +82,9 @@ pub enum SampleLimit {
     Authorization,
     Overloaded,
     Quota,
+    /// Deterministic provider rejection (e.g. HTTP 400/404): resending
+    /// the identical request cannot succeed, so never retry it.
+    ProviderRejected { status: Option<u16> },
 }
 
 impl std::fmt::Display for SampleLimit {
@@ -91,6 +94,12 @@ impl std::fmt::Display for SampleLimit {
             Self::Authorization => return f.write_str("Model authorization failed. Check your credentials and access."),
             Self::Overloaded => return f.write_str("Model server overloaded. Try again later."),
             Self::Quota => return f.write_str("Model quota exceeded. Check your plan and billing."),
+            Self::ProviderRejected { status: Some(status) } => {
+                return write!(f, "Model provider rejected the request (HTTP {status}).");
+            }
+            Self::ProviderRejected { status: None } => {
+                return f.write_str("Model provider rejected the request.");
+            }
             Self::UsageLimitReached { resets_at } => {
                 f.write_str("Usage limit reached.")?;
                 resets_at

@@ -51,57 +51,161 @@ pub(crate) fn usage_limit(body: &Value) -> Option<SampleLimit> {
     Some(SampleLimit::UsageLimitReached { resets_at })
 }
 
-// Only inspect bounded error JSON. Never echo a provider body to clients.
+/// Bounded, sanitized provider detail for instance logs only (the
+/// 0.1.54 logging slice): error code/type plus message, control
+/// characters stripped, long token-like runs redacted, 500 chars max.
+/// Never reaches clients; SampleLimit text is locally constructed.
+fn log_detail(body: &Value) -> String {
+    let error = &body["error"];
+    let code = error["code"]
+        .as_str()
+        .or_else(|| error["type"].as_str())
+        .unwrap_or("");
+    let message = error["message"].as_str().unwrap_or("");
+    let joined = format!("{code} {message}");
+    let mut out = String::new();
+    for word in joined.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let token_like = word.len() >= 32
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        out.push_str(if token_like { "[redacted]" } else { word });
+    }
+    out.chars().filter(|c| !c.is_control()).take(500).collect()
+}
+
+/// Terminal classification for a parsed provider error, if the error
+/// code itself is deterministic regardless of HTTP status.
+fn terminal_limit(error: &ApiError, status: Option<u16>) -> Option<SampleLimit> {
+    match error {
+        ApiError::QuotaExceeded
+        | ApiError::SpendLimitExceeded(_)
+        | ApiError::UsageNotIncluded
+        | ApiError::SessionBudgetExceeded => Some(SampleLimit::Quota),
+        ApiError::ContextWindowExceeded => Some(SampleLimit::Context),
+        ApiError::InvalidRequest { .. }
+        | ApiError::InvalidPrompt { .. }
+        | ApiError::ModelNotFound { .. }
+        | ApiError::ContentPolicyViolation { .. }
+        | ApiError::ContentFilter
+        | ApiError::CyberPolicy { .. }
+        | ApiError::BioPolicy { .. }
+        | ApiError::MisalignmentPolicyViolation { .. }
+        | ApiError::InferenceHookDenied { .. }
+        | ApiError::AccessProgramNotEnabled { .. }
+        | ApiError::StrongSessionRequired { .. }
+        | ApiError::InvalidAudioInput { .. } => Some(SampleLimit::ProviderRejected { status }),
+        _ => None,
+    }
+}
+
+// Unified provider-error classification. Only inspect bounded error
+// JSON; never echo a provider body to clients. Deterministic 4xx
+// (all except 408/409/429) are terminal: resending the identical
+// request cannot succeed and must not replay the turn. 408/409/429
+// and 5xx are retryable unless the error code is itself terminal
+// (usage/quota/context/invalid), which wins over the status.
 async fn check_status(mut response: Response) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
-    if matches!(status.as_u16(), 401 | 403) {
-        return Err(SampleLimit::Authorization.into());
-    }
-    anyhow::ensure!(
-        status.is_server_error() || matches!(status.as_u16(), 408 | 429),
-        "Model HTTP error {status}"
-    );
+    let code = status.as_u16();
+    let retryable_status = status.is_server_error() || matches!(code, 408 | 409 | 429);
     let header = RetryAfter::from_headers(response.headers());
     let mut bytes = Vec::new();
     // A stalled error body is a retryable idle timeout, like the header,
-    // JSON and SSE paths; do not silently truncate it.
-    loop {
-        let chunk = tokio::time::timeout(model_idle(), response.chunk())
-            .await
-            .map_err(anyhow::Error::from)??;
-        let Some(chunk) = chunk else { break };
-        if bytes.len() + chunk.len() > 64 * 1024 {
-            break;
+    // JSON and SSE paths; do not silently truncate it. For a
+    // deterministic status the status alone decides, so a stalled or
+    // unreadable body must not turn a terminal rejection retryable.
+    let body_result = async {
+        loop {
+            let chunk = tokio::time::timeout(model_idle(), response.chunk())
+                .await
+                .map_err(anyhow::Error::from)??;
+            let Some(chunk) = chunk else { break };
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        bytes.extend_from_slice(&chunk);
+        Ok::<(), anyhow::Error>(())
     }
-    let mut retry_after = header;
-    let mut rate = status.as_u16() == 429;
-    let mut overloaded = status.as_u16() == 503;
-    if let Ok(body) = serde_json::from_slice::<Value>(&bytes)
-        && body["error"].is_object()
+    .await;
+    if let Err(error) = body_result
+        && retryable_status
     {
-        if status.as_u16() == 429
-            && let Some(limit) = usage_limit(&body)
-        {
+        return Err(error);
+    }
+    let body = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|body| body["error"].is_object());
+    let mut retry_after = header;
+    let mut rate = code == 429;
+    let mut overloaded = code == 503;
+    let mut known_retryable = false;
+    if let Some(body) = &body {
+        // Usage limits arrive as 429 from some providers and as
+        // 400/403 from others; the deadline matters either way.
+        if let Some(limit) = usage_limit(body) {
+            eprintln!("Model HTTP error {status} {}", log_detail(body));
             return Err(limit.into());
         }
-        let error = anyhow::Error::new(codex_api::failed_response(body));
-        let Some(body_delay) = advice(&error) else {
-            return Err(error);
-        };
-        match error.downcast_ref::<ApiError>() {
-            Some(ApiError::RateLimitExceeded { .. }) => rate = true,
-            Some(ApiError::ServerOverloaded { .. }) => {
-                rate = false;
-                overloaded = true;
-            }
-            _ => {}
+        let error = anyhow::Error::new(codex_api::failed_response(body.clone()));
+        if let Some(limit) = error
+            .downcast_ref::<ApiError>()
+            .and_then(|err| terminal_limit(err, Some(code)))
+        {
+            eprintln!("Model HTTP error {status} {}", log_detail(body));
+            return Err(error.context(limit));
         }
-        retry_after = header.or(body_delay);
+        match advice(&error) {
+            Some(body_delay) => {
+                match error.downcast_ref::<ApiError>() {
+                    Some(ApiError::RateLimitExceeded { .. }) => rate = true,
+                    Some(ApiError::ServerOverloaded { .. }) => {
+                        rate = false;
+                        overloaded = true;
+                    }
+                    _ => {}
+                }
+                // An unknown error code parses as Retryable; on a
+                // deterministic status that must not override the
+                // status. Known retryable codes (rate limit,
+                // overloaded, policy capacity) still retry.
+                known_retryable = matches!(
+                    error.downcast_ref::<ApiError>(),
+                    Some(
+                        ApiError::RateLimitExceeded { .. }
+                            | ApiError::ServerOverloaded { .. }
+                            | ApiError::PolicyCapacityUnavailable { .. }
+                    )
+                );
+                if retryable_status || known_retryable {
+                    retry_after = header.or(body_delay);
+                }
+            }
+            None => {
+                eprintln!("Model HTTP error {status} {}", log_detail(body));
+                return Err(error.context(SampleLimit::ProviderRejected { status: Some(code) }));
+            }
+        }
+    }
+    if !retryable_status && !known_retryable {
+        if let Some(body) = &body {
+            eprintln!("Model HTTP error {status} {}", log_detail(body));
+        } else {
+            eprintln!("Model HTTP error {status}");
+        }
+        return Err(match code {
+            401 | 403 => SampleLimit::Authorization.into(),
+            // Payment required: exhausted credits, not a transient.
+            402 => SampleLimit::Quota.into(),
+            _ => SampleLimit::ProviderRejected { status: Some(code) }.into(),
+        });
     }
     let error = anyhow::Error::new(ApiError::Retryable {
         message: format!("Model HTTP error {status}"),
@@ -171,15 +275,21 @@ impl ModelClient {
             };
             let Some(server) = advice(&error).filter(|_| *count < limit) else {
                 if !error.is::<SampleLimit>() {
+                    // Stream/JSON failures carry no HTTP status; the
+                    // same terminal codes still retire the delivery
+                    // instead of replaying the whole turn.
                     let failure = match error.downcast_ref::<ApiError>() {
-                        Some(ApiError::QuotaExceeded) => SampleLimit::Quota,
                         Some(ApiError::ServerOverloaded { .. }) => SampleLimit::Overloaded,
                         Some(ApiError::RateLimitExceeded { retry_after, .. }) => {
                             SampleLimit::RateLimit {
                                 retry_at: retry_deadline(*retry_after),
                             }
                         }
-                        _ => return Err(error),
+                        Some(err) => match terminal_limit(err, None) {
+                            Some(limit) => limit,
+                            None => return Err(error),
+                        },
+                        None => return Err(error),
                     };
                     return Err(error.context(failure));
                 }
@@ -404,6 +514,109 @@ mod tests {
             assert!(remaining.lock().unwrap().is_empty());
             assert_eq!(error.downcast_ref::<SampleLimit>(), Some(&expected));
         }
+    }
+
+    #[tokio::test]
+    async fn deterministic_4xx_are_terminal_and_usage_deadline_wins() {
+        for (status, body, attempts, expected) in [
+            // Unknown code on a deterministic status: one attempt.
+            (
+                400,
+                r#"{"error":{"code":"bad_request","message":"nope"}}"#,
+                1,
+                SampleLimit::ProviderRejected { status: Some(400) },
+            ),
+            (
+                404,
+                "",
+                1,
+                SampleLimit::ProviderRejected { status: Some(404) },
+            ),
+            (
+                422,
+                r#"{"error":{"code":"whatever"}}"#,
+                1,
+                SampleLimit::ProviderRejected { status: Some(422) },
+            ),
+            // Usage limit on a non-429 status still carries its deadline.
+            (
+                403,
+                r#"{"error":{"type":"usage_limit_reached","resets_at":1893456000}}"#,
+                1,
+                SampleLimit::UsageLimitReached {
+                    resets_at: DateTime::from_timestamp(1893456000, 0),
+                },
+            ),
+            (402, "", 1, SampleLimit::Quota),
+            (
+                400,
+                r#"{"error":{"code":"context_length_exceeded"}}"#,
+                1,
+                SampleLimit::Context,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"insufficient_quota"}}"#,
+                1,
+                SampleLimit::Quota,
+            ),
+            // Known retryable code on a 4xx still retries, then retires.
+            (
+                400,
+                r#"{"error":{"code":"server_is_overloaded"}}"#,
+                5,
+                SampleLimit::Overloaded,
+            ),
+            // 409 is retryable; exhausted generic 5xx-style failure.
+            (
+                409,
+                "",
+                5,
+                SampleLimit::ProviderRejected { status: Some(0) },
+            ),
+            // Policy capacity retries even on a deterministic status.
+            (
+                400,
+                r#"{"error":{"code":"policy_capacity_unavailable"}}"#,
+                5,
+                SampleLimit::ProviderRejected { status: Some(0) },
+            ),
+        ] {
+            let (model, remaining) =
+                client((0..attempts).map(|_| response(status, body)).collect());
+            let error = model
+                .sample_with_retry(
+                    ThreadId::new(),
+                    json!({"input":"prior tool result"}),
+                    None,
+                    1,
+                    &mut HashSet::new(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(remaining.lock().unwrap().is_empty(), "status {status}");
+            if expected == (SampleLimit::ProviderRejected { status: Some(0) }) {
+                assert!(error.downcast_ref::<SampleLimit>().is_none());
+            } else {
+                assert_eq!(
+                    error.downcast_ref::<SampleLimit>(),
+                    Some(&expected),
+                    "status {status} body {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log_detail_is_bounded_sanitized_and_redacted() {
+        let body = json!({"error":{"code":"model_not_found",
+            "message":"bad\nmodel sk-abcdefghijklmnopqrstuvwxyz0123456789 end"}});
+        let detail = log_detail(&body);
+        assert_eq!(detail, "model_not_found bad model [redacted] end");
+        let long = json!({"error":{"code":"x","message":"a ".repeat(400)}});
+        assert!(log_detail(&long).chars().count() <= 500);
+        assert_eq!(log_detail(&json!({})), "");
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ pub(crate) enum Notice {
     Superseded,
     Reconciled,
     Stalled,
+    UncertainPending,
     ContextFull,
 }
 
@@ -36,6 +37,7 @@ impl Notice {
             Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
             Self::Reconciled => "stale block cleared: receipt committed or superseded; no replay, no ongoing work restarted",
             Self::Stalled => "turn stopped: no committed receipt; check tool effects and thread recovery before resuming unfinished work",
+            Self::UncertainPending => "earlier turn dead-lettered with uncertain tool outcome; not replayed and queued follow-ups were not blocked by it; check tool effects and resend only unfinished work",
             Self::Superseded => "queued ACK superseded by a later answer; not replayed, prior tool effects unverified",
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
@@ -115,14 +117,24 @@ impl Progress {
         mut mcp: Mcp,
         mut done: tokio::sync::oneshot::Receiver<Notice>,
         mut retries: tokio::sync::mpsc::Receiver<()>,
+        blocked_delivered: impl FnOnce() + Send + 'static,
     ) {
         self.emit(&mut mcp, Notice::Started).await;
+        let mut blocked_delivered = Some(blocked_delivered);
         loop {
             tokio::select! {
                 biased;
                 result = &mut done => {
                     if let Ok(notice) = result {
-                        self.emit(&mut mcp, notice).await;
+                        // A delivered Blocked notice confirms the
+                        // pending-notice marker, so the sweep does not
+                        // repeat it; an undelivered one stays pending.
+                        if matches!(notice, Notice::Blocked) {
+                            let delivered = blocked_delivered.take().expect("once");
+                            self.emit_confirmed(&mut mcp, notice, delivered).await;
+                        } else {
+                            self.emit(&mut mcp, notice).await;
+                        }
                     }
                     return;
                 }

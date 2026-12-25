@@ -83,6 +83,19 @@ pub(crate) fn retire_limited(
     publish(store, &marker, reason.as_bytes())
 }
 
+/// No-replay tombstone for an uncertain tool outcome. Published
+/// before the dead letter and before the admission fence clears, so
+/// a crash, redelivery or sweep can never run the turn's tools again;
+/// the dead letter (or its absence, if the crash came first) is
+/// reconciled by the sweep instead of replaying.
+pub(crate) fn retire_uncertain(store: &Store, turn: &str) -> Result<()> {
+    publish(store, &control_root(store, turn)?.join("uncertain"), b"uncertain tool outcome")
+}
+
+pub(crate) fn uncertain(store: &Store, turn: &str) -> bool {
+    control_root(store, turn).is_ok_and(|path| path.join("uncertain").is_dir())
+}
+
 pub(crate) fn retire_ack(store: &Store, turn: &str) -> Result<()> {
     publish(store, &control_root(store, turn)?.join("superseded"), b"superseded ACK")
 }
@@ -102,6 +115,7 @@ pub(crate) fn confirm_stall(store: &Store, turn: &str) -> Result<()> {
 pub(crate) fn stopped(store: &Store, turn: &str) -> bool {
     interrupted(store, turn)
         || superseded(store, turn).unwrap_or(false)
+        || uncertain(store, turn)
 }
 
 // An ACK retirement must not interrupt its own in-channel notice.
