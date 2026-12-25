@@ -447,12 +447,12 @@ fn retire_probe(store: &Store, thread: ThreadId, turn: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Retire an uncertain turn without replaying it: tombstone first,
-/// then the dead letter, then clear only its own admission fence so
-/// queued compound follow-ups proceed. Idempotent across a crash at
-/// any step: a job found beside an existing dead letter is deleted,
-/// never respawned (a second dead-letter publish would also fail
-/// against the immutable first record and wedge the job in the sweep).
+/// Retire an uncertain turn without replaying it (verified
+/// tombstone + dead letter in `webhook_control`), then clear only
+/// its own admission fence so queued compound follow-ups proceed.
+/// On retirement failure the fence stays Blocked: queued follow-ups
+/// park behind it and the sweep retries, instead of the parent job
+/// becoming runnable again with no record of why.
 fn retire_uncertain_job(
     store: &Store,
     thread: ThreadId,
@@ -460,17 +460,12 @@ fn retire_uncertain_job(
     detail: Option<&str>,
     error: Option<&anyhow::Error>,
 ) {
-    if let Err(error) = webhook_control::retire_uncertain(store, turn) {
+    if let Err(error) = webhook_control::retire_uncertain_job(store, turn, detail, error) {
         eprintln!(
-            "webhook uncertain tombstone failed receipt={}: {error:#}",
+            "webhook uncertain retirement failed receipt={}: {error:#}",
             receipt_hash(turn)
         );
-    }
-    if store.has_webhook_dead_letter(turn) {
-        store.delete_webhook_job(turn);
-        store.release_webhook_claim(turn);
-    } else if store.read_webhook_job(turn).ok().flatten().is_some() {
-        store.dead_letter_with_diagnostics(turn, "uncertain_tool_outcome", detail, error);
+        return;
     }
     let _ = crate::recovery::clear_terminal_admission(store, thread, turn);
 }
@@ -1591,6 +1586,109 @@ mod tests {
             retire_uncertain_job(store, id, &turn, None, None);
             assert!(store.read_webhook_job(&turn)?.is_none());
             assert!(store.has_webhook_dead_letter(&turn));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn child_precheck_retires_blocked_parent_before_clearing() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let parent = turn_id("irc", "foreign-parent");
+            let child = turn_id("irc", "foreign-child");
+            let job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":null});
+            store.save_webhook_job(&parent, job.to_string().as_bytes())?;
+            let child_job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":parent});
+            store.save_webhook_job(&child, child_job.to_string().as_bytes())?;
+            Journal::open(store, id)?.write(
+                Entry {
+                    admission_only: true,
+                    turn_id: parent.clone(),
+                    revision: 0,
+                    phase: Phase::Blocked,
+                    lease_until: 0,
+                    attempts: 0,
+                },
+                Some(br#"{"lastTool":"exec","dispatchReturned":true}"#),
+            )?;
+            // The 2026-12-25 race: the parent never reached its own
+            // terminal disposition, so there is no tombstone and no
+            // dead letter when the child's pre-check runs. Clearing
+            // the fence alone would leave the parent job runnable.
+            assert!(!webhook_control::uncertain(store, &parent));
+            assert!(!store.has_webhook_dead_letter(&parent));
+            crate::recovery::precheck_admission(store, id, &child)?;
+            // Parent retired first, then the fence cleared: the
+            // sweep can never replay it, the record is retained,
+            // and the pending notice scan owns telling the channel.
+            assert!(webhook_control::uncertain(store, &parent));
+            assert!(store.has_webhook_dead_letter(&parent));
+            assert!(store.read_webhook_job(&parent)?.is_none());
+            assert!(Journal::open(store, id)?.active().is_none());
+            assert!(store.read_webhook_job(&child)?.is_some());
+            let retained: Value = serde_json::from_slice(&crate::storage::read_record(
+                &store.root().join("webhook-dead-letter-v1").join(&parent),
+                128 * 1024,
+            )?)?;
+            assert_eq!(retained["failureReason"], "uncertain_tool_outcome");
+            let detail = retained["failureDetail"].as_str().unwrap_or_default();
+            assert!(detail.contains("foreign admission"), "{detail}");
+            assert!(detail.contains("dispatch returned"), "{detail}");
+            assert_eq!(
+                pending_uncertain_notice(store, id, "irc", false)?,
+                Some(parent)
+            );
+            // Idempotent: a later pre-check finds nothing to retire.
+            crate::recovery::precheck_admission(store, id, &child)
+        })
+    }
+
+    #[test]
+    fn failed_parent_retirement_parks_child_behind_blocked_journal() -> Result<()> {
+        use crate::journal::{Entry, Journal, Phase};
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let parent = turn_id("irc", "parked-parent");
+            let child = turn_id("irc", "parked-child");
+            let job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":null});
+            store.save_webhook_job(&parent, job.to_string().as_bytes())?;
+            let child_job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":parent});
+            store.save_webhook_job(&child, child_job.to_string().as_bytes())?;
+            Journal::open(store, id)?.write(
+                Entry {
+                    admission_only: true,
+                    turn_id: parent.clone(),
+                    revision: 0,
+                    phase: Phase::Blocked,
+                    lease_until: 0,
+                    attempts: 0,
+                },
+                Some(br#"{"lastTool":"exec"}"#),
+            )?;
+            // A dead-letter destination that cannot be published:
+            // retirement must fail closed, leaving the journal
+            // Blocked and the parent job retained, not cleared.
+            let dead = store.root().join("webhook-dead-letter-v1");
+            std::fs::create_dir_all(&dead)?;
+            std::fs::write(dead.join(&parent), b"not a record")?;
+            crate::recovery::precheck_admission(store, id, &child)?;
+            assert!(webhook_control::uncertain(store, &parent));
+            assert!(!store.has_webhook_dead_letter(&parent));
+            assert!(store.read_webhook_job(&parent)?.is_some());
+            assert_eq!(
+                Journal::open(store, id)?.active().map(|e| e.phase),
+                Some(Phase::Blocked)
+            );
+            assert!(queued_for_recovery(store, id, &child)?);
+            // Once publication works again the retry retires the
+            // parent and only then clears the fence.
+            std::fs::remove_file(dead.join(&parent))?;
+            crate::recovery::precheck_admission(store, id, &child)?;
+            assert!(store.has_webhook_dead_letter(&parent));
+            assert!(store.read_webhook_job(&parent)?.is_none());
+            assert!(Journal::open(store, id)?.active().is_none());
+            assert!(store.read_webhook_job(&child)?.is_some());
             Ok(())
         })
     }
