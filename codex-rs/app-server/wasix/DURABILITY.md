@@ -12,6 +12,13 @@ the store. Treat stored conversations and tool output as sensitive. All
 authorized WebSocket clients share the same storage. Thread IDs do not
 provide tenant isolation.
 
+Ordinary webhook turns also checkpoint completed model/tool steps at each
+inference boundary, and checkpoint the staged final turn before publication.
+A crash after a recorded tool result resumes from that boundary; a crash
+after the final answer commits the staged turn without sampling or dispatching
+tools again. A crash inside an unrecorded tool dispatch remains uncertain and
+dead-letters rather than replaying the tool.
+
 [Persistent mode](PERSISTENT.md) also saves checkpoints for unfinished
 interactive turns. A disconnect can leave work running. Use
 [recovery status and cancellation](PERSISTENT.md#check-recovery-after-a-disconnect)

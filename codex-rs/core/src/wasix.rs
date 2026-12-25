@@ -50,7 +50,9 @@ impl FailureStage {
         }
         match error.downcast_ref::<ApiError>() {
             Some(ApiError::ServerOverloaded { .. }) => ("server_overloaded", None),
-            Some(ApiError::RateLimit(_) | ApiError::RateLimitExceeded { .. }) => ("rate_limit", None),
+            Some(ApiError::RateLimit(_) | ApiError::RateLimitExceeded { .. }) => {
+                ("rate_limit", None)
+            }
             Some(ApiError::ContextWindowExceeded) => ("context_window_exceeded", None),
             Some(ApiError::Api { status, .. }) => ("api_error", Some(status.as_u16())),
             Some(ApiError::Stream(_)) => ("stream_error", None),
@@ -77,24 +79,37 @@ pub(crate) const MID_TURN_COMPACT_BYTES: usize = 3 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleLimit {
     Context,
-    UsageLimitReached { resets_at: Option<chrono::DateTime<chrono::Utc>> },
-    RateLimit { retry_at: Option<chrono::DateTime<chrono::Utc>> },
+    UsageLimitReached {
+        resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    RateLimit {
+        retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
     Authorization,
     Overloaded,
     Quota,
     /// Deterministic provider rejection (e.g. HTTP 400/404): resending
     /// the identical request cannot succeed, so never retry it.
-    ProviderRejected { status: Option<u16> },
+    ProviderRejected {
+        status: Option<u16>,
+    },
 }
 
 impl std::fmt::Display for SampleLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let deadline = match self {
             Self::Context => return f.write_str("context full"),
-            Self::Authorization => return f.write_str("Model authorization failed. Check your credentials and access."),
+            Self::Authorization => {
+                return f
+                    .write_str("Model authorization failed. Check your credentials and access.");
+            }
             Self::Overloaded => return f.write_str("Model server overloaded. Try again later."),
-            Self::Quota => return f.write_str("Model quota exceeded. Check your plan and billing."),
-            Self::ProviderRejected { status: Some(status) } => {
+            Self::Quota => {
+                return f.write_str("Model quota exceeded. Check your plan and billing.");
+            }
+            Self::ProviderRejected {
+                status: Some(status),
+            } => {
                 return write!(f, "Model provider rejected the request (HTTP {status}).");
             }
             Self::ProviderRejected { status: None } => {
@@ -124,25 +139,42 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
-use codex_api::{ResponsesApiRequest, ResponsesApiTools};
-use codex_hooks::{
-    HookPayload, HookResult, Hooks, after_agent_payload,
-    lifecycle::{Lifecycle, Session},
-};
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use codex_api::ResponsesApiRequest;
+use codex_api::ResponsesApiTools;
+use codex_hooks::HookPayload;
+use codex_hooks::HookResult;
+use codex_hooks::Hooks;
+use codex_hooks::after_agent_payload;
+use codex_hooks::lifecycle::Lifecycle;
+use codex_hooks::lifecycle::Session;
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::CallToolResult;
-use codex_protocol::models::{
-    BaseInstructions, ContentItem, ContentItemKind, FunctionCallOutputPayload,
-    InternalChatMessageMetadataPassthrough, ResponseInputItem, ResponseItem, input_text,
-};
-use heartbeat::{HEARTBEAT_CONTENT_KIND, Heartbeat, UserInputOrigin};
+use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::InternalChatMessageMetadataPassthrough;
+use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::input_text;
+use heartbeat::HEARTBEAT_CONTENT_KIND;
+use heartbeat::Heartbeat;
+use heartbeat::UserInputOrigin;
 use reqwest::Response;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use turn_loop::{Continuation, NextStep, SamplingRequestResult, Step, TurnRuntime};
+use turn_loop::Continuation;
+use turn_loop::NextStep;
+use turn_loop::SamplingRequestResult;
+use turn_loop::Step;
+use turn_loop::TurnRuntime;
 pub use wasix_progress::TurnProgress;
 
 pub const HEARTBEAT_TRIGGER: &str = "automation_heartbeat_scheduled";
@@ -614,6 +646,7 @@ pub struct StagedTurn {
     pub history_replaced: bool,
     pub public_input: Option<Vec<Value>>,
     pub event_receipts: Vec<String>,
+    pub progress: TurnProgress,
     history: Vec<ResponseItem>,
     payload: HookPayload,
     pub hooks: Hooks,
@@ -625,6 +658,9 @@ impl StagedTurn {
         event.last_assistant_message.as_deref().unwrap_or_default()
     }
 
+    pub fn checkpoint_answer(&self) -> String {
+        self.answer().to_owned()
+    }
     pub fn input_messages(&self) -> &[String] {
         let codex_hooks::HookEvent::AfterAgent { event } = &self.payload.hook_event;
         &event.input_messages
@@ -863,13 +899,46 @@ impl CodexThread {
         ensure!(!aborted.is_cancelled(), "nested execution stopped");
         session.stop(turn_id, &answer).await?;
         let event_receipts = turn.progress.event_receipts();
+        let progress = turn.progress.clone();
         turn.progress.append_to(&mut turn.history);
         Ok(StagedTurn {
             history_replaced: turn.history_replaced,
             public_input,
             event_receipts,
+            progress,
             history: turn.history,
             payload: after_agent_payload(self.id, turn_id, turn.input, answer),
+            hooks: self.hooks.clone(),
+        })
+    }
+
+    /// Rebuild a terminal event turn from its durable progress checkpoint.
+    /// No sampling or tool dispatch occurs; recorded calls stay recorded.
+    pub fn restore_event_staged(
+        &self,
+        turn_id: &str,
+        item: ResponseItem,
+        progress: TurnProgress,
+        answer: String,
+    ) -> Result<StagedTurn> {
+        ensure!(is_mcp_event(&item), "invalid MCP event");
+        let event_receipts = progress.event_receipts();
+        let history_replaced = progress.compacted.is_some();
+        let mut history = if let Some(replacement) = &progress.compacted {
+            replacement.clone()
+        } else {
+            let mut history = self.history.clone();
+            history.push(item);
+            history
+        };
+        progress.clone().append_to(&mut history);
+        Ok(StagedTurn {
+            history_replaced,
+            public_input: Some(vec![]),
+            event_receipts,
+            progress,
+            history,
+            payload: after_agent_payload(self.id, turn_id, vec![], answer),
             hooks: self.hooks.clone(),
         })
     }
@@ -943,9 +1012,9 @@ fn code_mode_public_items(
     parts: &[codex_protocol::models::FunctionCallOutputContentItem],
 ) -> Result<Value> {
     use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as Public;
-    use codex_protocol::models::{
-        AudioReference, FunctionCallOutputContentItem as Part, ImageReference,
-    };
+    use codex_protocol::models::AudioReference;
+    use codex_protocol::models::FunctionCallOutputContentItem as Part;
+    use codex_protocol::models::ImageReference;
     let mut items = Vec::with_capacity(parts.len());
     for part in parts {
         items.push(match part {
@@ -1167,12 +1236,8 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
                 .cloned()
                 .chain(self.progress.items().cloned())
                 .collect();
-            match wasix_compact::compact_items(
-                self.model,
-                self.nested.turn.thread_id,
-                &combined,
-            )
-            .await
+            match wasix_compact::compact_items(self.model, self.nested.turn.thread_id, &combined)
+                .await
             {
                 Ok(replacement) => {
                     self.history = replacement;
@@ -1229,7 +1294,11 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
         }
         let mut answers = vec![];
         for item in calls {
-            answers.push(self.dispatch(item).await.context(FailureStage::ToolDispatch)?);
+            answers.push(
+                self.dispatch(item)
+                    .await
+                    .context(FailureStage::ToolDispatch)?,
+            );
         }
         let completed_tools = !answers.is_empty();
         self.progress.record(output, answers);
@@ -1298,7 +1367,8 @@ impl<T: RemoteTools> TurnRuntime for RemoteTurn<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_hooks::{HookResult, lifecycle::HookEventName};
+    use codex_hooks::HookResult;
+    use codex_hooks::lifecycle::HookEventName;
     use std::time::Duration;
 
     const WHEN: &str = "2026-09-23T00:00:00Z";

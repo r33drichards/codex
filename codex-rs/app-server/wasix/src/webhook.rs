@@ -8,27 +8,44 @@
 //! subscription auto-suspended, losing messages. The durable thread
 //! remains the receipt; the persisted job lets a sweep replay a turn
 //! whose worker died after the ack.
-use crate::{events, mcp::Mcp, millis, model::Provider, storage::Store, thread::Thread};
+use crate::events;
+use crate::mcp::Mcp;
+use crate::millis;
+use crate::model::Provider;
+use crate::storage::Store;
+use crate::thread::Thread;
 use crate::webhook_control;
-use crate::webhook_progress::{Notice, Progress};
-use anyhow::{Context, Result, ensure};
-use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::DefaultBodyLimit,
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
-};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use codex_core::{SampleLimit, TurnEvent};
+use crate::webhook_progress::Notice;
+use crate::webhook_progress::Progress;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::post;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use codex_core::SampleLimit;
+use codex_core::TurnEvent;
 use codex_hooks::Hooks;
 use codex_protocol::ThreadId;
 use ring::hmac;
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use std::{env, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, mpsc};
+use serde_json::Map;
+use serde_json::Value;
+use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
+use std::env;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const MAX_BODY: usize = 32 * 1024;
@@ -382,16 +399,27 @@ fn limit_reason(limit: SampleLimit) -> &'static str {
 
 fn retry_contention(error: &anyhow::Error) -> bool {
     !error.is::<crate::recovery::UncertainWebhook>()
-        && (error.is::<crate::recovery::TurnBusy>() || error.is::<crate::storage::StaleThread>())
+        && (error.is::<crate::recovery::TurnBusy>()
+            || error.is::<crate::recovery::ResumePending>()
+            || error.is::<crate::storage::StaleThread>())
 }
 
 // A dead letter removes the job, not the journal. Check the latter even
 // on an empty sweep. The DLQ establishes routing, never completion.
-fn idle_block(store: &Store, thread: ThreadId, scope: &str, claim: bool) -> Result<Option<(String, Notice)>> {
-    use crate::journal::{Journal, Phase};
+fn idle_block(
+    store: &Store,
+    thread: ThreadId,
+    scope: &str,
+    claim: bool,
+) -> Result<Option<(String, Notice)>> {
+    use crate::journal::Journal;
+    use crate::journal::Phase;
     let mut journal = Journal::open(store, thread)?;
-    let Some(entry) = journal.active() else { return Ok(None) };
-    if !entry.admission_only || entry.phase != Phase::Blocked
+    let Some(entry) = journal.active() else {
+        return Ok(None);
+    };
+    if !entry.admission_only
+        || entry.phase != Phase::Blocked
         || entry.lease_until > chrono::Utc::now().timestamp()
     {
         return Ok(None);
@@ -535,7 +563,8 @@ fn queued_for_recovery(store: &Store, thread: ThreadId, turn: &str) -> Result<bo
     };
     let journal = crate::journal::Journal::open(store, thread)?;
     Ok(journal.active().is_some_and(|entry| {
-        entry.phase == crate::journal::Phase::Blocked && entry.turn_id != turn
+        entry.turn_id != turn
+            && (entry.phase == crate::journal::Phase::Blocked || entry.checkpointed)
     }))
 }
 
@@ -589,12 +618,21 @@ fn take_topic(
 
 // A stop received on any replica uses the shared journal, not that
 // replica's task list. Never cancel other deliveries from this route.
-fn stop_active_delivery(store: &Store, thread_id: ThreadId, scope: &str, delivery: &str) -> Result<()> {
+fn stop_active_delivery(
+    store: &Store,
+    thread_id: ThreadId,
+    scope: &str,
+    delivery: &str,
+) -> Result<()> {
     let thread = thread_id.to_string();
     let target = match crate::recovery::active_turn(store, thread_id)? {
-        Some(id) if store.read_webhook_job(&id)?.is_some_and(|job| {
-            job["scope"] == scope && job["threadId"] == thread.as_str() && job["trust"] == true
-        }) => Some(id),
+        Some(id)
+            if store.read_webhook_job(&id)?.is_some_and(|job| {
+                job["scope"] == scope && job["threadId"] == thread.as_str() && job["trust"] == true
+            }) =>
+        {
+            Some(id)
+        }
         _ => None,
     };
     webhook_control::stop_delivery(store, delivery, target.as_deref(), &[])
@@ -845,10 +883,11 @@ impl Receiver {
             // Do not spend the crash-loop budget while serialized behind
             // another worker. Reconcile expired owners before checking for
             // a blocked parent. The sweep picks parked jobs up after cancel.
-            let admission = crate::recovery::precheck_admission(
-                &receiver.store, receiver.thread_id, &turn,
-            );
-            if admission.as_ref().is_err_and(|e| e.is::<crate::recovery::TurnBusy>())
+            let admission =
+                crate::recovery::precheck_admission(&receiver.store, receiver.thread_id, &turn);
+            if admission
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::recovery::TurnBusy>())
                 || queued_for_recovery(&receiver.store, receiver.thread_id, &turn).unwrap_or(false)
             {
                 heartbeat.abort();
@@ -877,7 +916,16 @@ impl Receiver {
                         () = receiver.wait_for_stop(&turn) => break None,
                     }
                 } else {
-                    receiver.run(&turn, event.clone(), trust, &hash, &mut progress, &mut counted).await
+                    receiver
+                        .run(
+                            &turn,
+                            event.clone(),
+                            trust,
+                            &hash,
+                            &mut progress,
+                            &mut counted,
+                        )
+                        .await
                 };
                 if let Err(error) = &result {
                     if error.is::<SpawnLimit>() {
@@ -928,8 +976,7 @@ impl Receiver {
                     break Some(Err(
                         "blocked: an earlier turn needs recovery cancel \
                          (thread/recovery/cancel); message dead-lettered"
-                            .into(),
-                    ));
+                        .into()));
                 }
                 if result.as_ref().is_err_and(|e| e.is::<crate::recovery::UncertainWebhook>()) {
                     failure_reason = "uncertain_tool_outcome";
@@ -1009,6 +1056,11 @@ impl Receiver {
                     }
                 }
                 Disposition::Delete => {
+                    let _ = crate::recovery::clear_own_admission(
+                        &receiver.store,
+                        receiver.thread_id,
+                        &turn,
+                    );
                     receiver.store.delete_webhook_job(&turn);
                     receiver.store.release_webhook_claim(&turn);
                 }
@@ -1017,7 +1069,14 @@ impl Receiver {
                 let notice = match &outcome {
                     Some(Ok(())) => Notice::Completed,
                     Some(Err(_)) if failure_reason == "context_full" => Notice::ContextFull,
-                    Some(Err(_)) if matches!(failure_reason, "blocked_admission" | "uncertain_tool_outcome") => Notice::Blocked,
+                    Some(Err(_))
+                        if matches!(
+                            failure_reason,
+                            "blocked_admission" | "uncertain_tool_outcome"
+                        ) =>
+                    {
+                        Notice::Blocked
+                    }
                     Some(Err(_)) => retired_limit.map(Notice::Limit).unwrap_or(Notice::Failed),
                     None => Notice::Stopped,
                 };
@@ -1122,7 +1181,11 @@ impl Receiver {
             match sweep_decision(
                 webhook_control::stopped(&self.store, &turn),
                 self.committed(&turn).unwrap_or(false),
-                self.store.webhook_spawn_count(&turn),
+                if crate::recovery::has_terminal_checkpoint(&self.store, self.thread_id, &turn) {
+                    0
+                } else {
+                    self.store.webhook_spawn_count(&turn)
+                },
             ) {
                 SweepDecision::Delete => {
                     self.store.delete_webhook_job(&turn);
@@ -1245,8 +1308,12 @@ impl Receiver {
             && let Some(n) = input["data"]["text"].as_str().and_then(crate::webhook_ack::probe)
             && let Some(job) = self.store.read_webhook_job(id)?
             && job["scope"] == self.scope()
-            && crate::webhook_ack::answered(&job, &receipt_hash(&self.scope()), n,
-                &self.store.load(self.thread_id)?.turns)
+            && crate::webhook_ack::answered(
+                &job,
+                &receipt_hash(&self.scope()),
+                n,
+                &self.store.load(self.thread_id)?.turns,
+            )
             && retire_probe(&self.store, self.thread_id, id)?
         {
             if let Some(route) = progress_route.take() {
@@ -1261,8 +1328,16 @@ impl Receiver {
         // in); enable_tools only gates the remote MCP inventory. Passing
         // raw Mcp here left webhook turns with no QuickJS at all.
         let mut execution = crate::recovery::Execution::new(thread.effort, started)?;
-        if let Err(error) = execution.start_ordinary(&thread, id) {
-            if (error.is::<crate::recovery::BlockedTurn>() || error.is::<crate::recovery::UncertainWebhook>())
+        if let Err(error) = execution.start_checkpointed(
+            &thread,
+            &provider,
+            id,
+            started,
+            &self.scope(),
+            trust_operator,
+        ) {
+            if (error.is::<crate::recovery::BlockedTurn>()
+                || error.is::<crate::recovery::UncertainWebhook>())
                 && let Some(route) = progress_route.take()
             {
                 // One blocked notice on the already-open shared
@@ -1286,6 +1361,33 @@ impl Receiver {
         // consumed or retired this receipt. Re-check under our own fence.
         if webhook_control::stopped(&self.store, id) || self.committed(id)? {
             return execution.finish();
+        }
+        if let Some(terminal) = execution.terminal() {
+            // Commit-only resume: no model sample and no tool dispatch.
+            if let Some(cells) = execution.cells() {
+                thread.restore_code_mode(cells)?;
+            }
+            thread.effort = terminal.effort;
+            thread.model = Some(terminal.model.clone());
+            let progress = execution.progress().context("missing terminal progress")?;
+            let staged = thread
+                .core
+                .restore_event_staged(id, item, progress, terminal.answer)?;
+            let result = async {
+                execution.before_commit(&thread)?;
+                thread.commit(staged, &terminal.completed).await?;
+                execution.finish()
+            }
+            .await;
+            return match result {
+                Err(error) if !self.committed(id).unwrap_or(false) => {
+                    Err(error.context(crate::recovery::ResumePending))
+                }
+                result => result,
+            };
+        }
+        if let Some(cells) = execution.cells() {
+            thread.restore_code_mode(cells)?;
         }
         // Only charge an admitted execution, once across transient retries.
         if !*counted {
@@ -1315,7 +1417,11 @@ impl Receiver {
         // On a failed stage the TurnProgress and its receipt list are
         // dropped. Keep exactly the deliveries handed into this model turn,
         // not every job that happened to queue behind it.
-        let mut consumed_follow_ups = Vec::new();
+        let mut consumed_follow_ups = execution
+            .progress()
+            .map(|p| p.event_receipts())
+            .unwrap_or_default();
+        let seed_items = execution.progress().map(|p| p.public).unwrap_or_default();
         let (staged, items) = {
             let mut tools = crate::tools::Tools::new(
                 &remote,
@@ -1333,12 +1439,15 @@ impl Receiver {
             }
             let run = thread.core.stage_event(id, &model, &mut tools, item, tx);
             let collect = async {
-                let mut items = Vec::new();
+                let mut items = seed_items;
                 while let Some(evt) = rx.recv().await {
                     match evt {
                         TurnEvent::Completed(item) => items.push(item),
                         TurnEvent::Reconnecting(_) => {
                             let _ = retry_tx.try_send(());
+                        }
+                        TurnEvent::Checkpoint(ack) => {
+                            let _ = ack.send(items.clone());
                         }
                         _ => {}
                     }
@@ -1361,7 +1470,12 @@ impl Receiver {
                             &format!("consumed by {id} before {reason}; verify effects before resending"),
                         )?;
                     }
-                    webhook_control::retire_limited(&self.store, id, reason, &format!("{error:#}"))?;
+                    webhook_control::retire_limited(
+                        &self.store,
+                        id,
+                        reason,
+                        &format!("{error:#}"),
+                    )?;
                     execution.finish()
                 };
                 if let Err(cause) = retire() {
@@ -1370,6 +1484,11 @@ impl Receiver {
                     return Err(execution.uncertain(error.context(cause)));
                 }
                 return Err(error);
+            }
+            Err(error) if execution.checkpoint_safe() => {
+                // Recorded tools will not replay; resume from the
+                // inference-boundary checkpoint on the next attempt.
+                return Err(error.context(crate::recovery::ResumePending));
             }
             Err(error) if execution.ordinary_effects_started() => {
                 println!(
@@ -1396,13 +1515,30 @@ impl Receiver {
             "webhookFollowUpReceipts": &staged.event_receipts,
             "startedAt":started,"completedAt":millis()/1000
         });
-        ensure!(!webhook_control::stopped(&self.store, id), "webhook turn stopped");
+        ensure!(
+            !webhook_control::stopped(&self.store, id),
+            "webhook turn stopped"
+        );
+        if let Err(error) = execution.record_terminal(
+            staged.progress.clone(),
+            crate::recovery::Terminal {
+                completed: completed.clone(),
+                answer: staged.answer().to_owned(),
+                model: model.model.clone(),
+                effort: thread.effort,
+            },
+        ) {
+            eprintln!("webhook terminal checkpoint failed receipt={hash}: {error:#}");
+        }
         let result = async {
             execution.before_commit(&thread)?;
             thread.commit(staged, &completed).await?;
             execution.finish()
         }.await;
         match result {
+            Err(error) if execution.terminal().is_some() => {
+                Err(error.context(crate::recovery::ResumePending))
+            }
             Err(error) if execution.ordinary_effects_started() => {
                 // As above: known outcome, dead-letter + notice, but
                 // never park the thread behind this turn's journal.
@@ -1451,8 +1587,14 @@ mod tests {
     fn sample_limits_are_distinct_from_untrusted_tool_text() {
         for (limit, reason) in [
             (SampleLimit::Context, "context_full"),
-            (SampleLimit::UsageLimitReached { resets_at: None }, "usage_limit_reached"),
-            (SampleLimit::RateLimit { retry_at: None }, "rate_limit_exceeded"),
+            (
+                SampleLimit::UsageLimitReached { resets_at: None },
+                "usage_limit_reached",
+            ),
+            (
+                SampleLimit::RateLimit { retry_at: None },
+                "rate_limit_exceeded",
+            ),
         ] {
             let error = anyhow::Error::new(limit).context("sampling");
             assert_eq!(error.downcast_ref::<SampleLimit>().copied().map(limit_reason), Some(reason));
@@ -1462,17 +1604,29 @@ mod tests {
 
     #[test]
     fn empty_sweep_warns_without_proof_and_clears_only_after_receipt() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
-        use crate::storage::tests::{completed, messages, with_store};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
+        use crate::storage::tests::completed;
+        use crate::storage::tests::messages;
+        use crate::storage::tests::with_store;
         with_store(|store, id| {
             store.create(id)?;
             let turn = turn_id("irc", "status");
             let job = json!({"scope":"irc","threadId":id.to_string(),"queuedBehind":null});
             store.save_webhook_job(&turn, job.to_string().as_bytes())?;
-            Journal::open(store, id)?.write(Entry {
-                admission_only: true, turn_id: turn.clone(), revision: 0,
-                phase: Phase::Blocked, lease_until: 0, attempts: 0,
-            }, Some(br#"{"lastTool":"exec"}"#))?;
+            Journal::open(store, id)?.write(
+                Entry {
+                    admission_only: true,
+                    checkpointed: false,
+                    turn_id: turn.clone(),
+                    revision: 0,
+                    phase: Phase::Blocked,
+                    lease_until: 0,
+                    attempts: 0,
+                },
+                Some(br#"{"lastTool":"exec"}"#),
+            )?;
             store.dead_letter_webhook_job(&turn, "uncertain_tool_outcome", None);
             assert!(store.read_webhook_job(&turn)?.is_none());
             assert!(idle_block(store, id, "other", true)?.is_none());
@@ -1501,17 +1655,27 @@ mod tests {
 
     #[test]
     fn idle_sweep_preserves_live_and_persistent_blocks() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         for (admission_only, lease_until) in [(false, 0), (true, i64::MAX)] {
             crate::storage::tests::with_store(|store, id| {
                 store.create(id)?;
                 let turn = turn_id("irc", "protected");
                 let job = json!({"scope":"irc","threadId":id.to_string()});
                 store.save_webhook_job(&turn, job.to_string().as_bytes())?;
-                Journal::open(store, id)?.write(Entry {
-                    admission_only, turn_id: turn.clone(), revision: 0,
-                    phase: Phase::Blocked, lease_until, attempts: 0,
-                }, Some(b"{}"))?;
+                Journal::open(store, id)?.write(
+                    Entry {
+                        admission_only,
+                        checkpointed: false,
+                        turn_id: turn.clone(),
+                        revision: 0,
+                        phase: Phase::Blocked,
+                        lease_until,
+                        attempts: 0,
+                    },
+                    Some(b"{}"),
+                )?;
                 webhook_control::retire_ack(store, &turn)?;
                 assert!(idle_block(store, id, "irc", true)?.is_none());
                 assert!(Journal::open(store, id)?.active().is_some());
@@ -1523,19 +1687,25 @@ mod tests {
 
     #[test]
     fn stale_probe_retires_own_uncertain_exec_without_replay() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let turn = turn_id("irc", "probe");
             store.save_webhook_job(&turn, br#"{"queuedBehind":"parent"}"#)?;
-            Journal::open(store, id)?.write(Entry {
-                admission_only: true,
-                turn_id: turn.clone(),
-                revision: 0,
-                phase: Phase::Tools,
-                lease_until: chrono::Utc::now().timestamp() - 10800,
-                attempts: 0,
-            }, Some(br#"{"lastTool":"exec"}"#))?;
+            Journal::open(store, id)?.write(
+                Entry {
+                    admission_only: true,
+                    checkpointed: false,
+                    turn_id: turn.clone(),
+                    revision: 0,
+                    phase: Phase::Tools,
+                    lease_until: chrono::Utc::now().timestamp() - 10800,
+                    attempts: 0,
+                },
+                Some(br#"{"lastTool":"exec"}"#),
+            )?;
             crate::recovery::precheck_admission(store, id, &turn)?;
             assert_eq!(Journal::open(store, id)?.active().unwrap().phase, Phase::Blocked);
             assert!(retire_probe(store, id, &turn)?);
@@ -1548,7 +1718,9 @@ mod tests {
 
     #[test]
     fn uncertain_tombstone_retires_without_replay_or_wedging_compound() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let turn = turn_id("irc", "compound-parent");
@@ -1560,6 +1732,7 @@ mod tests {
             Journal::open(store, id)?.write(
                 Entry {
                     admission_only: true,
+                    checkpointed: false,
                     turn_id: turn.clone(),
                     revision: 0,
                     phase: Phase::Blocked,
@@ -1592,7 +1765,9 @@ mod tests {
 
     #[test]
     fn child_precheck_retires_blocked_parent_before_clearing() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let parent = turn_id("irc", "foreign-parent");
@@ -1604,6 +1779,7 @@ mod tests {
             Journal::open(store, id)?.write(
                 Entry {
                     admission_only: true,
+                    checkpointed: false,
                     turn_id: parent.clone(),
                     revision: 0,
                     phase: Phase::Blocked,
@@ -1646,7 +1822,9 @@ mod tests {
 
     #[test]
     fn failed_parent_retirement_parks_child_behind_blocked_journal() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let parent = turn_id("irc", "parked-parent");
@@ -1658,6 +1836,7 @@ mod tests {
             Journal::open(store, id)?.write(
                 Entry {
                     admission_only: true,
+                    checkpointed: false,
                     turn_id: parent.clone(),
                     revision: 0,
                     phase: Phase::Blocked,
@@ -1723,35 +1902,48 @@ mod tests {
 
     #[test]
     fn queued_follow_ups_wait_across_blocked_owner_changes() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let mut journal = Journal::open(store, id)?;
             let parent = turn_id("irc", "a");
             let child = turn_id("irc", "b");
             let later = turn_id("irc", "c");
-            store.save_webhook_job(&child, &serde_json::to_vec(&json!({"queuedBehind":parent}))?)?;
+            store.save_webhook_job(
+                &child,
+                &serde_json::to_vec(&json!({"queuedBehind":parent}))?,
+            )?;
             store.save_webhook_job(&later, b"{}")?;
-            journal.write(Entry {
-                admission_only: true,
-                turn_id: parent,
-                revision: 0,
-                phase: Phase::Blocked,
-                lease_until: 0,
-                attempts: 0,
-            }, Some(b"{}"))?;
+            journal.write(
+                Entry {
+                    admission_only: true,
+                    checkpointed: false,
+                    turn_id: parent,
+                    revision: 0,
+                    phase: Phase::Blocked,
+                    lease_until: 0,
+                    attempts: 0,
+                },
+                Some(b"{}"),
+            )?;
             assert!(queued_for_recovery(store, id, &child)?);
             assert!(!queued_for_recovery(store, id, &later)?);
             journal.clear()?;
             assert!(!queued_for_recovery(store, id, &child)?);
-            journal.write(Entry {
-                admission_only: true,
-                turn_id: later.clone(),
-                revision: 0,
-                phase: Phase::Blocked,
-                lease_until: 0,
-                attempts: 0,
-            }, Some(b"{}"))?;
+            journal.write(
+                Entry {
+                    admission_only: true,
+                    checkpointed: false,
+                    turn_id: later.clone(),
+                    revision: 0,
+                    phase: Phase::Blocked,
+                    lease_until: 0,
+                    attempts: 0,
+                },
+                Some(b"{}"),
+            )?;
             for _ in 0..=MAX_JOB_SPAWNS {
                 assert!(queued_for_recovery(store, id, &child)?);
             }
@@ -1767,7 +1959,9 @@ mod tests {
 
     #[test]
     fn cross_worker_stop_keeps_queued_follow_up_and_duplicate_cannot_stop_it() -> Result<()> {
-        use crate::journal::{Entry, Journal, Phase};
+        use crate::journal::Entry;
+        use crate::journal::Journal;
+        use crate::journal::Phase;
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
             let peer = Store::new(store.root().parent().unwrap().to_path_buf())?;
@@ -1781,6 +1975,7 @@ mod tests {
             store.save_webhook_job(&b, &bytes)?;
             let mut owner = Entry {
                 admission_only: true,
+                checkpointed: false,
                 turn_id: a.clone(),
                 revision: 0,
                 phase: Phase::Running,
@@ -1833,7 +2028,9 @@ mod tests {
     fn webhook_topic_is_scoped_and_removed_from_history() {
         let sources = parse_sources(r#"[{"name":"message.created","source":"weechat",
             "secret":"s","thread":"t","filter":{"channel_id":"irc.test.#dev"},
-            "topicInstructions":true}]"#).unwrap();
+            "topicInstructions":true}]"#,
+        )
+        .unwrap();
         let route = &sources[0];
         assert!(route.topic_instructions);
         assert!(!route.trust_operator);
@@ -1845,8 +2042,15 @@ mod tests {
             ("irc.test.#dev", true, "a\nb", None),
             ("irc.test.#dev", true, &"x".repeat(2049), None),
         ] {
-            let mut event = json!({"data":{"channel_id":channel,"topic_instructions":topic,"text":"hi"}});
-            let result = take_topic(&route.source, &route.name, &route.filter, enabled, &mut event);
+            let mut event =
+                json!({"data":{"channel_id":channel,"topic_instructions":topic,"text":"hi"}});
+            let result = take_topic(
+                &route.source,
+                &route.name,
+                &route.filter,
+                enabled,
+                &mut event,
+            );
             assert_eq!(result.as_deref(), expected);
             assert_eq!(event["data"], json!({"channel_id":channel,"text":"hi"}));
         }

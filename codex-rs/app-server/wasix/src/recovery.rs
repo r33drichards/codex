@@ -5,26 +5,36 @@
 //! An expired writer cannot dispatch a tool or commit after losing its lease.
 mod mcp;
 
-use crate::{
-    input,
-    journal::{Entry, Journal, Phase},
-    mcp::Mcp,
-    model::Provider,
-    reasoning::{Effort, Reasoning},
-    storage::Store,
-    thread::Thread,
-    turn,
-};
-use anyhow::{Context, Result, ensure};
+use crate::input;
+use crate::journal::Entry;
+use crate::journal::Journal;
+use crate::journal::Phase;
+use crate::mcp::Mcp;
+use crate::model::Provider;
+use crate::reasoning::Effort;
+use crate::reasoning::Reasoning;
+use crate::storage::Store;
+use crate::thread::Thread;
+use crate::turn;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
 use chrono::Utc;
-use codex_core::{TurnInput, TurnProgress};
+use codex_core::TurnInput;
+use codex_core::TurnProgress;
 use codex_hooks::Hooks;
 use codex_protocol::ThreadId;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
-use tokio::time::{Duration, sleep, timeout};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
+use std::sync::Arc;
+use std::sync::Mutex;
+use tokio::time::Duration;
+use tokio::time::sleep;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 const LEASE_SECS: i64 = 15;
@@ -118,9 +128,31 @@ async fn login(provider: &Provider) -> Result<Option<Uuid>> {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OrdinaryMeta {
+    pub scope: String,
+    pub trust: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Terminal {
+    pub completed: Value,
+    pub answer: String,
+    pub model: String,
+    pub effort: Option<Effort>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordinary: Option<OrdinaryMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<Terminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dispatch_returned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<mcp::Batch>,
     original: Original,
@@ -236,12 +268,16 @@ impl Drop for Lease {
         if let Ok(mut journal) = self.fence.0.lock()
             && let Some(mut entry) = journal.active().cloned()
         {
-            if entry.admission_only && entry.phase != Phase::Tools {
+            if entry.admission_only && !entry.checkpointed && entry.phase != Phase::Tools {
                 let _ = journal.clear();
                 return;
             }
-            entry.phase = if entry.phase == Phase::Tools || entry.attempts >= MAX_RECOVERIES {
+            entry.phase = if entry.phase == Phase::Tools
+                || (entry.attempts >= MAX_RECOVERIES && entry.phase != Phase::Committing)
+            {
                 Phase::Blocked
+            } else if entry.phase == Phase::Committing {
+                Phase::Committing
             } else {
                 Phase::Ready
             };
@@ -257,7 +293,7 @@ pub(crate) struct Execution {
     pub(crate) options: turn::Options,
     reasoning: Reasoning,
     recovery: Option<(Lease, Saved)>,
-    admission: Option<Lease>,
+    admission: Option<(Lease, Option<Saved>)>,
 }
 
 #[derive(Debug)]
@@ -269,6 +305,15 @@ impl std::fmt::Display for TurnBusy {
     }
 }
 impl std::error::Error for TurnBusy {}
+
+#[derive(Debug)]
+pub(crate) struct ResumePending;
+impl std::fmt::Display for ResumePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("checkpointed turn will resume without replaying recorded tools")
+    }
+}
+impl std::error::Error for ResumePending {}
 
 #[derive(Debug)]
 pub(crate) struct UncertainWebhook;
@@ -306,6 +351,13 @@ impl std::error::Error for BlockedTurn {}
 /// turn's own blocked record, `BlockedTurn` for another turn's.
 fn admission(entry: Option<Entry>, turn_id: &str) -> Result<()> {
     match entry {
+        Some(entry) if entry.checkpointed && entry.phase != Phase::Blocked => {
+            if entry.turn_id == turn_id && entry.lease_until <= Utc::now().timestamp() {
+                Ok(())
+            } else {
+                Err(TurnBusy.into())
+            }
+        }
         None => Ok(()),
         Some(entry) if entry.phase == Phase::Blocked && entry.turn_id == turn_id => {
             Err(UncertainWebhook.into())
@@ -389,7 +441,10 @@ fn reconcile_for_admission(
 pub(crate) fn precheck_admission(store: &Store, id: ThreadId, turn_id: &str) -> Result<()> {
     let now = Utc::now().timestamp();
     let mut journal = Journal::open(store, id)?;
-    match admission(reconcile_for_admission(&mut journal, store, id, now, turn_id)?, turn_id) {
+    match admission(
+        reconcile_for_admission(&mut journal, store, id, now, turn_id)?,
+        turn_id,
+    ) {
         Err(error) if error.is::<BlockedTurn>() || error.is::<UncertainWebhook>() => Ok(()),
         result => result,
     }
@@ -411,8 +466,24 @@ pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>>
 fn last_dispatch(journal: &Journal) -> String {
     journal.payload().ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|data| data["lastTool"].as_str().map(str::to_owned))
+        .and_then(|data| {
+            data["lastTool"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| data["last_tool"].as_str().map(str::to_owned))
+        })
         .unwrap_or_else(|| "unknown".into())
+}
+fn saved_payload(journal: &Journal) -> Option<Saved> {
+    serde_json::from_slice(&journal.payload().ok()?).ok()
+}
+pub(crate) fn has_terminal_checkpoint(store: &Store, id: ThreadId, turn_id: &str) -> bool {
+    Journal::open(store, id).is_ok_and(|journal| {
+        journal
+            .active()
+            .is_some_and(|e| e.turn_id == turn_id && e.checkpointed && e.phase == Phase::Committing)
+            && saved_payload(&journal).is_some_and(|s| s.terminal.is_some())
+    })
 }
 
 // Whether the last recorded dispatch returned to this process. This
@@ -425,7 +496,7 @@ fn last_dispatch(journal: &Journal) -> String {
 fn last_dispatch_detail(journal: &Journal) -> String {
     let returned = journal.payload().ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|data| data["dispatchReturned"] == true);
+        .is_some_and(|data| data["dispatchReturned"] == true || data["dispatch_returned"] == true);
     if returned {
         format!(
             "last tool={} (dispatch returned; turn uncommitted)",
@@ -469,6 +540,10 @@ impl Execution {
             configuration: configuration(provider),
         };
         let saved = Saved {
+            ordinary: None,
+            terminal: None,
+            last_tool: None,
+            dispatch_returned: false,
             batch: None,
             original,
             reasoning: self.reasoning.clone(),
@@ -486,6 +561,7 @@ impl Execution {
             attempts: 0,
             lease_until: Utc::now().timestamp() + LEASE_SECS,
             admission_only: false,
+            checkpointed: false,
         };
         if let Some(ticket) = &self.options.queued {
             ticket.reserve(store, thread.core.id, journal.next_slot(), turn_id)?;
@@ -496,15 +572,100 @@ impl Execution {
     }
 
     pub(crate) fn start_ordinary(&mut self, thread: &Thread, turn_id: &str) -> Result<()> {
+        self.start_admission(thread, turn_id, None)
+    }
+
+    /// Ordinary webhook turns checkpoint at inference boundaries like
+    /// Persistent turns, without changing reasoning effort. The durable
+    /// webhook job remains the producer; this journal is the progress.
+    pub(crate) fn start_checkpointed(
+        &mut self,
+        thread: &Thread,
+        provider: &Provider,
+        turn_id: &str,
+        started: i64,
+        scope: &str,
+        trust: bool,
+    ) -> Result<()> {
+        let saved = Saved {
+            ordinary: Some(OrdinaryMeta {
+                scope: scope.into(),
+                trust,
+            }),
+            terminal: None,
+            last_tool: None,
+            dispatch_returned: false,
+            batch: None,
+            original: Original {
+                options: self.options.clone(),
+                input: vec![],
+                content_hash: Sha256::digest(b"ordinary-webhook").into(),
+                started,
+                login: None,
+                configuration: configuration(provider),
+            },
+            reasoning: self.reasoning.clone(),
+            progress: TurnProgress::default(),
+            cells: None,
+            submissions: 0,
+        };
+        self.start_admission(thread, turn_id, Some((saved, provider)))
+    }
+
+    fn start_admission(
+        &mut self,
+        thread: &Thread,
+        turn_id: &str,
+        checkpoint: Option<(Saved, &Provider)>,
+    ) -> Result<()> {
         let Some(store) = thread.store() else {
             return Ok(());
         };
         let now = Utc::now().timestamp();
         let mut journal = Journal::open(store, thread.core.id)?;
-        admission(
-            reconcile_for_admission(&mut journal, store, thread.core.id, now, turn_id)?,
-            turn_id,
-        ).map_err(|error| {
+        let entry = reconcile_for_admission(&mut journal, store, thread.core.id, now, turn_id)?;
+        // Resume own safe checkpoint instead of dead-lettering it.
+        if let Some(existing) = &entry
+            && existing.turn_id == turn_id
+            && existing.checkpointed
+            && existing.phase != Phase::Blocked
+            && existing.lease_until <= now
+        {
+            let Some((fresh, provider)) = checkpoint else {
+                return Err(UncertainWebhook.into());
+            };
+            let mut saved = saved_payload(&journal).context("corrupt ordinary checkpoint")?;
+            let meta_ok = saved.ordinary.as_ref().is_some_and(|m| {
+                fresh
+                    .ordinary
+                    .as_ref()
+                    .is_some_and(|f| m.scope == f.scope && m.trust == f.trust)
+            });
+            if !meta_ok
+                || saved.original.configuration != configuration(provider)
+                || existing.revision != thread.revision()
+                || (existing.attempts >= MAX_RECOVERIES && saved.terminal.is_none())
+            {
+                let mut blocked = existing.clone();
+                blocked.phase = Phase::Blocked;
+                journal.write(blocked, None)?;
+                return Err(UncertainWebhook.into());
+            }
+            saved.apply_results()?;
+            self.reasoning = saved.reasoning.clone();
+            let mut claimed = existing.clone();
+            claimed.phase = if saved.terminal.is_some() {
+                Phase::Committing
+            } else {
+                Phase::Running
+            };
+            claimed.attempts += 1;
+            claimed.lease_until = now + LEASE_SECS;
+            journal.write(claimed, Some(&serde_json::to_vec(&saved)?))?;
+            self.admission = Some((Lease::start(journal), Some(saved)));
+            return Ok(());
+        }
+        admission(entry, turn_id).map_err(|error| {
             if error.is::<UncertainWebhook>() {
                 error.context(format!(
                     "blocked journal on re-admission; previous execution ended without a recorded outcome; {}",
@@ -515,6 +676,13 @@ impl Execution {
             }
         })?;
         thread.check_writable()?;
+        let (saved, payload) = match checkpoint {
+            Some((saved, _)) => {
+                let payload = serde_json::to_vec(&saved)?;
+                (Some(saved), payload)
+            }
+            None => (None, b"{}".to_vec()),
+        };
         let entry = Entry {
             turn_id: turn_id.into(),
             revision: thread.revision(),
@@ -522,29 +690,38 @@ impl Execution {
             attempts: 0,
             lease_until: now + LEASE_SECS,
             admission_only: true,
+            checkpointed: saved.is_some(),
         };
         if let Some(ticket) = &self.options.queued {
             ticket.reserve(store, thread.core.id, journal.next_slot(), turn_id)?;
         }
-        if let Err(error) = journal.write(entry, Some(b"{}")) {
-            // If a peer won publication, this delivery can wait, not fail.
+        if let Err(error) = journal.write(entry, Some(&payload)) {
             if Journal::open(store, thread.core.id)?.active().is_some() {
                 return Err(TurnBusy.into());
             }
             return Err(error);
         }
-        self.admission = Some(Lease::start(journal));
+        self.admission = Some((Lease::start(journal), saved));
         Ok(())
     }
 
     pub(crate) fn durable(&self) -> bool {
-        self.recovery.is_some()
+        self.recovery.is_some() || self.admission.as_ref().is_some_and(|(_, s)| s.is_some())
+    }
+    pub(crate) fn checkpoint(&mut self) -> Option<(&Lease, &mut Saved)> {
+        if let Some((lease, saved)) = &mut self.recovery {
+            return Some((lease, saved));
+        }
+        match &mut self.admission {
+            Some((lease, Some(saved))) => Some((lease, saved)),
+            _ => None,
+        }
     }
     pub(crate) fn fence(&self) -> Option<Fence> {
         self.recovery
             .as_ref()
             .map(|(l, _)| l.fence.clone())
-            .or_else(|| self.admission.as_ref().map(|l| l.fence.clone()))
+            .or_else(|| self.admission.as_ref().map(|(l, _)| l.fence.clone()))
     }
     pub(crate) fn guard(&self, thread: &Thread) -> Option<Guard> {
         self.fence()
@@ -552,10 +729,63 @@ impl Execution {
             .or_else(|| Guard::ordinary(thread))
     }
     pub(crate) fn submissions(&self) -> usize {
-        self.recovery.as_ref().map_or(0, |(_, s)| s.submissions)
+        self.recovery.as_ref().map_or_else(
+            || {
+                self.admission
+                    .as_ref()
+                    .and_then(|(_, s)| s.as_ref())
+                    .map_or(0, |s| s.submissions)
+            },
+            |(_, s)| s.submissions,
+        )
     }
     pub(crate) fn progress(&self) -> Option<TurnProgress> {
-        self.recovery.as_ref().map(|(_, s)| s.progress.clone())
+        self.recovery
+            .as_ref()
+            .map(|(_, s)| s.progress.clone())
+            .or_else(|| {
+                self.admission
+                    .as_ref()
+                    .and_then(|(_, s)| s.as_ref())
+                    .map(|s| s.progress.clone())
+            })
+    }
+    pub(crate) fn cells(&self) -> Option<Value> {
+        self.admission
+            .as_ref()
+            .and_then(|(_, s)| s.as_ref())
+            .and_then(|s| s.cells.clone())
+    }
+    pub(crate) fn terminal(&self) -> Option<Terminal> {
+        self.admission
+            .as_ref()
+            .and_then(|(_, s)| s.as_ref())
+            .and_then(|s| s.terminal.clone())
+    }
+    pub(crate) fn record_terminal(
+        &mut self,
+        progress: TurnProgress,
+        terminal: Terminal,
+    ) -> Result<()> {
+        let Some((lease, saved)) = self.checkpoint() else {
+            return Ok(());
+        };
+        saved.progress = progress;
+        saved.batch = None;
+        saved.terminal = Some(terminal);
+        lease
+            .fence
+            .update(Some(Phase::Committing), Some(&serde_json::to_vec(saved)?))
+    }
+    pub(crate) fn checkpoint_safe(&self) -> bool {
+        self.admission.as_ref().is_some_and(|(lease, saved)| {
+            saved.is_some()
+                && lease.fence.0.lock().is_ok_and(|journal| {
+                    journal.active().is_some_and(|e| {
+                        matches!(e.phase, Phase::Running | Phase::Ready | Phase::Committing)
+                    })
+                })
+        })
     }
 
     pub(crate) fn prepare(
@@ -569,12 +799,13 @@ impl Execution {
         if let Some(schema) = &self.options.output_schema {
             prompt["text"] = json!({"format":{"type":"json_schema","strict":true,"name":"codex_output_schema","schema":schema}});
         }
-        let Some((lease, saved)) = &mut self.recovery else {
+        let reasoning = self.reasoning.clone();
+        let Some((lease, saved)) = self.checkpoint() else {
             return Ok(());
         };
         saved.batch = None;
+        saved.terminal = None;
         let Ok(cells) = cells else {
-            // A pending child or yielded JS cell cannot be reconstructed yet.
             return lease.fence.update(Some(Phase::Tools), None);
         };
         if let Some(snapshot) = cells {
@@ -582,51 +813,69 @@ impl Execution {
             saved.cells = Some(snapshot);
         }
         saved.submissions = submissions;
-        saved.reasoning = self.reasoning.clone();
+        saved.reasoning = reasoning;
         saved.progress = progress.clone();
+        saved.dispatch_returned = false;
         lease
             .fence
             .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))
     }
 
-    pub(crate) fn record_dispatch(&self, name: &str) -> Result<()> {
-        if let Some(lease) = &self.admission {
-            let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+    pub(crate) fn record_dispatch(&mut self, name: &str) -> Result<()> {
+        let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+        if let Some((lease, saved)) = self.checkpoint() {
+            if saved.ordinary.is_some() {
+                saved.last_tool = Some(name);
+                saved.dispatch_returned = false;
+                return lease
+                    .fence
+                    .update(Some(Phase::Tools), Some(&serde_json::to_vec(saved)?));
+            }
+            return Ok(());
+        }
+        if let Some((lease, _)) = &self.admission {
             let data = serde_json::to_vec(&json!({"lastTool":name}))?;
             lease.fence.update(Some(Phase::Tools), Some(&data))?;
         }
         Ok(())
     }
 
-    /// Best-effort known-return checkpoint for ordinary turns: the
-    /// dispatch came back, but the phase stays Tools and nothing may
-    /// replay on this (see `last_dispatch_detail`). A failed write
-    /// must not fail the turn — the tool already ran, and surfacing
-    /// an error here would invite the model to dispatch it again.
-    pub(crate) fn record_dispatch_returned(&self, name: &str) {
-        if let Some(lease) = &self.admission {
-            let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
-            let data = json!({"lastTool":name,"dispatchReturned":true});
-            if let Err(error) = serde_json::to_vec(&data)
+    pub(crate) fn record_dispatch_returned(&mut self, name: &str) {
+        let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+        let result = if let Some((lease, saved)) = self.checkpoint() {
+            if saved.ordinary.is_none() {
+                return;
+            }
+            saved.last_tool = Some(name);
+            saved.dispatch_returned = true;
+            serde_json::to_vec(saved)
                 .map_err(anyhow::Error::from)
                 .and_then(|bytes| lease.fence.update(Some(Phase::Tools), Some(&bytes)))
-            {
-                eprintln!("recovery dispatch-returned record failed: {error:#}");
-            }
+        } else if let Some((lease, _)) = &self.admission {
+            let data = json!({"lastTool":name,"dispatchReturned":true});
+            serde_json::to_vec(&data)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| lease.fence.update(Some(Phase::Tools), Some(&bytes)))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            eprintln!("recovery dispatch-returned record failed: {error:#}");
         }
     }
 
     pub(crate) fn uncertain(&self, error: anyhow::Error) -> anyhow::Error {
-        let detail = self.admission.as_ref()
-            .and_then(|lease| lease.fence.0.lock().ok())
+        let detail = self
+            .admission
+            .as_ref()
+            .and_then(|(lease, _)| lease.fence.0.lock().ok())
             .map(|journal| last_dispatch_detail(&journal))
             .unwrap_or_else(|| "last tool=unknown".into());
         error.context(detail).context(UncertainWebhook)
     }
 
     pub(crate) fn ordinary_effects_started(&self) -> bool {
-        self.admission.as_ref().is_some_and(|lease| {
-            // Poisoning makes the outcome uncertain as well.
+        self.admission.as_ref().is_some_and(|(lease, _)| {
             lease.fence.0.lock().map_or(true, |journal| {
                 journal
                     .active()
@@ -645,6 +894,11 @@ impl Execution {
     pub(crate) fn before_commit(&self, thread: &Thread) -> Result<()> {
         if self.fence().is_none() {
             available(thread)?;
+        }
+        // Terminal checkpoint already fences publication; do not move
+        // Committing back to Tools or recovery would call it uncertain.
+        if self.terminal().is_some() {
+            return Ok(());
         }
         self.before_effects()
     }
@@ -682,12 +936,21 @@ fn reconcile(
     if entry.phase == Phase::Blocked {
         return Ok(Some(entry));
     }
+    let terminal =
+        entry.checkpointed && saved_payload(journal).is_some_and(|saved| saved.terminal.is_some());
     if entry.revision != revision
         || entry.phase == Phase::Tools
-        || entry.attempts >= MAX_RECOVERIES
+        || (entry.attempts >= MAX_RECOVERIES && !terminal)
     {
         entry.phase = Phase::Blocked;
         journal.write(entry.clone(), None)?;
+    }
+    if entry.checkpointed && entry.phase != Phase::Blocked {
+        if entry.phase == Phase::Running {
+            entry.phase = Phase::Ready;
+            journal.write(entry.clone(), None)?;
+        }
+        return Ok(Some(entry));
     }
     if entry.admission_only && entry.phase != Phase::Blocked {
         // Admission-only turns can be retried from their durable producer only
@@ -709,11 +972,18 @@ fn reconcile(
 /// thread stayed Blocked for six hours. Foreign admission already
 /// clears the same entry; own terminal disposition must too.
 /// Persistent Blocked entries and live entries are never touched.
-pub(crate) fn clear_terminal_admission(
-    store: &Store,
-    id: ThreadId,
-    turn_id: &str,
-) -> Result<bool> {
+pub(crate) fn clear_own_admission(store: &Store, id: ThreadId, turn_id: &str) -> Result<bool> {
+    let mut journal = Journal::open(store, id)?;
+    if journal
+        .active()
+        .is_some_and(|e| e.admission_only && e.turn_id == turn_id)
+    {
+        journal.clear()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+pub(crate) fn clear_terminal_admission(store: &Store, id: ThreadId, turn_id: &str) -> Result<bool> {
     let now = Utc::now().timestamp();
     let mut journal = Journal::open(store, id)?;
     let entry = reconcile(&mut journal, store, id, now)?;
@@ -743,10 +1013,10 @@ fn clear_orphaned_admission(store: &Store, id: ThreadId) -> Result<bool> {
     let mut journal = Journal::open(store, id)?;
     let entry = reconcile(&mut journal, store, id, now)?;
     if let Some(blocked) = entry
-        && blocked.phase == Phase::Blocked
         && blocked.admission_only
         && store.read_webhook_job(&blocked.turn_id)?.is_none()
-        && store.has_webhook_dead_letter(&blocked.turn_id)
+        && (store.has_webhook_dead_letter(&blocked.turn_id)
+            || (blocked.checkpointed && blocked.phase != Phase::Blocked))
     {
         eprintln!(
             "recovery orphan-clear thread={id} blocked_turn={} last_tool={}",
@@ -778,7 +1048,7 @@ pub(crate) fn manage(thread: &Thread, method: &str, params: &Value) -> Result<Va
         let current = entry.map(|e| {
             let status = match e.phase {
                 Phase::Blocked => "blocked",
-                Phase::Ready => "ready",
+                Phase::Ready | Phase::Committing => "ready",
                 _ => "running",
             };
             let mut view = json!({"turnId":e.turn_id,"status":status,"attempts":e.attempts});
@@ -929,11 +1199,14 @@ pub(crate) fn start_worker(store: Store, provider: Provider, hooks: Hooks) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::tests::{completed, messages, with_store};
+    use crate::storage::tests::completed;
+    use crate::storage::tests::messages;
+    use crate::storage::tests::with_store;
 
     fn entry(phase: Phase) -> Entry {
         Entry {
             admission_only: false,
+            checkpointed: false,
             turn_id: Uuid::from_u128(1).to_string(),
             revision: 0,
             phase,
@@ -1151,6 +1424,43 @@ mod tests {
             Journal::open(store, id)?.write(live, Some(b"{}"))?;
             assert!(!clear_terminal_admission(store, id, &own)?);
             assert!(Journal::open(store, id)?.active().is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn checkpointed_ordinary_expiry_is_retained_and_parks_foreign_child() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let own = Uuid::from_u128(1).to_string();
+            let mut journal = Journal::open(store, id)?;
+            let mut run = entry(Phase::Running);
+            run.admission_only = true;
+            run.checkpointed = true;
+            journal.write(run, Some(b"checkpoint"))?;
+            let retained = reconcile(&mut journal, store, id, 101)?.context("lost checkpoint")?;
+            assert_eq!(retained.phase, Phase::Ready);
+            assert!(admission(Some(retained.clone()), &own).is_ok());
+            assert!(
+                admission(Some(retained), "child")
+                    .unwrap_err()
+                    .is::<TurnBusy>()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn checkpointed_tools_still_block_as_uncertain() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let mut run = entry(Phase::Tools);
+            run.admission_only = true;
+            run.checkpointed = true;
+            journal.write(run, Some(b"checkpoint"))?;
+            let blocked = reconcile(&mut journal, store, id, 101)?.context("lost turn")?;
+            assert_eq!(blocked.phase, Phase::Blocked);
             Ok(())
         })
     }

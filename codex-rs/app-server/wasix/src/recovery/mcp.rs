@@ -1,10 +1,21 @@
 //! A direct MCP batch dispatches in order. At most one call can be in flight.
 //! A durable result closes that call before the next one may start.
-use super::{Entry, Execution, Journal, MAX_RECOVERIES, Phase, Saved};
-use anyhow::{Context, Result, ensure};
-use codex_protocol::{ThreadId, mcp::CallToolResult, models::ResponseItem};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use super::Entry;
+use super::Execution;
+use super::Journal;
+use super::MAX_RECOVERIES;
+use super::Phase;
+use super::Saved;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use codex_protocol::ThreadId;
+use codex_protocol::mcp::CallToolResult;
+use codex_protocol::models::ResponseItem;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +61,7 @@ impl Batch {
 
 impl Execution {
     pub(crate) fn prepare_mcp_batch(&mut self, model: &[ResponseItem], public: Vec<Value>) {
-        let Some((lease, saved)) = &mut self.recovery else {
+        let Some((lease, saved)) = self.checkpoint() else {
             return;
         };
         // A live JS cell or child makes the preceding inference checkpoint
@@ -71,7 +82,7 @@ impl Execution {
     }
 
     pub(crate) fn before_tool_item(&mut self, item: &Value) -> Result<()> {
-        if let Some((lease, saved)) = &mut self.recovery
+        if let Some((lease, saved)) = self.checkpoint()
             && let Some(batch) = &mut saved.batch
         {
             batch.begin(item)?;
@@ -87,7 +98,7 @@ impl Execution {
         id: &str,
         result: Option<&CallToolResult>,
     ) -> Result<()> {
-        if let Some((lease, saved)) = &mut self.recovery
+        if let Some((lease, saved)) = self.checkpoint()
             && let Some(batch) = &mut saved.batch
         {
             batch.complete(id, result.context("MCP outcome unknown")?)?;
@@ -101,7 +112,12 @@ impl Execution {
     }
 
     pub(crate) fn uncertain_mcp(&self) -> bool {
-        self.recovery.as_ref().is_some_and(|(lease, saved)| {
+        let checkpoint = self.recovery.as_ref().map(|(l, s)| (l, s)).or_else(|| {
+            self.admission
+                .as_ref()
+                .and_then(|(l, s)| s.as_ref().map(|s| (l, s)))
+        });
+        checkpoint.is_some_and(|(lease, saved)| {
             saved.batch.is_some()
                 && lease.fence.0.lock().is_ok_and(|journal| {
                     journal
@@ -200,11 +216,10 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        reasoning::{Effort, Reasoning},
-        recovery::Original,
-        storage::tests::with_store,
-    };
+    use crate::reasoning::Effort;
+    use crate::reasoning::Reasoning;
+    use crate::recovery::Original;
+    use crate::storage::tests::with_store;
     use codex_core::TurnProgress;
     use uuid::Uuid;
 
@@ -212,6 +227,10 @@ mod tests {
         let mut progress = TurnProgress::default();
         progress.requests = 1;
         Ok(Saved {
+            ordinary: None,
+            terminal: None,
+            last_tool: None,
+            dispatch_returned: false,
             original: Original {
                 options: Default::default(),
                 input: vec![],
@@ -279,6 +298,7 @@ mod tests {
                 lease_until: 0,
                 attempts: 1,
                 admission_only: false,
+                checkpointed: false,
             };
             journal.write(entry.clone(), Some(&serde_json::to_vec(&saved)?))?;
             let params = json!({"threadId":id,"turnId":entry.turn_id,
