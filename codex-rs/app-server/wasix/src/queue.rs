@@ -483,7 +483,7 @@ mod tests {
             phase: journal::Phase::Running,
             lease_until: 1000,
             attempts: 0,
-            admission_only: true,
+            admission_only: true, checkpointed: false,
         }
     }
 

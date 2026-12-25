@@ -1,13 +1,21 @@
 //! One recoverable turn per thread. Small numbered headers stay on disk as
 //! fences against stale writers, even after a clear. Only the current header's
 //! payload is needed for recovery.
-use crate::storage::{Store, directory, positive_id, read_record};
-use anyhow::{Context, Result, ensure};
+use crate::storage::Store;
+use crate::storage::directory;
+use crate::storage::positive_id;
+use crate::storage::read_record;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
 use codex_protocol::ThreadId;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 const MAX_PAYLOAD: usize = 12 * 1024 * 1024;
 const MAX_HEADER: usize = 1024;
@@ -17,6 +25,7 @@ pub(crate) enum Phase {
     Ready,
     Running,
     Tools,
+    Committing,
     Blocked,
 }
 
@@ -31,6 +40,8 @@ pub(crate) struct Entry {
     // Missing in journals written before ordinary turn admission.
     #[serde(default, skip_serializing_if = "is_false")]
     pub admission_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checkpointed: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -330,6 +341,7 @@ mod tests {
     fn pending() -> Entry {
         Entry {
             admission_only: false,
+            checkpointed: false,
             turn_id: uuid::Uuid::new_v4().to_string(),
             revision: 7,
             phase: Phase::Running,

@@ -1,15 +1,20 @@
 //! Model-side recovery at an inference boundary. The host owns the immutable
 //! thread prefix, original input, turn identity and exclusive recovery claim.
 //! Never re-dispatch calls from the checkpoint.
-use super::{
-    NestedTools, TurnEvent, wasix_response::register_call,
-};
-use anyhow::{Context, Result, bail, ensure};
+use super::NestedTools;
+use super::TurnEvent;
+use super::wasix_response::register_call;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use anyhow::ensure;
 use codex_protocol::models::ResponseItem;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +96,7 @@ impl TurnProgress {
         Ok(())
     }
 
-    pub(super) fn event_receipts(&self) -> Vec<String> {
+    pub fn event_receipts(&self) -> Vec<String> {
         self.steps
             .iter()
             .flat_map(|step| step.event_receipts.iter().cloned())
