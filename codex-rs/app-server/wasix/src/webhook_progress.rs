@@ -14,14 +14,20 @@ pub(crate) enum Notice {
     Reconnecting,
     Completed,
     Failed,
+    Limit(codex_core::SampleLimit),
     Stopped,
     Blocked,
+    Superseded,
+    Reconciled,
+    Stalled,
+    UncertainPending,
     ContextFull,
 }
 
 impl Notice {
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
+            Self::Limit(limit) => return format!("{limit} Check tool effects and resend only unfinished work."),
             Self::Started => "started",
             Self::Reconnecting => "reconnecting to model",
             Self::Working => "still working",
@@ -29,10 +35,14 @@ impl Notice {
             Self::Failed => "failed",
             Self::Stopped => "stopped",
             Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
+            Self::Reconciled => "stale block cleared: receipt committed or superseded; no replay, no ongoing work restarted",
+            Self::Stalled => "turn stopped: no committed receipt; check tool effects and thread recovery before resuming unfinished work",
+            Self::UncertainPending => "earlier turn dead-lettered with uncertain tool outcome; not replayed and queued follow-ups were not blocked by it; check tool effects and resend only unfinished work",
+            Self::Superseded => "queued ACK superseded by a later answer; not replayed, prior tool effects unverified",
             Self::Blocked => {
                 "blocked: check tool effects, then thread/recovery/cancel; queued follow-ups resume automatically, resend only unfinished dead-lettered work"
             }
-        }
+        }.to_owned()
     }
 }
 
@@ -107,14 +117,24 @@ impl Progress {
         mut mcp: Mcp,
         mut done: tokio::sync::oneshot::Receiver<Notice>,
         mut retries: tokio::sync::mpsc::Receiver<()>,
+        blocked_delivered: impl FnOnce() + Send + 'static,
     ) {
         self.emit(&mut mcp, Notice::Started).await;
+        let mut blocked_delivered = Some(blocked_delivered);
         loop {
             tokio::select! {
                 biased;
                 result = &mut done => {
                     if let Ok(notice) = result {
-                        self.emit(&mut mcp, notice).await;
+                        // A delivered Blocked notice confirms the
+                        // pending-notice marker, so the sweep does not
+                        // repeat it; an undelivered one stays pending.
+                        if matches!(notice, Notice::Blocked) {
+                            let delivered = blocked_delivered.take().expect("once");
+                            self.emit_confirmed(&mut mcp, notice, delivered).await;
+                        } else {
+                            self.emit(&mut mcp, notice).await;
+                        }
                     }
                     return;
                 }
@@ -136,6 +156,24 @@ impl Progress {
     }
 
     async fn emit(&mut self, mcp: &mut Mcp, notice: Notice) {
+        self.emit_confirmed(mcp, notice, || {}).await;
+    }
+
+    pub(crate) async fn run_confirmed(
+        mut self,
+        mut mcp: Mcp,
+        notice: Notice,
+        delivered: impl FnOnce() + Send + 'static,
+    ) {
+        self.emit_confirmed(&mut mcp, notice, delivered).await;
+    }
+
+    async fn emit_confirmed(
+        &mut self,
+        mcp: &mut Mcp,
+        notice: Notice,
+        delivered: impl FnOnce() + Send + 'static,
+    ) {
         let Some(server) = mcp.unique_server_for_tool(TOOL) else {
             return;
         };
@@ -151,7 +189,11 @@ impl Progress {
         await_detached(
             async move {
                 let result = call_mcp.call(&server, TOOL, args).await;
-                if !matches!(result, Ok(ref response) if response["isError"] != true) {
+                // Keep confirmation inside the detached task: a late
+                // success still suppresses retries on subsequent sweeps.
+                if matches!(result, Ok(ref response) if response.is_object() && response["isError"] != true) {
+                    delivered();
+                } else {
                     eprintln!("IRC progress delivery failed receipt={receipt}");
                 }
             },
@@ -194,6 +236,15 @@ mod tests {
     }
 
     #[test]
+    fn usage_notice_carries_reset_and_recovery() {
+        let limit = codex_core::SampleLimit::UsageLimitReached {
+            resets_at: chrono::DateTime::from_timestamp(1893456000, 0),
+        };
+        assert_eq!(Notice::Limit(limit).text(),
+            "Usage limit reached. Try again at 2030-01-01 00:00:00 UTC. Check tool effects and resend only unfinished work.");
+    }
+
+    #[test]
     fn blocked_notice_names_recovery_cancel_and_dead_letter() {
         let mut progress = Progress::new("irc.test.#dev".into(), "abc").unwrap();
         assert_eq!(
@@ -227,6 +278,15 @@ mod tests {
         let mcp = Mcp::empty();
         let progress = mcp.progress_clone();
         assert!(mcp.shares_catalog_with(&progress));
+    }
+
+    #[test]
+    fn missing_irc_tool_does_not_confirm_stall_warning() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let progress = Progress::new("irc.test.#dev".into(), "abc").unwrap();
+        runtime.block_on(progress.run_confirmed(Mcp::empty(), Notice::Stalled, || {
+            panic!("missing tool cannot confirm delivery");
+        }));
     }
 
     #[test]

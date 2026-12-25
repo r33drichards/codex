@@ -521,6 +521,7 @@ name = "codex-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "codex-api",
  "codex-async-utils",
  "codex-hooks",

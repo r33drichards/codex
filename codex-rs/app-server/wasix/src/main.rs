@@ -29,6 +29,7 @@ mod thread;
 mod tools;
 mod turn;
 mod webhook;
+mod webhook_ack;
 mod webhook_control;
 mod webhook_progress;
 use anyhow::{Result, ensure};

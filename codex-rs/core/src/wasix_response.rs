@@ -222,6 +222,9 @@ impl<'a> Sample<'a> {
         }
         let mut data: Value = serde_json::from_slice(&bytes)?;
         if data["status"] == "failed" || data["error"].is_object() && data["status"].is_null() {
+            if let Some(limit) = crate::wasix_retry::usage_limit(&data) {
+                return Err(limit.into());
+            }
             return Err(codex_api::failed_response(data).into());
         }
         ensure!(

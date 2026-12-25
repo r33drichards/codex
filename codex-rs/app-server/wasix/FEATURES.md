@@ -53,7 +53,23 @@ five stream retries for disconnects and retryable provider failures. The
 budgets do not reset each other. Server Retry-After dates or seconds take
 precedence over native exponential backoff with jitter. Existing turn
 deadlines and cancellation still apply. Quota, authorization and incomplete
-terminal responses are not retried.
+terminal responses are not retried. Provider errors are classified in one
+place: deterministic 4xx (all except 408, 409 and 429) are terminal
+provider rejections, 402 is quota, and a terminal error code
+(usage_limit_reached on any status, insufficient quota, context length,
+invalid request) wins over a retryable status, while known retryable codes
+(rate limit, overloaded, policy capacity) retry even on a 4xx.
+usage_limit_reached is terminal even with Retry-After. The WASIX HTTP
+adapter lacks the native transport error bridge, so it reads up to 64 KiB
+of error JSON and maps these to typed sampling failures; JSON-only failed
+responses use the same mapping. Terminal provider errors log a bounded,
+sanitized code and message to instance logs only. Interactive turn errors
+and configured webhook notices show the Unix resets_at timestamp in UTC,
+or a later-retry hint if absent. Exhausted rate limits use the remaining
+server advice instead. These failures, quota, authorization, provider
+rejections and exhausted overload retire the delivery under the admission
+fence without retrying the entire turn. Inspect tool effects before resending
+unfinished work. Notices never include raw provider messages.
 
 Interactive clients receive an error notification with `willRetry: true`
 and a reconnect count. Discard provisional deltas on reconnect; only accepted
@@ -66,4 +82,9 @@ the outcome is known to the process, and admission auto-reconciles a foreign
 blocked admission-only journal, so a completed or failed turn cannot park
 the thread and dead-letter later messages. History publication after a
 completed turn also retries with backoff. Only a process death mid-tools
-leaves an uncertain outcome, and that job is never replayed.
+leaves an uncertain outcome, and that job is never replayed: retiring it
+publishes a no-replay tombstone before the dead letter and fence clear, so
+a crash, redelivery or sweep reconciles the record instead of rerunning
+tools, and queued compound follow-ups proceed. Its in-channel notice is
+pending until IRC delivery is confirmed; the sweep resends it (once per
+claim window) even after the fence has cleared.

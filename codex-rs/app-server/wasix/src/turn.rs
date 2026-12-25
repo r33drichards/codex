@@ -481,13 +481,18 @@ pub async fn run(
         }
         Some(Err(_)) if run.uncertain_mcp() => {
             // Leave the journal intact. Dropping the lease blocks replay.
+            // This wins over any SampleLimit context: an uncertain tool
+            // outcome must never be reported as a clean terminal limit.
             turn["error"] = json!({"message":"MCP outcome unknown. Check thread/recovery/get."});
             json!("failed")
         }
-        Some(Err(_)) => {
+        Some(Err(error)) => {
             run.finish()?;
             // Transport errors may carry upstream URLs or sensitive response text.
-            turn["error"] = json!({"message":"Unable to complete the model turn"});
+            turn["error"] = match error.downcast_ref::<codex_core::SampleLimit>() {
+                Some(limit) => json!({"message":limit.to_string()}),
+                None => json!({"message":"Unable to complete the model turn"}),
+            };
             json!("failed")
         }
     };
