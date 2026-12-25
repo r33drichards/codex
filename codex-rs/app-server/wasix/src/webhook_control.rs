@@ -83,7 +83,29 @@ pub(crate) fn retire_limited(
     publish(store, &marker, reason.as_bytes())
 }
 
+pub(crate) fn retire_ack(store: &Store, turn: &str) -> Result<()> {
+    publish(store, &control_root(store, turn)?.join("superseded"), b"superseded ACK")
+}
+
+pub(crate) fn superseded(store: &Store, turn: &str) -> Result<bool> {
+    Ok(control_root(store, turn)?.join("superseded").is_dir())
+}
+
+pub(crate) fn stall_marker(store: &Store, turn: &str) -> Result<PathBuf> {
+    Ok(control_root(store, turn)?.join("stall-notice"))
+}
+
+pub(crate) fn confirm_stall(store: &Store, turn: &str) -> Result<()> {
+    publish(store, &stall_marker(store, turn)?, b"delivered")
+}
+
 pub(crate) fn stopped(store: &Store, turn: &str) -> bool {
+    interrupted(store, turn)
+        || superseded(store, turn).unwrap_or(false)
+}
+
+// An ACK retirement must not interrupt its own in-channel notice.
+pub(crate) fn interrupted(store: &Store, turn: &str) -> bool {
     control_root(store, turn).is_ok_and(|path| {
         path.join("stop").is_dir() || path.join("limited").is_dir()
     })
