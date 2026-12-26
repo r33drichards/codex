@@ -90,8 +90,14 @@ remain read-only. Names must be unique across both scopes.
 Both wrappers accept an optional `files` array, for example
 `[{"path":"scripts/check.py","content":"print(42)"}]`. Paths are relative
 to the skill folder; no traversal or root SKILL.md. Omit files on edit
-to keep them, supply a full replacement array to change them, or send
-`[]` to clear. Supply only the Markdown body as instructions. A digest of
+to keep them. By default an array replaces all supporting files and
+`[]` clears them. For large folders, register the skill first, then call
+`edit_skill` with `"merge_files": true` for each batch. Only supplied paths
+are added or replaced; an empty batch preserves all files. Include the
+full description and instructions and use the revision returned by the
+previous call. Each batch is published separately.
+
+Supply only the Markdown body as instructions. A digest of
 all file names and contents serves as the revision. The wrapper stages
 a complete folder and checks the disk revision before swapping it in.
 Keep space for a temporary copy. Use plain writes to preserve special

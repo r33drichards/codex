@@ -46,6 +46,8 @@ struct Request {
     instructions: String,
     revision: Option<String>,
     files: Option<Vec<Attachment>>,
+    #[serde(default)]
+    merge_files: bool,
 }
 
 fn scan(dir: &Path) -> Result<Tree> {
@@ -366,7 +368,12 @@ impl Catalog {
             instructions,
             revision,
             files,
+            merge_files,
         } = request;
+        ensure!(
+            !merge_files || tool == EDIT,
+            "merge_files requires edit_skill"
+        );
         let doc = document(&name, &description, &instructions)?;
         let dir = root.join(&name);
         let current = self.authored.entries.get(&name);
@@ -402,8 +409,14 @@ impl Catalog {
             _ => anyhow::bail!("unknown skill tool"),
         }
         let mut tree = match files {
-            Some(files) => bundle(files)?,
-            None => current.map(|f| (*f.files).clone()).unwrap_or_default(),
+            Some(files) if !merge_files => bundle(files)?,
+            batch => {
+                let mut tree = current.map(|f| (*f.files).clone()).unwrap_or_default();
+                if let Some(files) = batch {
+                    tree.extend(bundle(files)?);
+                }
+                tree
+            }
         };
         tree.insert(DOCUMENT.into(), doc);
         let (_, skill, folder) = discover(dir.clone(), tree)?;
@@ -435,6 +448,11 @@ pub(crate) fn definitions() -> Vec<Value> {
         "required":["name","description","instructions"]});
     let create = json!({"type":"function","name":CREATE,"parameters":schema,
         "description":"After verifying a reusable workflow, proactively save it as a new shared instruction skill if no existing skill covers it. Use edit_skill for improvements."});
+    schema["properties"]["files"]["description"] = json!(
+        "Shared text files. Never include secrets. Not executable. Omit to preserve. By default replaces all supporting files ([] clears); set merge_files to true for incremental edits."
+    );
+    schema["properties"]["merge_files"] = json!({"type":"boolean",
+        "description":"Add or replace only the supplied paths, preserving all others. For large folders send batches with this flag and use each returned revision for the next edit."});
     schema["properties"]["revision"] = json!({"type":"string"});
     schema["required"] = json!(["name", "description", "instructions", "revision"]);
     vec![
@@ -525,7 +543,39 @@ mod tests {
             instructions: "Check totals.".into(),
             revision,
             files: None,
+            merge_files: false,
         }
+    }
+
+    #[test]
+    fn incremental_batches_preserve_other_files_and_check_revision() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let mut c = Catalog::default();
+        c.load_authored(Store::open(&root)?)?;
+        let created = c.author(CREATE, request("report", None))?;
+        let mut batch = json!({
+            "name":"report", "description":"Check a report", "instructions":"Check totals.",
+            "revision":created["revision"], "merge_files":true,
+            "files":[{"path":"a","content":"keep"},{"path":"b","content":"old"}]
+        });
+        let first = c.author(EDIT, serde_json::from_value(batch.clone())?)?;
+        batch["files"] = json!([{"path":"b","content":"new"},{"path":"sub/c","content":"add"}]);
+        assert!(
+            c.author(EDIT, serde_json::from_value(batch.clone())?)
+                .is_err()
+        );
+        batch["revision"] = first["revision"].clone();
+        let last = c.author(EDIT, serde_json::from_value(batch)?)?;
+        let mut restarted = Catalog::default();
+        restarted.load_authored(Store::open(&root)?)?;
+        let folder = &restarted.authored.entries["report"];
+        assert_eq!(last["revision"], folder.revision);
+        assert_eq!(folder.files["a"], b"keep");
+        assert_eq!(folder.files["b"], b"new");
+        assert_eq!(folder.files["sub/c"], b"add");
+        remove_tree(&root)?;
+        Ok(())
     }
 
     #[test]
