@@ -289,6 +289,22 @@ impl ChatGptPrompt {
             .context("missing model")?
             .to_owned();
         ensure!(prompt["stream"] == true, "streaming required");
+        // Other providers can persist plaintext reasoning. ChatGPT rejects it
+        // on replay, so project only this owned request, not the stored history.
+        if let Some(input) = prompt.get_mut("input").and_then(Value::as_array_mut) {
+            input.retain_mut(|item| {
+                if item["type"] != "reasoning" {
+                    return true;
+                }
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("content");
+                }
+                item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                    || item["summary"].as_array().is_some_and(|s| !s.is_empty())
+            });
+        }
         let lite = model.starts_with("gpt-") && model.ends_with("-astra");
         if lite {
             prompt["prompt_cache_key"] = json!(thread_id);
@@ -383,6 +399,40 @@ impl ResponsesTransport for Session {
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    #[test]
+    fn mixed_history_is_projected_for_each_chatgpt_follow_up() -> Result<()> {
+        let thread = ThreadId::from_string("01900000-0000-7000-8000-000000000001")?;
+        let content = json!([{"type":"reasoning_text","text":"synthetic"}]);
+        let summary = json!([{"type":"summary_text","text":"brief"}]);
+        let history = json!([
+            {"type":"reasoning","summary":[],"content":content,"encrypted_content":null},
+            {"type":"reasoning","summary":[],"content":content,"encrypted_content":"opaque"},
+            {"type":"reasoning","summary":summary,"content":content}
+        ]);
+        for model in ["gpt-5", "gpt-6.3-astra"] {
+            for text in ["first", "second"] {
+                let message = json!({"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":text}]});
+                let mut prompt = json!({"model":model,"stream":true,"input":history});
+                prompt["input"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(message.clone());
+                let request = ChatGptPrompt::new(thread, prompt)?;
+                assert_eq!(
+                    serde_json::to_value(request)?["input"],
+                    json!([
+                        {"type":"reasoning","summary":[],"encrypted_content":"opaque"},
+                        {"type":"reasoning","summary":summary},
+                        message
+                    ])
+                );
+            }
+        }
+        assert_eq!(history[0]["content"], content);
+        Ok(())
+    }
 
     fn grant(user: &str, workspace: &str) -> TokenReply {
         let claims = json!({"https://api.openai.com/auth": {
