@@ -463,6 +463,31 @@ impl Store {
             ensure!(revision <= MAX_TURNS, "invalid thread revision");
             latest = latest.max(revision);
         }
+        // Two passes, like load_execution. Pass 1 streams projections
+        // to find the live set (rollback applied) and the newest
+        // checkpoint. Pass 2 fully parses live deltas only, applying
+        // each before reading the next. The old single pass retained
+        // every delta of the thread in memory at once; on the huge
+        // #codex thread (103 MB of records) that retention, on top of
+        // the public transcript, is what pushed full resumes past the
+        // WASIX memory ceiling (2026-12-26).
+        let mut projections: Vec<Projection> = Vec::with_capacity(latest);
+        let mut expected_after: Option<Checkpoint> = None;
+        for revision in (1..=latest).rev() {
+            let proj = read_projection(&path, id, revision)?;
+            if let Some(after) = expected_after {
+                ensure!(proj.after == after, "inconsistent thread history");
+            }
+            expected_after = Some(proj.before);
+            projections.push(proj);
+        }
+        let fork_checkpoint = header.fork_context.as_ref().map(|f| f.checkpoint);
+        ensure!(
+            expected_after.unwrap_or(fork_checkpoint.unwrap_or((0, 0)))
+                == fork_checkpoint.unwrap_or((0, 0)),
+            "inconsistent thread history"
+        );
+        projections.reverse();
         let mut snapshot = Snapshot {
             created_at: Some(created_at),
             paginated: header.paginated,
@@ -475,9 +500,61 @@ impl Store {
             model,
             ..Snapshot::default()
         };
-        let mut live: Vec<Delta> = Vec::new();
-        let mut progress = (0, 0);
-        if let Some(prefix) = header.fork_context {
+        let mut live: Vec<usize> = Vec::new();
+        for (index, proj) in projections.iter().enumerate() {
+            if let Some(keep) = proj.turn.retain {
+                ensure!(keep <= live.len() as u64, "invalid rollback");
+                live.truncate(keep as usize);
+                snapshot.retained.truncate(keep as usize);
+                ensure!(
+                    proj.after.1 == live.last().map_or(0, |&i| projections[i].after.1),
+                    "bad checkpoint"
+                );
+                snapshot.archived = proj.turn.archive.context("archive flag")?;
+                if let Some(rows) = &proj.turn.attach {
+                    snapshot
+                        .attachments
+                        .extend(serde_json::from_value::<Vec<Attachment>>(rows.clone())?);
+                }
+                if let Some(removed) = &proj.turn.detach {
+                    snapshot.attachments.retain(|a| removed != &a.id);
+                }
+                if let Some(info) = proj
+                    .turn
+                    .thread_info
+                    .as_ref()
+                    .or(proj.turn.properties.as_ref())
+                {
+                    let mut next: ThreadInfo = serde_json::from_value(info.clone())?;
+                    next.forked_from = next.forked_from.or(snapshot.info.forked_from.take());
+                    snapshot.info = next;
+                    ensure!(
+                        snapshot.info.read_through <= proj.revision,
+                        "invalid read receipt"
+                    );
+                }
+            } else {
+                ensure!(!snapshot.archived, "archived thread");
+                snapshot.receipts.push(Value::String(
+                    proj.turn.id.clone().context("missing turn ID")?,
+                ));
+                snapshot.receipts.extend(
+                    proj.turn
+                        .webhook_follow_up_receipts
+                        .iter()
+                        .filter(|v| v.is_string())
+                        .cloned(),
+                );
+                snapshot.retained.push((proj.revision, proj.after.1));
+                live.push(index);
+            }
+        }
+        let checkpoint_at = live
+            .iter()
+            .rposition(|&i| projections[i].turn.is_checkpoint());
+        if checkpoint_at.is_none()
+            && let Some(prefix) = header.fork_context
+        {
             let bytes = read_record(&path.join("context"), MAX_BYTES)?;
             ensure!(
                 prefix.checksum[..] == Sha1::digest(&bytes)[..],
@@ -491,58 +568,34 @@ impl Store {
                 "invalid fork context"
             );
             snapshot.history = history;
-            progress = prefix.checkpoint;
         }
-        for revision in 1..=latest {
-            let delta = read_delta(&path, id, revision, MAX_BYTES - progress.0)?;
-            ensure!(delta.before == progress, "inconsistent thread history");
-            progress = delta.after;
-            if let Some(keep) = delta.turn["retain"].as_u64() {
-                ensure!(keep <= live.len() as u64, "invalid rollback");
-                live.truncate(keep as usize);
-                snapshot.retained.truncate(keep as usize);
-                ensure!(
-                    progress.1 == live.last().map_or(0, |d| d.after.1),
-                    "bad checkpoint"
-                );
-                snapshot.archived = delta.turn["archive"].as_bool().context("archive flag")?;
-                // A control record stores only changed attachments. Rewriting
-                // all payloads on every metadata edit would exhaust the volume.
-                if let Some(rows) = delta.turn.get("attach") {
-                    snapshot
-                        .attachments
-                        .extend(serde_json::from_value::<Vec<Attachment>>(rows.clone())?);
-                }
-                if let Some(removed) = delta.turn.get("detach") {
-                    snapshot.attachments.retain(|a| removed != &a.id);
-                }
-                if let Some(info) = delta
-                    .turn
-                    .get("threadInfo")
-                    .or_else(|| delta.turn.get("properties"))
-                {
-                    let mut next: ThreadInfo = serde_json::from_value(info.clone())?;
-                    next.forked_from = next.forked_from.or(snapshot.info.forked_from);
-                    snapshot.info = next;
-                    ensure!(
-                        snapshot.info.read_through <= revision,
-                        "invalid read receipt"
-                    );
-                }
-            } else {
-                ensure!(!snapshot.archived, "archived thread");
-                snapshot.receipts.push(delta.turn["id"].clone());
-                if let Some(receipts) = delta.turn["webhookFollowUpReceipts"].as_array() {
-                    snapshot
-                        .receipts
-                        .extend(receipts.iter().filter(|id| id.is_string()).cloned());
-                }
-                snapshot.retained.push((revision, progress.1));
-                live.push(delta);
+        for (position, &index) in live.iter().enumerate() {
+            let proj = &projections[index];
+            let mut delta = read_delta(&path, id, proj.revision, MAX_BYTES)?;
+            ensure!(
+                delta.before == proj.before && delta.after == proj.after,
+                "inconsistent thread history"
+            );
+            snapshot.effort = delta.effort.or(snapshot.effort);
+            if delta.model.is_some() {
+                snapshot.model = delta.model.take();
             }
-        }
-        for delta in live {
-            snapshot.apply(delta);
+            snapshot.settings_generation =
+                snapshot.settings_generation.max(delta.settings_generation);
+            if delta.code_mode.is_some() {
+                snapshot.code_mode = delta.code_mode.take();
+            }
+            snapshot.last_answer = delta.turn["answer"].as_str().map(str::to_owned);
+            let items = std::mem::take(&mut delta.items);
+            if checkpoint_at.is_some() && position < checkpoint_at.unwrap() {
+                // Pre-checkpoint items never reach the model or the
+                // transcript history; drop them unapplied.
+            } else if is_compaction(&delta.turn) || is_history_checkpoint(&delta.turn) {
+                snapshot.history = items;
+            } else {
+                snapshot.history.extend(items);
+            }
+            snapshot.turns.push(delta.turn);
         }
         snapshot.revision = latest;
         self.cache_receipts(id, latest, &snapshot.receipts);
