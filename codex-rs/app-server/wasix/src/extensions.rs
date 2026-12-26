@@ -19,8 +19,6 @@ use std::{
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
 };
 
-const MAX_FILE: usize = 64 * 1024;
-const MAX_SKILLS: usize = 64;
 pub const DEFAULT_DIR: &str = "/extensions";
 const MARKET: &str = "wasix";
 pub const TOOL: &str = "load_skill";
@@ -206,19 +204,10 @@ fn valid_id(name: &str) -> bool {
 }
 
 fn read(path: &Path) -> Result<String> {
-    read_limit(path, MAX_FILE)
-}
-
-fn read_limit(path: &Path, limit: usize) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file() && meta.len() <= limit as u64,
-        "invalid extension file"
-    );
+    ensure!(meta.is_file(), "invalid extension file");
     let mut text = String::new();
-    fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_string(&mut text)?;
+    fs::File::open(path)?.read_to_string(&mut text)?;
     ensure!(
         text.len() as u64 == meta.len() && !text.contains('\0'),
         "invalid extension data"
@@ -308,10 +297,7 @@ impl Catalog {
             folders(root)?
         };
         for dir in dirs {
-            ensure!(
-                self.skills.len() < MAX_SKILLS && directory(&dir)?,
-                "invalid skill directory"
-            );
+            ensure!(directory(&dir)?, "invalid skill directory");
             let path = dir.join("SKILL.md");
             let contents = read(&path)?;
             let meta = skill_metadata(&dir, &contents)?;
@@ -705,7 +691,7 @@ mod tests {
             fs::write(&manifest, data.to_string())?;
             assert!(Catalog::default().add_plugin(&root, true).is_err());
         }
-        fs::write(&manifest, " ".repeat(MAX_FILE + 1))?;
+        fs::write(&manifest, "invalid\u{0}data")?;
         assert!(read(&manifest).is_err());
         fs::remove_file(manifest)?;
         fs::remove_dir(dir)?;

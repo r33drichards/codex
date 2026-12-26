@@ -3,7 +3,6 @@ use super::*;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const MAX_VOLUME: usize = 16 * 1024 * 1024;
 const CREATE: &str = "register_skill";
 const EDIT: &str = "edit_skill";
 const DOCUMENT: &str = "SKILL.md";
@@ -49,37 +48,7 @@ struct Request {
     files: Option<Vec<Attachment>>,
 }
 
-// Charge for directory entries too, including empty files.
-fn size(files: &Tree) -> usize {
-    let mut dirs = std::collections::BTreeSet::new();
-    let mut total = 0;
-    for (key, bytes) in files {
-        total += key.len() + bytes.len() + 256;
-        for (i, _) in key.match_indices('/') {
-            if dirs.insert(&key[..i]) {
-                total += i + 256;
-            }
-        }
-    }
-    total
-}
-
-fn available(root: &Path, except: Option<&Path>) -> Result<usize> {
-    ensure!(directory(root)?, "missing skill scope");
-    let mut remaining = MAX_VOLUME;
-    for item in fs::read_dir(root)? {
-        let entry = item?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        ensure!(!kind.is_symlink(), "unexpected skill symlink");
-        if Some(path.as_path()) != except && kind.is_dir() {
-            scan(&path, &mut remaining)?;
-        }
-    }
-    Ok(remaining)
-}
-
-fn scan(dir: &Path, remaining: &mut usize) -> Result<Tree> {
+fn scan(dir: &Path) -> Result<Tree> {
     ensure!(directory(dir)?, "missing skill directory");
     let mut files = Tree::new();
     let mut pending = vec![dir.to_owned()];
@@ -91,22 +60,13 @@ fn scan(dir: &Path, remaining: &mut usize) -> Result<Tree> {
                 .to_str()
                 .context("invalid skill path")?;
             let meta = fs::symlink_metadata(&path)?;
-            *remaining = remaining
-                .checked_sub(key.len() + 256)
-                .context("skill volume full")?;
             if meta.is_dir() {
                 pending.push(path);
             } else {
-                ensure!(
-                    meta.is_file() && meta.len() <= *remaining as u64,
-                    "unsafe file or skill volume full"
-                );
+                ensure!(meta.is_file(), "unsafe file in skill folder");
                 let mut data = Vec::new();
-                fs::File::open(&path)?
-                    .take(*remaining as u64 + 1)
-                    .read_to_end(&mut data)?;
+                fs::File::open(&path)?.read_to_end(&mut data)?;
                 ensure!(data.len() as u64 == meta.len(), "skill changed during scan");
-                *remaining -= data.len();
                 files.insert(key.to_owned(), data);
             }
         }
@@ -200,8 +160,7 @@ fn publish(dir: &Path, files: &Tree, expected: Option<&str>) -> Result<()> {
             file.sync_all()?;
         }
         if let Some(old) = expected {
-            let mut budget = MAX_VOLUME;
-            ensure!(revision(&scan(dir, &mut budget)?) == old, "stale revision");
+            ensure!(revision(&scan(dir)?) == old, "stale revision");
             let backup = root.parent().context("missing state")?.join(format!(
                 ".codex-skill-previous-{}",
                 dir.file_name()
@@ -293,7 +252,7 @@ fn migrate(state: &Path, root: &Path) -> Result<()> {
     if !regular_file(&source)? {
         return Ok(());
     }
-    let raw = read_limit(&source, MAX_VOLUME)?;
+    let raw = read(&source)?;
     let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
     let receipt = state.join("codex-agent-skills-v1.migrated");
     if regular_file(&receipt)? {
@@ -304,7 +263,6 @@ fn migrate(state: &Path, root: &Path) -> Result<()> {
         return Ok(());
     }
     let entries: BTreeMap<String, Legacy> = serde_json::from_str(&raw)?;
-    let mut remaining = available(root, None)?;
     let mut pending = Vec::new();
     for (name, entry) in entries {
         let mut files = bundle(entry.files)?;
@@ -315,14 +273,11 @@ fn migrate(state: &Path, root: &Path) -> Result<()> {
         let dir = root.join(name);
         if directory(&dir)? {
             ensure!(
-                scan(&dir, &mut { MAX_VOLUME })? == files,
+                scan(&dir)? == files,
                 "legacy skill folder conflict: {}",
                 dir.display()
             );
         } else {
-            remaining = remaining
-                .checked_sub(size(&files))
-                .context("skill volume full")?;
             pending.push((dir, files));
         }
     }
@@ -378,7 +333,6 @@ impl Catalog {
         };
         ensure!(directory(root)?, "missing skill scope");
         store.entries.clear();
-        let mut remaining = MAX_VOLUME;
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let dir = entry.path();
@@ -387,7 +341,7 @@ impl Catalog {
             if !kind.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let files = scan(&dir, &mut remaining)?;
+            let files = scan(&dir)?;
             if !files.contains_key(DOCUMENT) {
                 continue;
             }
@@ -452,10 +406,6 @@ impl Catalog {
             None => current.map(|f| (*f.files).clone()).unwrap_or_default(),
         };
         tree.insert(DOCUMENT.into(), doc);
-        ensure!(
-            size(&tree) <= available(root, Some(&dir))?,
-            "skill volume full"
-        );
         let (_, skill, folder) = discover(dir.clone(), tree)?;
         publish(&dir, &folder.files, revision.as_deref())?;
         let result = json!({"name":name,"revision":folder.revision});
@@ -636,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_swap_and_volume_limit() -> Result<()> {
+    fn interrupted_swap_recovers_and_large_files_are_accepted() -> Result<()> {
         let root = env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&root)?;
         let mut c = Catalog::default();
@@ -648,13 +598,15 @@ mod tests {
         let mut restarted = Catalog::default();
         restarted.load_authored(Store::open(&root)?)?;
         assert_eq!(restarted.authored.entries["report"].revision, old);
+        assert_eq!(revision(&scan(&dir)?), old);
+        // No total budget or per-file cap: a multi-megabyte file is accepted.
         let mut edit = request("report", Some(old.clone()));
         edit.files = Some(vec![Attachment {
             path: "assets/data".into(),
-            content: "x".repeat(MAX_VOLUME),
+            content: "x".repeat(2 * 1024 * 1024),
         }]);
-        assert!(restarted.author(EDIT, edit).is_err());
-        assert_eq!(revision(&scan(&dir, &mut { MAX_VOLUME })?), old);
+        restarted.author(EDIT, edit)?;
+        assert_ne!(restarted.authored.entries["report"].revision, old);
         remove_tree(&root)
     }
 
@@ -663,7 +615,7 @@ mod tests {
         let root = env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&root)?;
         let store = Store::open(&root)?;
-        for i in 0..=MAX_SKILLS {
+        for i in 0..65 {
             let dir = root.join(format!("skills/demo{i}"));
             fs::create_dir(&dir)?;
             fs::write(dir.join(DOCUMENT), "---\ndescription: plain\n---\nBody")?;
@@ -671,7 +623,7 @@ mod tests {
         let mut c = Catalog::default();
         c.load_authored(store)?;
         let mut create = request("report", None);
-        create.instructions = "x".repeat(MAX_FILE + 1);
+        create.instructions = "x".repeat(64 * 1024 + 1);
         c.author(CREATE, create)?;
         let rev = c.authored.entries["report"].revision.clone();
         let dir = root.join("skills/report");
@@ -680,7 +632,7 @@ mod tests {
         assert!(c.author(EDIT, request("report", Some(rev))).is_err());
         let mut next = Catalog::default();
         next.load_authored(c.authored.clone())?;
-        assert_eq!(next.skills.len(), MAX_SKILLS + 2);
+        assert_eq!(next.skills.len(), 66);
         let rev = next.authored.entries["report"].revision.clone();
         next.author(EDIT, request("report", Some(rev)))?;
         assert_eq!(fs::read(dir.join("assets/data"))?, [255, 255]);

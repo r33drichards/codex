@@ -12,6 +12,9 @@ pub(super) struct Settings {
     disabled: BTreeSet<String>,
 }
 
+// Sanity bound for this small settings file only; not a skill storage cap.
+const MAX_PREFERENCES: usize = 64 * 1024;
+
 fn settings_path() -> Option<PathBuf> {
     env::var_os("CODEX_STATE_DIR").map(|dir| PathBuf::from(dir).join("codex-extensions-v1.json"))
 }
@@ -46,7 +49,10 @@ impl Settings {
             return Ok(());
         };
         let data = serde_json::to_vec(self)?;
-        ensure!(data.len() <= MAX_FILE, "too many extension preferences");
+        ensure!(
+            data.len() <= MAX_PREFERENCES,
+            "too many extension preferences"
+        );
         atomic_write(&path, &data)
     }
 

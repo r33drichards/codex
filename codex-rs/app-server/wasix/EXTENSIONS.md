@@ -100,9 +100,9 @@ permissions, empty directories or extra frontmatter.
 Lists expose metadata. Name-only `load_skill` returns SKILL.md, revision
 and available paths. Use `{"name":"totals","path":"scripts/check.py"}`
 to load one UTF-8 file. Writable scripts are data, never registered with
-`run_skill_script`. No per-file or skill-count cap applies here; the
-writable catalog has a 16 MiB aggregate budget including path and entry
-overhead. Symlinks and special files inside skills are rejected.
+`run_skill_script`. Like upstream, there is no per-file, per-skill,
+skill-count or aggregate size cap on skill storage; the volume itself is
+the only limit. Symlinks and special files inside skills are rejected.
 
 On first startup the server imports `codex-agent-skills-v1.json` into
 folders, preserving the original revision in YAML and keeping the source
@@ -231,8 +231,9 @@ can disable a plugin. Keep access controls on the remote MCP services.
   durable model history after the mount changes.
 - Only the root working directory and local marketplace are available.
   The adapter does not launch subprocesses, plugin apps or schedules.
-- The mounted catalog accepts up to 16 plugins and 64 skills, 64 KiB per file,
-  1,024 bytes per skill description and 128 directory entries per scan.
+- The mounted catalog accepts up to 16 plugins, 1,024 bytes per skill
+  description and 128 directory entries per scan. Skill count and file
+  sizes are not capped, matching upstream.
   Names and folder components use up to 64 ASCII letters, digits, dots,
   underscores or hyphens. Leading dots are reserved. Invalid packages,
   duplicate names and symlinks in selected paths prevent startup.
