@@ -1,6 +1,6 @@
 # Embedded QuickJS
 
-The WASIX binary embeds [a pinned mcp-js-runtime revision](https://github.com/r33drichards/mcp-js/tree/d46adebf6dcc7ce00ffa25fc5f810f1964bbc014/mcp-js-runtime)
+The WASIX binary embeds [a pinned mcp-js-runtime revision](https://github.com/r33drichards/mcp-js/tree/fc9a2bcc2c41f640f78793616774bf0e61de1639/mcp-js-runtime)
 with support for live cells. The model still runs at the configured provider.
 No JavaScript service, native V8 binary or gRPC host is required.
 

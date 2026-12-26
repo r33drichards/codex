@@ -75,4 +75,4 @@ strip = true
 opt-level = "s"
 
 [patch.crates-io]
-mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "d46adebf6dcc7ce00ffa25fc5f810f1964bbc014" }
+mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "fc9a2bcc2c41f640f78793616774bf0e61de1639" }
