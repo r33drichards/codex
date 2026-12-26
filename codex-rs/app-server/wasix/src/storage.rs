@@ -1349,6 +1349,7 @@ impl Store {
                     }
                     record["failedAt"] = Value::from(now);
                     record["deadLetteredAt"] = Value::from(now);
+                    crate::webhook_secret::redact(&mut record);
                     record
                 });
             let payload = match &record {

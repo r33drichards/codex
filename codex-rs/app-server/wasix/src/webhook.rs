@@ -696,6 +696,10 @@ impl Receiver {
         }
         // Only operator configuration sets routing, tool selection and privileges.
         let turn = turn_id(&scope, receipt);
+        // Discard recognized secrets before persistence or producer retries.
+        if crate::webhook_secret::sensitive(&event) {
+            return Some(StatusCode::NO_CONTENT.into_response());
+        }
         let hash = receipt_hash(receipt);
         if self.controls_allowed(trust)
             && data.get("text").and_then(Value::as_str).is_some_and(webhook_control::is_stop)
@@ -808,6 +812,9 @@ impl Receiver {
                 return None;
             }
             let job: Value = serde_json::from_slice(&bytes).ok()?;
+            if crate::webhook_secret::replay_blocked(&job) {
+                return None;
+            }
             if job["scope"] != scope.as_str() || job["threadId"] != thread.as_str()
                 || job["trust"] != true || job["acceptedAt"].as_u64().unwrap_or(0) < accepted {
                 return None;
@@ -1214,6 +1221,10 @@ impl Receiver {
                 .claim_webhook(&turn, millis() / 1000, CLAIM_STALE_AFTER)
             {
                 Ok(true) => {
+                    if crate::webhook_secret::replay_blocked(&job) {
+                        self.store.dead_letter_webhook_job(&turn, "secret_blocked", None);
+                        continue;
+                    }
                     let trust = job["trust"] == true;
                     let hash = receipt_hash(&turn);
                     println!("webhook sweep-replay source={} receipt={hash}", self.source);

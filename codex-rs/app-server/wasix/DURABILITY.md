@@ -260,3 +260,28 @@ revision and byte budgets, keeping payloads separate from model input.
 Rollback keeps current attachments, and a durable fork receives independent copies
 with new IDs. Removing an attachment leaves earlier immutable records
 on the volume, where authenticated `db/query` callers can still read them.
+
+### Secret-bearing webhook turns
+
+Recognized credentials (including Twitch live keys, labeled assignments,
+common token prefixes and structured credential fields) are acknowledged
+with 204 but dropped before admission. Queued input skips these events;
+a claimed sweep retry dead-letters them without executing them. Matching
+dead letters retain only a redaction marker, reason and timestamp. Detection
+is heuristic: it can discard benign examples and miss unfamiliar or encoded
+credentials. Never send credentials through chat or manually resend raw records.
+
+Rotate first. Quiesce all writers and sweeps, reconcile any outstanding tool
+journal, then use a trusted local mount of the store and a known turn UUID.
+Do not print payloads. From this directory:
+
+    python3 webhook_cleanup.py /mount/codex-threads-v1 TURN_UUID redact
+    python3 webhook_cleanup.py /mount/codex-threads-v1 TURN_UUID redact --apply
+
+Without --apply this only counts matching records. Both modes of remediation
+publish a permanent stop directory first and remove any queued job. Redact
+replaces an existing dead letter with a minimal marker; substitute purge to
+remove it instead. Rerun the dry run to check counts (one for a retained
+marker, zero after purge). Keep the stop directory to block duplicate delivery.
+This does not erase thread or channel history, backups, journals or logs.
+Handle those separately. Verify deployment with synthetic data only.
