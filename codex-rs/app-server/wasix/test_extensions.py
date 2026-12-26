@@ -286,6 +286,7 @@ class AuthorModel(test.Mock):
         args = {"name": "totals", "description": "Verify totals", "instructions": "Check sums."}
         if step == 1:
             tool = "register_skill"
+            args["files"] = [{"path": "scripts/check.py", "content": "print(42)"}]
         elif step == 3:
             tool, args = "load_skill", {"name": "totals"}
         elif step == 4:
@@ -293,6 +294,8 @@ class AuthorModel(test.Mock):
             output = json.dumps(self.server.samples[-1]["input"][-1])
             args["revision"] = re.search(r"<revision>([0-9a-f-]+)</revision>", output)[1]
             args["instructions"] = "Check sums and currencies."
+        elif step == 5:
+            tool, args = "load_skill", {"name": "totals", "path": "scripts/check.py"}
         else:
             tool = None
         if tool:
@@ -320,10 +323,13 @@ def authoring(server, volume):
             (row,) = client.rpc("skills/list", {}, "SkillsListResponse")["data"]
             (skill,) = row["skills"]
             assert skill["name"] == "totals" and skill["enabled"]
-    first, _, second, loaded, edited = server.samples
+    first, _, second, loaded, edited, file_read = server.samples
     assert {"register_skill", "edit_skill"} <= {t["name"] for t in first["tools"]}
     assert "Verify totals" in json.dumps(second["tools"])
     assert "Check sums." in json.dumps(loaded["input"][-1])
+    assert "scripts/check.py" in json.dumps(loaded["input"][-1])
+    assert "print(42)" not in json.dumps(loaded["input"][-1])
+    assert "print(42)" in json.dumps(file_read["input"][-1])
     assert "revision" in json.dumps(edited["input"][-1])
     store = json.loads(Path(volume, "codex-agent-skills-v1.json").read_text())
     assert store["totals"]["instructions"] == "Check sums and currencies."
