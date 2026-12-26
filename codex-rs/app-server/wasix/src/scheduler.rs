@@ -49,6 +49,7 @@ fn timestamp(seconds: i64) -> Result<String> {
 enum Status {
     Running,
     Completed,
+    Deferred,
     Failed,
 }
 
@@ -59,6 +60,33 @@ struct Run {
     claimed_at: i64,
     turn_id: String,
     status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Run {
+    fn finish(&mut self, outcome: Result<Result<()>, tokio::time::error::Elapsed>) -> Result<()> {
+        let (status, reason) = match outcome {
+            Ok(Ok(())) => (Status::Completed, None),
+            Ok(Err(error)) if error.is::<crate::recovery::PendingRecovery>() => {
+                (Status::Deferred, Some("pending-recovery"))
+            }
+            Ok(Err(_)) => (Status::Failed, Some("invoke-error")),
+            Err(_) => (Status::Failed, Some("timeout")),
+        };
+        if let Some(reason) = reason {
+            // Provider errors may contain credentials or prompt content.
+            eprintln!(
+                "heartbeat turn={} status={status:?} reason={reason}",
+                self.turn_id
+            );
+        }
+        let failed = status == Status::Failed;
+        self.status = status;
+        self.reason = reason.map(String::from);
+        ensure!(!failed, "heartbeat failed");
+        Ok(())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -251,6 +279,7 @@ impl Scheduler {
             claimed_at,
             turn_id: turn_id.clone(),
             status: Status::Running,
+            reason: None,
         });
         if !journal.publish(&self.store)? {
             return Ok(());
@@ -261,16 +290,11 @@ impl Scheduler {
             .as_ref()
             .context("missing schedule")?;
         let work = self.invoke(task, &turn_id, claimed_at);
-        let success = matches!(timeout_at(deadline, work).await, Ok(Ok(())));
+        let outcome = timeout_at(deadline, work).await;
         let run = journal.state.last_run.as_mut().context("missing claim")?;
-        run.status = if success {
-            Status::Completed
-        } else {
-            Status::Failed
-        };
+        let result = run.finish(outcome);
         ensure!(journal.publish(&self.store)?, "stale claim");
-        ensure!(success, "heartbeat failed");
-        Ok(())
+        result
     }
 
     async fn invoke(&self, task: &Schedule, turn_id: &str, now: i64) -> Result<()> {
@@ -345,6 +369,7 @@ fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal
                 {
                     Status::Completed
                 } else {
+                    run.reason = Some("expired-claim".into());
                     Status::Failed
                 };
                 if !journal.publish(store)? {
@@ -371,6 +396,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_run_without_reason_is_readable() -> Result<()> {
+        let old = json!({"dueAt":60,"claimedAt":61,"turnId":"old","status":"failed"});
+        let run: Run = serde_json::from_value(old.clone())?;
+        assert_eq!(json!(run), old);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_consumes_only_this_occurrence_and_real_errors_still_fail() -> Result<()> {
+        let mut state = State {
+            schedule: Some(serde_json::from_value(set(ThreadId::new()))?),
+            last_run: Some(Run {
+                due_at: 60,
+                claimed_at: 61,
+                turn_id: "busy".into(),
+                status: Status::Running,
+                reason: None,
+            }),
+        };
+        let run = state.last_run.as_mut().unwrap();
+        run.finish(Ok(Err(crate::recovery::PendingRecovery.into())))?;
+        let saved = state.response();
+        let last = &saved["heartbeat"]["lastRun"];
+        assert_eq!(last["status"], "deferred");
+        assert_eq!(last["reason"], "pending-recovery");
+        assert_eq!(state.due(120)?, None);
+        assert_eq!(state.due(86460)?, Some(86460));
+
+        let run = state.last_run.as_mut().unwrap();
+        let error = anyhow::anyhow!("pending recovery: private provider data");
+        assert!(run.finish(Ok(Err(error))).is_err());
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.reason.as_deref(), Some("invoke-error"));
+        run.finish(Ok(Ok(())))?;
+        assert_eq!(run.status, Status::Completed);
+        assert!(run.reason.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn cancelling_after_scan_wins_against_a_stale_claim() -> Result<()> {
         with_store(|store, id| {
             manage(store, id, "heartbeat/set", &set(id))?;
@@ -394,6 +459,7 @@ mod tests {
                 claimed_at: 61,
                 turn_id: uuid::Uuid::new_v4().to_string(),
                 status: Status::Running,
+                reason: None,
             });
             assert!(journal.publish(store)?);
             let deadline = Instant::now() + TICK_BUDGET;
@@ -422,6 +488,7 @@ mod tests {
                 claimed_at: 60,
                 turn_id: turn["id"].as_str().unwrap().to_owned(),
                 status: Status::Running,
+                reason: None,
             });
             assert!(journal.publish(store)?);
             store.append(id, 0, &messages()?, &turn)?;

@@ -197,7 +197,58 @@ def check_failure(server, volume):
         assert len(server.samples) == 8
 
 
+def check_busy(server, volume):
+    respond = test.Mock.respond
+
+    def delay(handler, step):
+        if step == 1:
+            server.stalled.set()
+            assert server.release.wait(25)
+        respond(handler, 8 if step == 2 else 2)
+
+    with (
+        test.host(server, volume, heartbeat_token=TOKEN) as url,
+        session(url) as owner,
+        session(url) as observer,
+        session(url) as other,
+        patch.object(test.Mock, "respond", delay),
+        ThreadPoolExecutor(1) as pool,
+    ):
+        tid = start(owner)
+        observer.rpc("thread/resume", {"threadId": tid}, "ThreadResumeResponse")
+        failing = start(other)
+        now = int(time.time()) // 60 * 60
+        fields = {"instructions": INSTRUCTIONS, "rrule": "FREQ=DAILY"}
+        # Advance the daily anchor to simulate successive due occurrences.
+        heartbeat(observer, "set", tid, **fields, startAt=now - 120)
+        active = pool.submit(owner.turn, tid, "Stay busy", "success")
+        try:
+            assert server.stalled.wait(10)
+            assert tick(url) == 200
+            run = heartbeat(observer, "get", tid)["lastRun"]
+            assert run["status"] == "deferred" and run["reason"] == "pending-recovery"
+            assert len(server.samples) == 1
+
+            heartbeat(observer, "set", tid, **fields, startAt=now - 60)
+            heartbeat(other, "set", failing, **fields, startAt=now)
+            assert tick(url) == 500
+            run = heartbeat(observer, "get", tid)["lastRun"]
+            assert run["status"] == "deferred" and run["dueAt"] == now - 60
+            failure = heartbeat(other, "get", failing)["lastRun"]
+            assert failure["status"] == "failed" and failure["reason"] == "invoke-error"
+        finally:
+            server.release.set()
+        active.result()
+        heartbeat(observer, "set", tid, **fields, startAt=now)
+        assert tick(url) == 200
+        run = heartbeat(observer, "get", tid)["lastRun"]
+        assert run["status"] == "completed" and "reason" not in run
+        assert len(server.samples) == 3
+
+
 def main():
+    with TemporaryDirectory() as volume, test.fixture() as server:
+        check_busy(server, volume)
     with TemporaryDirectory() as volume, test.fixture() as server:
         tid, first, saved = configure(server, volume)
         race(server, volume)
