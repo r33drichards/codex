@@ -1462,6 +1462,7 @@ impl Receiver {
                 &provider,
                 &thread,
                 &model.model,
+                id,
                 &mut execution,
             )?;
             if self.controls_allowed(trust_operator) {

@@ -306,7 +306,7 @@ pub async fn run(
             thread
                 .core
                 .set_operator_instructions(crate::plugin_hooks::instructions());
-            let mut tools = Tools::new(&remote, provider, thread, &model.model, &mut run)?;
+            let mut tools = Tools::new(&remote, provider, thread, &model.model, &turn_id, &mut run)?;
             match trigger {
                 Trigger::Client { input, .. } => {
                     thread
@@ -560,7 +560,7 @@ pub(crate) async fn background(
         thread
             .core
             .set_operator_instructions(crate::plugin_hooks::instructions());
-        let mut tools = Tools::new(remote, provider, thread, &model.model, run)?;
+        let mut tools = Tools::new(remote, provider, thread, &model.model, turn_id, run)?;
         let running = async {
             match source {
                 Background::Scheduled(envelope) => {

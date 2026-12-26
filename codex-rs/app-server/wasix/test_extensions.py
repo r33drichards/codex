@@ -329,6 +329,46 @@ def authoring(server, volume):
     assert store["totals"]["instructions"] == "Check sums and currencies."
 
 
+class ReportModel(test.Mock):
+    def respond(self, step):
+        if step <= 2:
+            item = test.call(f"report-{step}", "", "report_dead_letter")
+            item["arguments"] = json.dumps({
+                "reason": "missing_resource", "context": "Verified empty chest",
+                "task_ref": "mine", "idempotency_key": "empty-chest",
+            })
+        else:
+            item = test.message("ok")
+        self.start()
+        response = {"id": f"resp-{step}", "output": [dict(item, id=f"item-{step}")]}
+        self.wfile.write(json.dumps(response).encode())
+
+
+def self_report(server, volume):
+    server.RequestHandlerClass = ReportModel
+    env = {"CODEX_AGENT_DEAD_LETTERS": "1"}
+    with test.host(server, volume, extra_env=env) as url, session(url) as client:
+        thread = start(client)
+        parts = [{"type": "text", "text": "Report problem", "text_elements": []}]
+        client.rpc("turn/start", {"threadId": thread, "input": parts}, "TurnStartResponse")
+        while True:
+            event = client.receive()
+            if event["method"] == "turn/completed":
+                turn = event["params"]["turn"]
+                assert turn["status"] == "completed"
+                break
+    first, second, third = server.samples
+    assert "report_dead_letter" in {t["name"] for t in first["tools"]}
+    root = Path(volume, "codex-threads-v1", "webhook-dead-letter-v1")
+    (path,) = root.glob("*/record")
+    record = json.loads(path.read_text())
+    assert record["source"] == "self_report" and "event" not in record
+    assert record["threadId"] == thread and record["turnId"] == turn["id"]
+    assert record["entry_id"] == path.parent.name
+    for sample in (second, third):
+        assert record["entry_id"] in json.dumps(sample["input"][-1])
+
+
 if __name__ == "__main__":
     with (
         test.fixture() as server,
@@ -345,3 +385,5 @@ if __name__ == "__main__":
     with test.fixture() as server, TemporaryDirectory() as volume:
         authoring(server, volume)
     print("Wasmer mounted plugins, marketplace lifecycle, skill policy and restart checks passed")
+    with test.fixture() as server, TemporaryDirectory() as volume:
+        self_report(server, volume)
