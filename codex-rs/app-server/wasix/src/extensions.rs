@@ -659,7 +659,7 @@ impl Catalog {
             .get(name)
             .filter(|s| s.enabled() && s.implicit)
             .context("skill unavailable")?;
-        let text = match args.get("path") {
+        let text = match args.get("path").filter(|path| path.as_str() != Some("")) {
             None => skill.render(),
             Some(path) => self
                 .authored
