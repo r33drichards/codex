@@ -331,8 +331,9 @@ def authoring(server, volume):
     assert "print(42)" not in json.dumps(loaded["input"][-1])
     assert "print(42)" in json.dumps(file_read["input"][-1])
     assert "revision" in json.dumps(edited["input"][-1])
-    store = json.loads(Path(volume, "codex-agent-skills-v1.json").read_text())
-    assert store["totals"]["instructions"] == "Check sums and currencies."
+    folder = Path(volume, "skills", "totals")
+    assert (folder / "SKILL.md").read_text().endswith("Check sums and currencies.")
+    assert (folder / "scripts/check.py").read_text() == "print(42)"
 
 
 if __name__ == "__main__":

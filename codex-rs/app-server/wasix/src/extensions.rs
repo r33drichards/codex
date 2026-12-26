@@ -236,6 +236,16 @@ struct Policy {
     allow_implicit_invocation: Option<bool>,
 }
 
+fn skill_metadata(dir: &Path, contents: &str) -> Result<parser::ParsedSkillFrontmatter> {
+    let fallback = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid folder")?;
+    let meta = parser::parse_skill_frontmatter_metadata(contents, || fallback.to_owned())?;
+    ensure!(valid_id(&meta.name), "invalid skill name");
+    Ok(meta)
+}
+
 fn allows_implicit(dir: &Path) -> Result<bool> {
     let agents = dir.join("agents");
     if directory(&agents)? && regular_file(&agents.join("openai.yaml"))? {
@@ -304,14 +314,9 @@ impl Catalog {
             );
             let path = dir.join("SKILL.md");
             let contents = read(&path)?;
-            let fallback = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("invalid folder")?;
-            let meta = parser::parse_skill_frontmatter_metadata(&contents, || fallback.to_owned())?;
+            let meta = skill_metadata(&dir, &contents)?;
             ensure!(
-                valid_id(&meta.name)
-                    && meta.description.len() <= 1024
+                meta.description.len() <= 1024
                     && meta
                         .short_description
                         .as_ref()
