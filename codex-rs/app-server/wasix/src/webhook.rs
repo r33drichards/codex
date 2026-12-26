@@ -379,7 +379,7 @@ struct SpawnLimit;
 
 impl std::fmt::Display for SpawnLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("webhook spawn limit")
+        write!(f, "webhook spawn limit: {MAX_JOB_SPAWNS} admitted spawns exhausted")
     }
 }
 
@@ -503,18 +503,15 @@ fn retire_uncertain_job(
     let _ = crate::recovery::clear_terminal_admission(store, thread, turn);
 }
 
-/// Pending notice for an uncertain dead letter whose immediate
-/// Blocked notice was never confirmed (IRC delivery failed, or the
-/// process died after clearing the fence, when the journal-driven
-/// idle check can no longer see it). The stall claim elects one
-/// sender; confirmed delivery publishes the stall marker and the
-/// scan then skips the record without parsing it.
-fn pending_uncertain_notice(
+/// Spawn exhaustion happens before progress starts, including on sweep.
+/// Use the retained dead letter and the same confirmed delivery protocol
+/// as uncertain outcomes, without requiring a live execution journal.
+fn pending_dead_letter_notice(
     store: &Store,
     thread: ThreadId,
     scope: &str,
     claim: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, Notice)>> {
     let root = store.root().join("webhook-dead-letter-v1");
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Ok(None);
@@ -525,12 +522,16 @@ fn pending_uncertain_notice(
         .collect();
     turns.sort();
     for turn in turns {
-        // Tombstone is published before the dead letter, so its
-        // absence means another failure reason: skip without parsing
-        // every retained record on every sweep.
-        if !webhook_control::uncertain(store, &turn)
-            || webhook_control::stall_marker(store, &turn)?.try_exists()?
+        // The fifth persisted slot means admission refused execution.
+        // Check one slot, not all 64, before parsing retained records.
+        let uncertain = webhook_control::uncertain(store, &turn);
+        if !uncertain
+            && !store.root().join("webhook-spawns-v1").join(&turn)
+                .join((MAX_JOB_SPAWNS + 1).to_string()).is_dir()
         {
+            continue;
+        }
+        if webhook_control::stall_marker(store, &turn)?.try_exists()? {
             continue;
         }
         let Ok(bytes) = crate::storage::read_record(&root.join(&turn), 128 * 1024) else {
@@ -539,8 +540,12 @@ fn pending_uncertain_notice(
         let Ok(job) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if job["failureReason"] != "uncertain_tool_outcome"
-            || job["scope"] != scope
+        let notice = match job["failureReason"].as_str() {
+            Some("uncertain_tool_outcome") if uncertain => Notice::UncertainPending,
+            Some("spawn_limit") => Notice::SpawnLimit,
+            _ => continue,
+        };
+        if job["scope"] != scope
             || job["threadId"] != thread.to_string()
         {
             continue;
@@ -548,9 +553,9 @@ fn pending_uncertain_notice(
         if claim
             && !store.claim_webhook(&format!("stall-{turn}"), millis() / 1000, CLAIM_STALE_AFTER)?
         {
-            return Ok(None);
+            continue;
         }
-        return Ok(Some(turn));
+        return Ok(Some((turn, notice)));
     }
     Ok(None)
 }
@@ -1117,7 +1122,7 @@ impl Receiver {
 
     async fn check_idle_block(&self) -> Result<()> {
         let scope = self.scope();
-        // Journal-driven stall first; then an uncertain dead letter
+        // Journal-driven stall first; then a retained dead letter
         // whose fence already cleared but whose notice was never
         // confirmed. Either way the notice is pending until the IRC
         // tool confirms delivery.
@@ -1125,10 +1130,7 @@ impl Receiver {
             if let Some(found) = idle_block(&self.store, self.thread_id, &scope, claim)? {
                 return Ok(Some(found));
             }
-            Ok(
-                pending_uncertain_notice(&self.store, self.thread_id, &scope, claim)?
-                    .map(|turn| (turn, Notice::UncertainPending)),
-            )
+            pending_dead_letter_notice(&self.store, self.thread_id, &scope, claim)
         };
         let Some((turn, _)) = pending(false)? else {
             return Ok(());
@@ -1153,7 +1155,7 @@ impl Receiver {
                 &receipt_hash(&owner),
             )
         {
-            if matches!(notice, Notice::Stalled | Notice::UncertainPending) {
+            if matches!(notice, Notice::Stalled | Notice::UncertainPending | Notice::SpawnLimit) {
                 let store = self.store.clone();
                 route
                     .run_confirmed(mcp.progress_clone(), notice, move || {
@@ -1846,7 +1848,7 @@ mod tests {
             assert!(detail.contains("foreign admission"), "{detail}");
             assert!(detail.contains("dispatch returned"), "{detail}");
             assert_eq!(
-                pending_uncertain_notice(store, id, "irc", false)?,
+                pending_dead_letter_notice(store, id, "irc", false)?.map(|(turn, _)| turn),
                 Some(parent)
             );
             // Idempotent: a later pre-check finds nothing to retire.
@@ -1907,6 +1909,31 @@ mod tests {
     }
 
     #[test]
+    fn spawn_limit_notice_waits_for_confirmation() -> Result<()> {
+        crate::storage::tests::with_store(|store, id| {
+            store.create(id)?;
+            let turn = turn_id("irc", "exhausted");
+            let job = json!({"scope":"irc","threadId":id.to_string()});
+            store.save_webhook_job(&turn, job.to_string().as_bytes())?;
+            for n in 1..=MAX_JOB_SPAWNS + 1 {
+                assert_eq!(store.record_webhook_spawn(&turn)?, n);
+            }
+            store.dead_letter_webhook_job(&turn, "spawn_limit", None);
+            assert!(pending_dead_letter_notice(store, id, "other", true)?.is_none());
+            let pending = || pending_dead_letter_notice(store, id, "irc", true);
+            assert!(matches!(pending()?, Some((owner, Notice::SpawnLimit)) if owner == turn));
+            assert!(pending()?.is_none());
+            let claim = format!("stall-{turn}");
+            store.release_webhook_claim(&claim);
+            assert!(pending()?.is_some());
+            webhook_control::confirm_stall(store, &turn)?;
+            store.release_webhook_claim(&claim);
+            assert!(pending()?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn pending_uncertain_notice_survives_fence_clear_until_confirmed() -> Result<()> {
         crate::storage::tests::with_store(|store, id| {
             store.create(id)?;
@@ -1916,20 +1943,20 @@ mod tests {
             retire_uncertain_job(store, id, &turn, Some("uncertain"), None);
             // No journal remains, yet the notice is still pending.
             assert_eq!(
-                pending_uncertain_notice(store, id, "irc", false)?,
+                pending_dead_letter_notice(store, id, "irc", false)?.map(|(turn, _)| turn),
                 Some(turn.clone())
             );
-            assert!(pending_uncertain_notice(store, id, "other", false)?.is_none());
+            assert!(pending_dead_letter_notice(store, id, "other", false)?.is_none());
             // One sender claims it; a second sweep cannot repeat it
             // while the claim is fresh, and confirmation ends it.
             assert_eq!(
-                pending_uncertain_notice(store, id, "irc", true)?,
+                pending_dead_letter_notice(store, id, "irc", true)?.map(|(turn, _)| turn),
                 Some(turn.clone())
             );
-            assert!(pending_uncertain_notice(store, id, "irc", true)?.is_none());
+            assert!(pending_dead_letter_notice(store, id, "irc", true)?.is_none());
             webhook_control::confirm_stall(store, &turn)?;
             store.release_webhook_claim(&format!("stall-{turn}"));
-            assert!(pending_uncertain_notice(store, id, "irc", true)?.is_none());
+            assert!(pending_dead_letter_notice(store, id, "irc", true)?.is_none());
             Ok(())
         })
     }
