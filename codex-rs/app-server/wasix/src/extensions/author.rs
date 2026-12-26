@@ -283,6 +283,7 @@ mod tests {
         c.author(CREATE, create)?;
         let read = json!({"name":"report","path":"scripts/check.py"});
         let rendered = c.load_skill(json!({"name":"report"}))?;
+        assert_eq!(c.load_skill(json!({"name":"report","path":""}))?, rendered);
         let text = rendered["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("scripts/check.py"));
         assert!(!text.contains("print(42)"));
