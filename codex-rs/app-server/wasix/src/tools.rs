@@ -132,6 +132,12 @@ impl RemoteTools for Tools<'_> {
         self.run.before_tool_item(item)
     }
 
+    fn requires_mcp_resolution(&self, error: &anyhow::Error) -> bool {
+        error.is::<crate::mcp::UnconfirmedCall>()
+            && !self.run.aborted_recovery()
+            && self.run.uncertain_mcp()
+    }
+
     fn mcp_outcome_unknown(&self, error: &anyhow::Error) -> bool {
         error.is::<crate::mcp::UnconfirmedCall>() && self.run.aborted_recovery()
     }
