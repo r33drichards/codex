@@ -79,29 +79,38 @@ turns. Use one writer per volume. Keep secrets and private data out of skills.
   background training or review job. Mounted skills, plugins and scripts
   remain read-only. Disabled or uninstalled skills cannot be edited.
 
-Both authoring tools accept an optional `files` array, for example
-`[{"path":"scripts/check.py","content":"print(42)"}]`. Omit it on edit
-to preserve existing files, supply the entire array to replace them, or
-send `[]` to clear them. Files and instructions share one revision.
-Name-only `load_skill` lists bundled paths in a separate `<files>` block;
-do not copy this block into edited instructions. Call `load_skill` with
-`{"name":"totals","path":"scripts/check.py"}` to read the exact text.
-These are virtual UTF-8 files, not filesystem paths or executable entries
-for `run_skill_script`. They are shared just like instructions.
+The writable scope is `$CODEX_STATE_DIR/skills/<name>/SKILL.md` (normally
+`/data/skills`). Write ordinary upstream folders there: YAML frontmatter
+with name and description, Markdown body, optional `scripts/`, `references/`
+and `assets/`. Use plain writes for binary data or custom metadata. Finish
+writing before refreshing with `skills/list` and `{"forceReload":true}`
+or restarting. Do not race plain writes with wrappers. Mounted packages
+remain read-only. Names must be unique across both scopes.
 
-Each skill can have 32 files, up to 64 KiB each and 256 KiB combined,
-without NUL characters. Paths are unique, relative, at most 256 bytes,
-with slash-separated components of 1–64 ASCII letters, digits, dots,
-underscores or hyphens and no leading dot. Root `SKILL.md` is reserved.
-A file cannot also be a directory.
+Both wrappers accept an optional `files` array, for example
+`[{"path":"scripts/check.py","content":"print(42)"}]`. Paths are relative
+to the skill folder; no traversal or root SKILL.md. Omit files on edit
+to keep them, supply a full replacement array to change them, or send
+`[]` to clear. Supply only the Markdown body as instructions. A digest of
+all file names and contents serves as the revision. The wrapper stages
+a complete folder and checks the disk revision before swapping it in.
+Keep space for a temporary copy. Use plain writes to preserve special
+permissions, empty directories or extra frontmatter.
 
-Successful writes appear in `skills/list` immediately. Refresh the list after
-a turn. Model tool descriptions refresh on the next turn. The path
-`/agent-skills/<name>/SKILL.md` is a virtual selector for explicit skill input.
-The server atomically replaces `$CODEX_STATE_DIR/codex-agent-skills-v1.json`
-(up to 1 MiB total). The 64-skill limit includes mounted entries. Duplicate
-names across sources fail catalog loading. Turning off `CODEX_AGENT_SKILLS`
-hides the saved entries and removes the authoring tools without deleting data.
+Lists expose metadata. Name-only `load_skill` returns SKILL.md, revision
+and available paths. Use `{"name":"totals","path":"scripts/check.py"}`
+to load one UTF-8 file. Writable scripts are data, never registered with
+`run_skill_script`. Like upstream, there is no per-file, per-skill,
+skill-count or aggregate size cap on skill storage; the volume itself is
+the only limit. Symlinks and special files inside skills are rejected.
+
+On first startup the server imports `codex-agent-skills-v1.json` into
+folders, preserving the original revision in YAML and keeping the source
+unchanged for verification. Identical interrupted imports resume. Resolve
+conflicting folders manually; migration never overwrites them. A digest
+receipt alongside the legacy file prevents reimport after later edits or
+deletions. A changed legacy source after migration requires manual review.
+Disabling CODEX_AGENT_SKILLS hides this scope without deleting it.
 
 ## Client protocol
 
@@ -222,8 +231,9 @@ can disable a plugin. Keep access controls on the remote MCP services.
   durable model history after the mount changes.
 - Only the root working directory and local marketplace are available.
   The adapter does not launch subprocesses, plugin apps or schedules.
-- The catalog accepts up to 16 plugins and 64 skills, 64 KiB per file,
-  1,024 bytes per skill description and 128 directory entries per scan.
+- The mounted catalog accepts up to 16 plugins, 1,024 bytes per skill
+  description and 128 directory entries per scan. Skill count and file
+  sizes are not capped, matching upstream.
   Names and folder components use up to 64 ASCII letters, digits, dots,
   underscores or hyphens. Leading dots are reserved. Invalid packages,
   duplicate names and symlinks in selected paths prevent startup.

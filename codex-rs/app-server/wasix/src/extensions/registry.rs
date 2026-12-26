@@ -12,6 +12,9 @@ pub(super) struct Settings {
     disabled: BTreeSet<String>,
 }
 
+// Sanity bound for this small settings file only; not a skill storage cap.
+const MAX_PREFERENCES: usize = 64 * 1024;
+
 fn settings_path() -> Option<PathBuf> {
     env::var_os("CODEX_STATE_DIR").map(|dir| PathBuf::from(dir).join("codex-extensions-v1.json"))
 }
@@ -46,7 +49,10 @@ impl Settings {
             return Ok(());
         };
         let data = serde_json::to_vec(self)?;
-        ensure!(data.len() <= MAX_FILE, "too many extension preferences");
+        ensure!(
+            data.len() <= MAX_PREFERENCES,
+            "too many extension preferences"
+        );
         atomic_write(&path, &data)
     }
 
@@ -317,7 +323,9 @@ pub fn changes_catalog(method: &str, params: &Value) -> bool {
             } else {
                 "forceRefetch"
             };
-            params[flag] == true && env::var("CODEX_EXTENSION_MANAGEMENT").as_deref() == Ok("1")
+            params[flag] == true
+                && (env::var("CODEX_EXTENSION_MANAGEMENT").as_deref() == Ok("1")
+                    || (method == "skills/list" && catalog().is_ok_and(|c| c.authored.enabled())))
         }
         _ => false,
     }
@@ -325,7 +333,11 @@ pub fn changes_catalog(method: &str, params: &Value) -> bool {
 
 pub(super) fn mutate(method: &str, params: &Value) -> Result<Value> {
     ensure!(params.is_object() || params.is_null(), "invalid parameters");
-    let mut c = writable()?;
+    let mut c = if method == "skills/list" && params["forceReload"] == true {
+        write_catalog()?
+    } else {
+        writable()?
+    };
     if !matches!(
         method,
         "plugin/reconcile" | "marketplace/upgrade" | "skills/list" | "plugin/list"

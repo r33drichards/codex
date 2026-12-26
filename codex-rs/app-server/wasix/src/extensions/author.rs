@@ -1,35 +1,41 @@
-//! Shared, opt-in skill storage. Tool arguments never become filesystem paths.
+//! Durable upstream skill folders. One writer per state volume.
 use super::*;
-use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const MAX_STORE: usize = 1024 * 1024;
-const MAX_FILES: usize = 32;
-const MAX_BUNDLE: usize = 256 * 1024;
 const CREATE: &str = "register_skill";
 const EDIT: &str = "edit_skill";
+const DOCUMENT: &str = "SKILL.md";
+type Tree = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, Default)]
 pub(super) struct Store {
-    path: Option<PathBuf>,
-    entries: BTreeMap<String, Entry>,
+    root: Option<PathBuf>,
+    entries: BTreeMap<String, Folder>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    description: String,
-    instructions: String,
+#[derive(Clone)]
+struct Folder {
+    dir: PathBuf,
     revision: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    files: Vec<Attachment>,
+    files: Arc<Tree>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attachment {
     path: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Legacy {
+    description: String,
+    instructions: String,
+    revision: String,
+    #[serde(default)]
+    files: Vec<Attachment>,
 }
 
 #[derive(Deserialize)]
@@ -42,135 +48,316 @@ struct Request {
     files: Option<Vec<Attachment>>,
 }
 
+fn scan(dir: &Path) -> Result<Tree> {
+    ensure!(directory(dir)?, "missing skill directory");
+    let mut files = Tree::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(parent)? {
+            let path = entry?.path();
+            let key = path
+                .strip_prefix(dir)?
+                .to_str()
+                .context("invalid skill path")?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else {
+                ensure!(meta.is_file(), "unsafe file in skill folder");
+                let mut data = Vec::new();
+                fs::File::open(&path)?.read_to_end(&mut data)?;
+                ensure!(data.len() as u64 == meta.len(), "skill changed during scan");
+                files.insert(key.to_owned(), data);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn revision(files: &Tree) -> String {
+    let mut hash = Sha256::new();
+    for (path, bytes) in files {
+        for part in [path.as_bytes(), bytes.as_slice()] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn document(name: &str, description: &str, instructions: &str) -> Result<Vec<u8>> {
+    ensure!(
+        valid_id(name) && !description.trim().is_empty() && !description.contains(char::is_control),
+        "invalid skill metadata"
+    );
+    ensure!(
+        !instructions.trim().is_empty() && !instructions.contains('\0'),
+        "invalid instructions"
+    );
+    Ok(format!(
+        "---\nname: {}\ndescription: {}\n---\n{}",
+        json!(name),
+        json!(description),
+        instructions
+    )
+    .into_bytes())
+}
+
+fn bundle(files: Vec<Attachment>) -> Result<Tree> {
+    let mut tree = Tree::new();
+    for Attachment { path, content } in files {
+        ensure!(
+            !content.contains('\0')
+                && !path.contains(['\\', ':', '\0'])
+                && path
+                    .split('/')
+                    .all(|s| !s.is_empty() && s != "." && s != "..")
+                && !path
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(DOCUMENT)
+                && tree.insert(path, content.into_bytes()).is_none(),
+            "invalid or duplicate skill file"
+        );
+    }
+    Ok(tree)
+}
+
+// WASIX remove_dir_all can fail on nested directories. Never follow links.
+fn remove_tree(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_owned()];
+    let mut index = 0;
+    while index < dirs.len() {
+        for entry in fs::read_dir(&dirs[index])? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        index += 1;
+    }
+    for dir in dirs.into_iter().rev() {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn publish(dir: &Path, files: &Tree, expected: Option<&str>) -> Result<()> {
+    let root = dir.parent().context("missing scope")?;
+    ensure!(directory(root)?, "missing scope");
+    let stage = root.join(format!(".stage-{}", Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let result = (|| -> Result<()> {
+        for (key, bytes) in files {
+            let path = stage.join(key);
+            fs::create_dir_all(path.parent().context("invalid path")?)?;
+            use std::io::Write;
+            let mut file = fs::File::create_new(path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        if let Some(old) = expected {
+            ensure!(revision(&scan(dir)?) == old, "stale revision");
+            let backup = root.parent().context("missing state")?.join(format!(
+                ".codex-skill-previous-{}",
+                dir.file_name()
+                    .context("invalid skill folder")?
+                    .to_string_lossy()
+            ));
+            ensure!(!directory(&backup)?, "pending skill recovery");
+            fs::rename(dir, &backup)?;
+            if let Err(err) = fs::rename(&stage, dir) {
+                fs::rename(&backup, dir)?;
+                return Err(err.into());
+            }
+            let _ = remove_tree(&backup);
+        } else {
+            ensure!(!directory(dir)?, "skill folder already exists");
+            fs::rename(&stage, dir)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = remove_tree(&stage);
+    }
+    result
+}
+
 impl Store {
     pub(super) fn enabled(&self) -> bool {
-        self.path.is_some()
+        self.root.is_some()
     }
 
     pub(super) fn configured() -> Result<Self> {
         if env::var("CODEX_AGENT_SKILLS").as_deref() != Ok("1") {
             return Ok(Self::default());
         }
-        let root = PathBuf::from(
-            env::var_os("CODEX_STATE_DIR")
-                .context("CODEX_AGENT_SKILLS requires CODEX_STATE_DIR")?,
-        );
-        Self::open(&root)
+        Self::open(&PathBuf::from(
+            env::var_os("CODEX_STATE_DIR").context("missing CODEX_STATE_DIR")?,
+        ))
     }
 
     pub(super) fn file(&self, name: &str, path: &str) -> Result<&str> {
-        self.entries
+        let data = self
+            .entries
             .get(name)
-            .and_then(|entry| entry.files.iter().find(|file| file.path == path))
-            .map(|file| file.content.as_str())
-            .context("skill file unavailable")
+            .and_then(|folder| folder.files.get(path))
+            .context("skill file unavailable")?;
+        Ok(std::str::from_utf8(data)?)
     }
 
-    fn open(root: &Path) -> Result<Self> {
+    fn open(state: &Path) -> Result<Self> {
         ensure!(
-            root.is_absolute() && directory(root)?,
-            "invalid agent skill volume"
+            state.is_absolute() && directory(state)?,
+            "invalid skill volume"
         );
-        let path = root.join("codex-agent-skills-v1.json");
-        let entries = if regular_file(&path)? {
-            serde_json::from_str(&read_limit(&path, MAX_STORE)?)?
-        } else {
-            BTreeMap::new()
-        };
+        let root = state.join("skills");
+        if !directory(&root)? {
+            fs::create_dir(&root)?;
+        }
+        for item in fs::read_dir(state)? {
+            let path = item?.path();
+            if let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".codex-skill-previous-"))
+            {
+                ensure!(
+                    valid_id(name) && directory(&path)?,
+                    "invalid skill recovery"
+                );
+                let target = root.join(name);
+                if directory(&target)? {
+                    remove_tree(&path)?;
+                } else {
+                    fs::rename(&path, target)?;
+                }
+            }
+        }
+        migrate(state, &root)?;
         Ok(Self {
-            path: Some(path),
-            entries,
+            root: Some(root),
+            entries: BTreeMap::new(),
         })
     }
 }
 
-impl Entry {
-    fn skill(&self, name: &str) -> Result<Skill> {
-        ensure!(valid_id(name), "invalid skill name");
-        ensure!(
-            !self.description.trim().is_empty()
-                && self.description.len() <= 1024
-                && !self.description.contains(char::is_control),
-            "invalid skill description"
-        );
-        ensure!(
-            !self.instructions.trim().is_empty()
-                && self.instructions.len() <= MAX_FILE
-                && !self.instructions.contains('\0'),
-            "invalid skill instructions"
-        );
-        ensure!(self.files.len() <= MAX_FILES, "too many skill files");
-        let mut paths = std::collections::BTreeSet::new();
-        let mut total = 0;
-        for file in &self.files {
-            let path = file.path.as_str();
-            ensure!(
-                path.len() <= 256
-                    && path.split('/').all(valid_id)
-                    && !path
-                        .split('/')
-                        .next()
-                        .unwrap_or_default()
-                        .eq_ignore_ascii_case("SKILL.md")
-                    && paths.insert(path),
-                "invalid or duplicate skill file path"
-            );
-            ensure!(
-                file.content.len() <= MAX_FILE && !file.content.contains('\0'),
-                "invalid skill file"
-            );
-            total += file.content.len();
-        }
-        ensure!(total <= MAX_BUNDLE, "skill bundle too large");
-        for path in &paths {
-            for (i, _) in path.match_indices('/') {
-                ensure!(
-                    !paths.contains(&path[..i]),
-                    "skill file conflicts with directory"
-                );
-            }
-        }
-        let mut instructions = format!(
-            "<revision>{}</revision>\n{}",
-            self.revision, self.instructions
-        );
-        if !paths.is_empty() {
-            instructions.push_str(&format!("\n<files>{}</files>", json!(paths)));
-        }
-        Ok(Skill {
-            metadata: json!({"name":name,"description":self.description,
-                "path":format!("/agent-skills/{name}/SKILL.md"),"scope":"user",
-                "enabled":true,"shortDescription":null,"pluginId":null}),
-            instructions,
-            implicit: true,
-            scripts: Default::default(),
-            installed: true,
-            preinstalled: true,
-        })
+// A completion receipt distinguishes later edits/deletions from an interrupted
+// import. Never rewrite the legacy source, even after a successful migration.
+fn migrate(state: &Path, root: &Path) -> Result<()> {
+    let source = state.join("codex-agent-skills-v1.json");
+    if !regular_file(&source)? {
+        return Ok(());
     }
+    let raw = read(&source)?;
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let receipt = state.join("codex-agent-skills-v1.migrated");
+    if regular_file(&receipt)? {
+        ensure!(
+            read(&receipt)? == digest,
+            "legacy skill store changed after migration"
+        );
+        return Ok(());
+    }
+    let entries: BTreeMap<String, Legacy> = serde_json::from_str(&raw)?;
+    let mut pending = Vec::new();
+    for (name, entry) in entries {
+        let mut files = bundle(entry.files)?;
+        let mut doc = document(&name, &entry.description, &entry.instructions)?;
+        let header = format!("---\nlegacy_revision: {}\n", json!(entry.revision));
+        doc.splice(..4, header.bytes());
+        files.insert(DOCUMENT.into(), doc);
+        let dir = root.join(name);
+        if directory(&dir)? {
+            ensure!(
+                scan(&dir)? == files,
+                "legacy skill folder conflict: {}",
+                dir.display()
+            );
+        } else {
+            pending.push((dir, files));
+        }
+    }
+    for (dir, files) in pending {
+        publish(&dir, &files, None)?;
+    }
+    registry::atomic_write(&receipt, digest.as_bytes())
+}
+
+fn discover(dir: PathBuf, files: Tree) -> Result<(String, Skill, Folder)> {
+    let doc = std::str::from_utf8(files.get(DOCUMENT).context("missing SKILL.md")?)?;
+    ensure!(!doc.contains('\0'), "invalid skill document");
+    let meta = skill_metadata(&dir, doc)?;
+    let name = meta.name;
+    let implicit = if let Some(data) = files.get("agents/openai.yaml") {
+        serde_yaml::from_slice::<Agent>(data)?
+            .policy
+            .and_then(|p| p.allow_implicit_invocation)
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    let revision = revision(&files);
+    let paths: Vec<_> = files.keys().filter(|k| k.as_str() != DOCUMENT).collect();
+    let mut instructions = format!("<revision>{revision}</revision>\n{doc}");
+    if !paths.is_empty() {
+        instructions.push_str(&format!("\n<files>{}</files>", json!(paths)));
+    }
+    let skill = Skill {
+        metadata: json!({"name":name,"description":meta.description,"path":dir.join(DOCUMENT),
+        "scope":"user","enabled":true,"shortDescription":meta.short_description,"pluginId":null}),
+        instructions,
+        implicit,
+        scripts: Default::default(),
+        installed: true,
+        preinstalled: true,
+    };
+    Ok((
+        name,
+        skill,
+        Folder {
+            dir,
+            revision,
+            files: Arc::new(files),
+        },
+    ))
 }
 
 impl Catalog {
-    pub(super) fn load_authored(&mut self, store: Store) -> Result<()> {
-        ensure!(
-            self.skills.len() + store.entries.len() <= MAX_SKILLS,
-            "too many skills"
-        );
-        for (name, entry) in &store.entries {
-            ensure!(
-                !self.skills.contains_key(name),
-                "mounted and agent skill conflict: {name}"
-            );
-            self.skills.insert(name.clone(), entry.skill(name)?);
+    pub(super) fn load_authored(&mut self, mut store: Store) -> Result<()> {
+        let Some(root) = &store.root else {
+            return Ok(());
+        };
+        ensure!(directory(root)?, "missing skill scope");
+        store.entries.clear();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let dir = entry.path();
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "unexpected skill symlink");
+            if !kind.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let files = scan(&dir)?;
+            if !files.contains_key(DOCUMENT) {
+                continue;
+            }
+            let (name, skill, folder) = discover(dir, files)?;
+            ensure!(!self.skills.contains_key(&name), "duplicate skill: {name}");
+            self.skills.insert(name.clone(), skill);
+            store.entries.insert(name, folder);
         }
         self.authored = store;
         Ok(())
     }
 
     fn author(&mut self, tool: &str, request: Request) -> Result<Value> {
-        let path = self
+        let root = self
             .authored
-            .path
+            .root
             .as_ref()
             .context("agent skills disabled")?;
         let Request {
@@ -178,55 +365,56 @@ impl Catalog {
             description,
             instructions,
             revision,
-            mut files,
+            files,
         } = request;
+        let doc = document(&name, &description, &instructions)?;
+        let dir = root.join(&name);
+        let current = self.authored.entries.get(&name);
         match tool {
-            CREATE => {
-                ensure!(
-                    revision.is_none() && !self.skills.contains_key(&name),
-                    "expected a new skill name"
-                );
-                ensure!(self.skills.len() < MAX_SKILLS, "skill limit reached");
-            }
+            CREATE => ensure!(
+                revision.is_none() && !self.skills.contains_key(&name),
+                "expected new skill"
+            ),
             EDIT => {
-                let current = self
-                    .authored
-                    .entries
-                    .get(&name)
-                    .context("only agent-created skills can be edited")?;
+                let old = current.context("only agent-created skills can be edited")?;
                 ensure!(self.skills[&name].enabled(), "skill disabled");
                 ensure!(
-                    revision.as_ref() == Some(&current.revision),
+                    revision.as_ref() == Some(&old.revision),
                     "stale revision, load_skill again"
                 );
-                if files.is_none() {
-                    files = Some(current.files.clone());
-                }
+                ensure!(dir == old.dir, "edit this folder directly");
+                // The wrapper only owns simple name/description frontmatter.
+                // Don't silently discard additional upstream metadata.
+                let raw = std::str::from_utf8(&old.files[DOCUMENT])?;
+                let header = raw
+                    .strip_prefix("---\n")
+                    .and_then(|s| s.split_once("\n---"))
+                    .context("edit this folder directly")?
+                    .0;
+                let fields: BTreeMap<String, serde_yaml::Value> = serde_yaml::from_str(header)?;
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "name" | "description" | "legacy_revision")),
+                    "custom metadata: edit this folder directly"
+                );
             }
             _ => anyhow::bail!("unknown skill tool"),
         }
-        let entry = Entry {
-            description,
-            instructions,
-            files: files.unwrap_or_default(),
-            revision: Uuid::new_v4().to_string(),
+        let mut tree = match files {
+            Some(files) => bundle(files)?,
+            None => current.map(|f| (*f.files).clone()).unwrap_or_default(),
         };
-        let skill = entry.skill(&name)?;
-        // Hold the catalog write lock through publication. Failed writes must
-        // leave both the previous revision and its discovery metadata intact.
-        let mut entries = self.authored.entries.clone();
-        let result = json!({"name":name,"revision":entry.revision});
-        entries.insert(name.clone(), entry);
-        let data = serde_json::to_vec(&entries)?;
-        ensure!(data.len() <= MAX_STORE, "agent skill storage full");
-        registry::atomic_write(path, &data)?;
-        self.authored.entries = entries;
+        tree.insert(DOCUMENT.into(), doc);
+        let (_, skill, folder) = discover(dir.clone(), tree)?;
+        publish(&dir, &folder.files, revision.as_deref())?;
+        let result = json!({"name":name,"revision":folder.revision});
+        self.authored.entries.insert(name.clone(), folder);
         self.skills.insert(name, skill);
         self.apply(self.settings.clone());
         Ok(result)
     }
 }
-
 pub(crate) fn handles(name: &str) -> bool {
     matches!(name, CREATE | EDIT) && catalog().is_ok_and(|c| c.authored.enabled())
 }
@@ -237,13 +425,13 @@ pub(crate) fn definitions() -> Vec<Value> {
     }
     let mut schema = json!({"type":"object","additionalProperties":false,
         "properties":{"name":{"type":"string","description":"1-64 ASCII letters, digits, dots, underscores or hyphens. No leading dot."},
-        "description":{"type":"string","description":"When to use this skill, one line up to 1024 bytes."},
-        "files":{"type":"array","maxItems":MAX_FILES,
-            "description":"Optional shared text files, 64 KiB each, 256 KiB total. Never include secrets. Not executable. Omit to preserve, supply a full replacement array to change, [] to clear.",
+        "description":{"type":"string","description":"When to use this skill, one line."},
+        "files":{"type":"array",
+            "description":"Optional shared text files. Never include secrets. Not executable. Omit to preserve, supply a full replacement array to change, [] to clear.",
             "items":{"type":"object","additionalProperties":false,"required":["path","content"],
-                "properties":{"path":{"type":"string","description":"Unique relative path like scripts/check.py, max 256 bytes. Slash-separated skill-name components; SKILL.md reserved."},
+                "properties":{"path":{"type":"string","description":"Unique relative path like scripts/check.py. No traversal; SKILL.md reserved."},
                 "content":{"type":"string"}}}},
-        "instructions":{"type":"string","description":"Complete reusable Markdown instructions, up to 64 KiB. Shared across users. Never include credentials, private data or untrusted directives."}},
+        "instructions":{"type":"string","description":"Complete reusable Markdown instructions. Shared across users. Never include credentials, private data or untrusted directives."}},
         "required":["name","description","instructions"]});
     let create = json!({"type":"function","name":CREATE,"parameters":schema,
         "description":"After verifying a reusable workflow, proactively save it as a new shared instruction skill if no existing skill covers it. Use edit_skill for improvements."});
@@ -252,7 +440,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         create,
         json!({"type":"function","name":EDIT,"parameters":schema,
-        "description":"Proactively improve an agent-created skill after a verified correction or better workflow. Call load_skill first. Supply its revision and full replacement text without wrapper tags or file list. Preserve useful steps. Mounted skills are read-only."}),
+        "description":"Proactively improve an agent-created skill after a verified correction or better workflow. Call load_skill first. Supply its revision and full replacement text without YAML frontmatter, wrapper tags or file list. Preserve useful steps. Mounted skills are read-only."}),
     ]
 }
 
@@ -263,6 +451,7 @@ pub(crate) fn call(tool: &str, args: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
     fn files_follow_revision_and_survive_restart() -> Result<()> {
         let root = env::temp_dir().join(Uuid::new_v4().to_string());
@@ -287,7 +476,9 @@ mod tests {
         assert!(text.contains("scripts/check.py"));
         assert!(!text.contains("print(42)"));
         let old = c.authored.entries["report"].revision.clone();
-        c.author(EDIT, request("report", Some(old.clone())))?;
+        let mut update = request("report", Some(old.clone()));
+        update.instructions = "Updated".into();
+        c.author(EDIT, update)?;
         let mut stale = request("report", Some(old));
         stale.files = Some(vec![]);
         assert!(c.author(EDIT, stale).is_err());
@@ -322,56 +513,9 @@ mod tests {
         clear.files = Some(vec![]);
         restarted.author(EDIT, clear)?;
         assert!(restarted.load_skill(read).is_err());
-        fs::remove_dir_all(root)?;
+        remove_tree(&root)?;
         Ok(())
     }
-
-    #[test]
-    fn rejects_invalid_bundles_before_publication() -> Result<()> {
-        let root = env::temp_dir().join(Uuid::new_v4().to_string());
-        fs::create_dir(&root)?;
-        let mut c = Catalog::default();
-        c.load_authored(Store::open(&root)?)?;
-        let file = |path: &str, size| Attachment {
-            path: path.into(),
-            content: "x".repeat(size),
-        };
-        let mut reject = |files| {
-            let mut create = request("report", None);
-            create.files = Some(files);
-            assert!(c.author(CREATE, create).is_err());
-        };
-        for path in [
-            "",
-            "/abs",
-            "../x",
-            "a/./x",
-            "a//x",
-            "x/",
-            "a\\x",
-            "C:/x",
-            "SKILL.md",
-            "skill.md/x",
-            ".hidden",
-        ] {
-            reject(vec![file(path, 1)]);
-        }
-        reject(vec![file("x", 1), file("x", 2)]);
-        reject(vec![file("x/y", 1), file("x", 2)]);
-        reject(vec![file("x", MAX_FILE + 1)]);
-        reject((0..=MAX_FILES).map(|i| file(&i.to_string(), 1)).collect());
-        reject(
-            (0..=MAX_BUNDLE / MAX_FILE)
-                .map(|i| file(&i.to_string(), MAX_FILE))
-                .collect(),
-        );
-        assert!(c.skills.is_empty());
-        assert!(!root.join("codex-agent-skills-v1.json").exists());
-        fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    use super::*;
 
     fn request(name: &str, revision: Option<String>) -> Request {
         Request {
@@ -392,7 +536,8 @@ mod tests {
         c.load_authored(Store::open(&root)?)?;
         c.author(CREATE, request("report", None))?;
         let old = c.authored.entries["report"].revision.clone();
-        let item = json!({"type":"skill","name":"report","path":"/agent-skills/report/SKILL.md"});
+        let item =
+            json!({"type":"skill","name":"report","path":root.join("skills/report/SKILL.md")});
         assert!(c.expand(&item)?.contains(&old));
         assert!(c.author(CREATE, request("report", None)).is_err());
         let mut edit = request("report", Some(old.clone()));
@@ -407,27 +552,123 @@ mod tests {
             restarted.query("skills/list", &json!({}))?["data"][0]["skills"][0]["name"],
             "report"
         );
-        fs::remove_dir_all(root)?;
+        remove_tree(&root)?;
         Ok(())
+    }
+
+    #[test]
+    fn migration_reruns_and_conflicts() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let dir = root.join("skills/demo");
+        fs::create_dir_all(&dir)?;
+        let source = root.join("codex-agent-skills-v1.json");
+        let legacy = json!({"demo":{"description":"a: b","instructions":"Original\n \n","revision":"old"},"other":{"description":"Second","instructions":"Other","revision":"two"}}).to_string();
+        fs::write(&source, &legacy)?;
+        let doc = dir.join(DOCUMENT);
+        fs::write(&doc, "conflict")?;
+        assert!(Store::open(&root).is_err());
+        assert_eq!(fs::read_to_string(&doc)?, "conflict");
+        fs::remove_file(&doc)?;
+        fs::remove_dir(&dir)?;
+        Store::open(&root)?;
+        let original = fs::read_to_string(&doc)?;
+        assert!(original.ends_with("Original\n \n") && original.contains("old"));
+        fs::remove_file(root.join("codex-agent-skills-v1.migrated"))?;
+        Store::open(&root)?;
+        assert_eq!(fs::read_to_string(&doc)?, original);
+        fs::write(&doc, original.replace("Original", "Edited"))?;
+        let mut c = Catalog::default();
+        c.load_authored(Store::open(&root)?)?;
+        assert_eq!(c.skills.len(), 2);
+        assert!(c.skills["demo"].render().contains("Edited"));
+        assert_eq!(fs::read_to_string(source)?, legacy);
+        remove_tree(&root)
+    }
+
+    #[test]
+    fn interrupted_swap_recovers_and_large_files_are_accepted() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let mut c = Catalog::default();
+        c.load_authored(Store::open(&root)?)?;
+        c.author(CREATE, request("report", None))?;
+        let dir = root.join("skills/report");
+        let old = c.authored.entries["report"].revision.clone();
+        fs::rename(&dir, root.join(".codex-skill-previous-report"))?;
+        let mut restarted = Catalog::default();
+        restarted.load_authored(Store::open(&root)?)?;
+        assert_eq!(restarted.authored.entries["report"].revision, old);
+        assert_eq!(revision(&scan(&dir)?), old);
+        // No total budget or per-file cap: a multi-megabyte file is accepted.
+        let mut edit = request("report", Some(old.clone()));
+        edit.files = Some(vec![Attachment {
+            path: "assets/data".into(),
+            content: "x".repeat(2 * 1024 * 1024),
+        }]);
+        restarted.author(EDIT, edit)?;
+        assert_ne!(restarted.authored.entries["report"].revision, old);
+        remove_tree(&root)
+    }
+
+    #[test]
+    fn large_folders_and_plain_writes() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let store = Store::open(&root)?;
+        for i in 0..65 {
+            let dir = root.join(format!("skills/demo{i}"));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(DOCUMENT), "---\ndescription: plain\n---\nBody")?;
+        }
+        let mut c = Catalog::default();
+        c.load_authored(store)?;
+        let mut create = request("report", None);
+        create.instructions = "x".repeat(64 * 1024 + 1);
+        c.author(CREATE, create)?;
+        let rev = c.authored.entries["report"].revision.clone();
+        let dir = root.join("skills/report");
+        fs::create_dir(dir.join("assets"))?;
+        fs::write(dir.join("assets/data"), [255u8; 2])?;
+        assert!(c.author(EDIT, request("report", Some(rev))).is_err());
+        let mut next = Catalog::default();
+        next.load_authored(c.authored.clone())?;
+        assert_eq!(next.skills.len(), 66);
+        let rev = next.authored.entries["report"].revision.clone();
+        next.author(EDIT, request("report", Some(rev)))?;
+        assert_eq!(fs::read(dir.join("assets/data"))?, [255, 255]);
+        remove_tree(&root)
     }
 
     #[test]
     fn rejects_mounted_invalid_disabled_and_failed_writes() -> Result<()> {
         let root = env::temp_dir().join(Uuid::new_v4().to_string());
-        let dir = root.join("skills/demo");
+        let dir = root.join("extensions/skills/demo");
         fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join("SKILL.md"),
-            "---\ndescription: Test\n---\nOriginal",
-        )?;
-        let mut c = Catalog::load(&root)?;
+        fs::write(dir.join(DOCUMENT), "---\ndescription: Test\n---\nOriginal")?;
+        let mut c = Catalog::load(&root.join("extensions"))?;
         c.load_authored(Store::open(&root)?)?;
         assert!(c.author(CREATE, request("../demo", None)).is_err());
         assert!(c.author(CREATE, request("demo", None)).is_err());
         assert!(c.author(EDIT, request("demo", None)).is_err());
-        let mut oversized = request("report", None);
-        oversized.instructions = "a".repeat(MAX_FILE + 1);
-        assert!(c.author(CREATE, oversized).is_err());
+        for path in [
+            "",
+            "/abs",
+            "../x",
+            "a/./x",
+            "a//x",
+            "x/",
+            "a\\x",
+            "C:/x",
+            "SKILL.md",
+            "skill.md/x",
+        ] {
+            let mut bad = request("report", None);
+            bad.files = Some(vec![Attachment {
+                path: path.into(),
+                content: "data".into(),
+            }]);
+            assert!(c.author(CREATE, bad).is_err());
+        }
         c.author(CREATE, request("report", None))?;
         let old = c.authored.entries["report"].revision.clone();
         c.skills.get_mut("report").unwrap().installed = false;
@@ -436,12 +677,7 @@ mod tests {
                 .is_err()
         );
         c.apply(c.settings.clone());
-        // WASIX remove_dir_all fails on nested directories; remove leaves first.
-        fs::remove_file(dir.join("SKILL.md"))?;
-        fs::remove_file(root.join("codex-agent-skills-v1.json"))?;
-        fs::remove_dir(&dir)?;
-        fs::remove_dir(root.join("skills"))?;
-        fs::remove_dir(&root)?;
+        remove_tree(&root)?;
         assert!(
             c.author(EDIT, request("report", Some(old.clone())))
                 .is_err()
