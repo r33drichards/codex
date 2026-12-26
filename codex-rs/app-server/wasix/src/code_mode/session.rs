@@ -14,7 +14,7 @@ use codex_code_mode_protocol::{
     ExecuteRequest, FunctionCallOutputContentItem, RuntimeResponse, StartedCell, TerminateRequest,
     WaitOutcome, WaitRequest,
 };
-use mcp_js_runtime::{Config, Event, ExecutionRequest, ExecutionStatus, Observation, Runtime};
+use mcp_js_runtime::{Event, ExecutionRequest, ExecutionStatus, Observation, Runtime};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -92,15 +92,7 @@ impl CodeModeSessionProvider for Provider {
             if self.pipes.is_some() {
                 init_script.push_str(crate::pipe::SCRIPT);
             }
-            let config = Config {
-                policy: Some(format!(
-                    r#"{}
-allow if {{ input.capability == "cancel_execution" }}"#,
-                    quickjs::POLICY
-                )),
-                init_script: Some(init_script),
-                ..Config::default()
-            };
+            let config = quickjs::runtime_config(Some(init_script), true);
             // QuickJS starts and initializes a dedicated thread synchronously.
             let runtime = tokio::task::spawn_blocking(move || Runtime::quickjs(config))
                 .await

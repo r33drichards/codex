@@ -74,8 +74,5 @@ debug = 0
 strip = true
 opt-level = "s"
 
-# Until mcp-js PR #517 (remove embedded execution timeout ceiling) is
-# published, build the runtime from that branch so QuickJS has no
-# execution deadline, matching stock Code Mode.
 [patch.crates-io]
-mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", branch = "fix/remove-execution-timeout-ceiling" }
+mcp-js-runtime = { git = "https://github.com/r33drichards/mcp-js", rev = "d46adebf6dcc7ce00ffa25fc5f810f1964bbc014" }

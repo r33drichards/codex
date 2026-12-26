@@ -570,6 +570,72 @@ def check_cross_turn_media(server, client, tid):
     assert direct["output"][-1] == {"type": "input_image", "image_url": PNG, "detail": "high"}
 
 
+def check_fetch():
+    from urllib.parse import parse_qs
+
+    class FetchModel(CodeModel):
+        def do_POST(self):
+            if self.path != "/token":
+                return super().do_POST()
+            form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            assert form == {
+                "grant_type": ["client_credentials"], "client_id": ["fixture"],
+                "client_secret": ["private+client"], "scope": ["items.read"],
+            }
+            assert "X-Api-Key" not in self.headers
+            data = b'{"access_token":"fixture-bearer","token_type":"Bearer"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.server.fetched.append(
+                (self.path, self.headers.get("X-Api-Key"), self.headers.get("Authorization"))
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    with test.fixture() as server:
+        server.RequestHandlerClass = FetchModel
+        server.fetched = []
+        origin = f"http://127.0.0.1:{server.server_port}"
+        header = {
+            "type": "static", "name": "X-Api-Key",
+            "valueEnv": "CODEX_FETCH_SECRET_EXAMPLE",
+        }
+        oauth = {
+            "type": "oauth", "tokenUrl": origin + "/token", "clientId": "fixture",
+            "clientSecretEnv": "CODEX_FETCH_SECRET_CLIENT", "scope": "items.read",
+        }
+        grants = [{"origin": origin, "methods": ["GET"], "headers": [header, oauth]}]
+        env = {
+            "CODEX_QUICKJS_FETCH": json.dumps(grants),
+            "CODEX_FETCH_SECRET_EXAMPLE": "fixture-private-key",
+            "CODEX_FETCH_SECRET_CLIENT": "private+client",
+        }
+        with test.host(server, extra_env=env) as url, session(url) as client:
+            tid = start(client, expect_ephemeral=True)
+            code = f"""
+                const url = "{origin}/items";
+                let blocked = false;
+                try {{ await fetch(url, {{method: "POST"}}); }} catch {{ blocked = true; }}
+                const response = await fetch(url, {{headers: {{"X-Api-Key": "placeholder"}}}});
+                const result = blocked && await response.text();
+            """
+            _, (script, cell) = turn(
+                server, client, tid, "fetch",
+                {"code": code + "console.log(result)"}, code + "text(result)",
+            )
+            assert script["output"] == "ok", script
+            assert cell == (COMPLETE, "ok"), cell
+            assert server.fetched == [("/items", "fixture-private-key", "Bearer fixture-bearer")] * 2
+            for secret in ("fixture-private-key", "private+client", "fixture-bearer"):
+                assert secret not in json.dumps(server.samples)
+
+
 def check_cell_timeout():
     import time
 
@@ -683,6 +749,7 @@ def check(server, volume):
 if __name__ == "__main__":
     with TemporaryDirectory() as volume, test.fixture() as server:
         check(server, volume)
+    check_fetch()
     check_cell_timeout()
     check_legacy_provider()
     check_late_notification()

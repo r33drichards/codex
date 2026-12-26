@@ -2099,7 +2099,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "mcp-js-runtime"
 version = "0.25.0"
-source = "git+https://github.com/r33drichards/mcp-js?branch=fix%2Fremove-execution-timeout-ceiling#a3e1d5ceb28a018e89c8ce2bc2cc6c6af9b85ddd"
+source = "git+https://github.com/r33drichards/mcp-js?rev=d46adebf6dcc7ce00ffa25fc5f810f1964bbc014#d46adebf6dcc7ce00ffa25fc5f810f1964bbc014"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -102,6 +102,7 @@ and choose one authentication method.
 | CODEX_QUICKJS | [Embedded JavaScript](QUICKJS.md) in parent turns. Defaults to `1`. Set `0` to disable `run_js`, `exec`, `wait` and skill scripts |
 | CODEX_CODE_MODE | Defaults to `1`. Set `0` to disable `exec` and `wait` if the provider lacks custom tool support |
 | CODEX_CODE_MODE_TIMEOUT_SECS | [Code Mode](QUICKJS.md) execution deadline per cell, 1–300 seconds. Leave unset for no deadline |
+| CODEX_QUICKJS_FETCH | Optional JSON list of [allowed origins, methods and secret references](QUICKJS.md#authenticated-fetch). Unset disables fetch |
 | CODEX_QUICKJS_PIPE | Defaults to `0`. Set `1` to give QuickJS guest code a dumb text-frame pipe to this app server (`codex.open()`), as trusted as an authenticated client. See [QUICKJS.md](QUICKJS.md#self-pipe) |
 | CODEX_CHATGPT_LOGIN | Set to `1` to enable ChatGPT login. Requires `OPENAI_MODEL` at startup. Defaults to `0` |
 | CODEX_CHATGPT_SAVED_ACCOUNTS | Set to `1` for [two saved device logins](CHATGPT.md#saved-account-switching) on a private app with an encrypted vault |
