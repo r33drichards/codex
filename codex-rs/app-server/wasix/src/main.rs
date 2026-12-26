@@ -193,6 +193,35 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
+/// Serialize with a pre-sized buffer. `Value::to_string` grows by
+/// doubling, so a ~36 MB thread/resume response transiently requests
+/// a 72 MB allocation — the exact size that OOM-aborted the instance
+/// on 2026-12-26. Estimating from string payload lengths (plus
+/// structural overhead) keeps peak at one exact-sized buffer.
+fn json_string(v: &V) -> String {
+    fn estimate(v: &V) -> usize {
+        match v {
+            V::Null | V::Bool(_) | V::Number(_) => 24,
+            // Escaping can expand control characters up to 6x; the
+            // slack below covers ordinary text, and growth from an
+            // underestimate is still far below doubling from empty.
+            V::String(text) => text.len() + 2,
+            V::Array(items) => items.iter().map(estimate).sum::<usize>() + items.len() + 2,
+            V::Object(map) => {
+                map.iter()
+                    .map(|(key, value)| key.len() + 4 + estimate(value))
+                    .sum::<usize>()
+                    + map.len()
+                    + 2
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(estimate(v));
+    // Writing JSON to a Vec cannot fail for a Value.
+    let _ = serde_json::to_writer(&mut bytes, v);
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
 async fn send(ws: &mut Conn, v: V) -> Result<()> {
     if let Conn::Thread {
         thread_id,
@@ -205,7 +234,7 @@ async fn send(ws: &mut Conn, v: V) -> Result<()> {
             .await
             .map_err(|_| anyhow::anyhow!("connection closed"));
     }
-    ws.send_text(v.to_string()).await
+    ws.send_text(json_string(&v)).await
 }
 fn error(id: &V, code: i32, message: &str) -> V {
     json!({"id":id,"error":{"code":code,"message":message}})
