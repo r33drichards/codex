@@ -941,6 +941,17 @@ impl Receiver {
                     }
                 }
                 if result.as_ref().err().is_some_and(retry_contention) {
+                    // A checkpointed turn that failed and will resume is
+                    // not contention: log why, or the next dead letter
+                    // is undiagnosable (2026-12-25, issue #134).
+                    if let Err(error) = &result
+                        && error.is::<crate::recovery::ResumePending>()
+                    {
+                        println!(
+                            "webhook resume-pending source={} receipt={hash} error={error:#}",
+                            receiver.source
+                        );
+                    }
                     // Contention is not an execution failure. Keep the durable
                     // delivery claimed while waiting, without burning retries.
                     // The admission pre-check in run() keeps these retries
