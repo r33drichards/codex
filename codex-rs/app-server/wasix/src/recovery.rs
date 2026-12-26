@@ -1123,10 +1123,14 @@ fn clear_orphaned_admission(store: &Store, id: ThreadId) -> Result<bool> {
     Ok(false)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("pending recovery")]
+pub(crate) struct PendingRecovery;
+
 pub(crate) fn available(thread: &Thread) -> Result<()> {
     if let Some(store) = thread.store() {
         let journal = Journal::open(store, thread.core.id)?;
-        ensure!(journal.active().is_none(), "pending recovery");
+        ensure!(journal.active().is_none(), PendingRecovery);
     }
     Ok(())
 }

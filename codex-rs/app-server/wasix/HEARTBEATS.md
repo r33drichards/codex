@@ -61,7 +61,10 @@ its ID. The example runs at 09:00 UTC on weekdays.
 These methods extend the WASIX protocol. Each returns `result.heartbeat`
 with the saved fields and `lastRun`, or null if no schedule exists. The
 last run records `dueAt`, `claimedAt`, `turnId` and `status` (`running`,
-`completed` or `failed`). Times are Unix seconds in UTC.
+`completed`, `deferred` or `failed`). A thread with pending recovery records
+`deferred` with `reason: "pending-recovery"` and waits for the next occurrence
+without failing the tick. Failures can include a `reason` of `invoke-error`,
+`timeout` or `expired-claim`; older records may omit it. Times are Unix seconds in UTC.
 
 - `heartbeat/set` replaces the definition. Set `enabled` to false to pause
   it. Include the previous `startAt` to preserve the interval anchor on edit.
