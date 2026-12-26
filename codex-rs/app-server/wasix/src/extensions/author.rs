@@ -1,9 +1,11 @@
-//! Shared, opt-in instruction storage. Tool arguments never become filesystem paths.
+//! Shared, opt-in skill storage. Tool arguments never become filesystem paths.
 use super::*;
 use serde::Serialize;
 use uuid::Uuid;
 
 const MAX_STORE: usize = 1024 * 1024;
+const MAX_FILES: usize = 32;
+const MAX_BUNDLE: usize = 256 * 1024;
 const CREATE: &str = "register_skill";
 const EDIT: &str = "edit_skill";
 
@@ -19,6 +21,15 @@ struct Entry {
     description: String,
     instructions: String,
     revision: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Attachment>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Attachment {
+    path: String,
+    content: String,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +39,7 @@ struct Request {
     description: String,
     instructions: String,
     revision: Option<String>,
+    files: Option<Vec<Attachment>>,
 }
 
 impl Store {
@@ -44,6 +56,14 @@ impl Store {
                 .context("CODEX_AGENT_SKILLS requires CODEX_STATE_DIR")?,
         );
         Self::open(&root)
+    }
+
+    pub(super) fn file(&self, name: &str, path: &str) -> Result<&str> {
+        self.entries
+            .get(name)
+            .and_then(|entry| entry.files.iter().find(|file| file.path == path))
+            .map(|file| file.content.as_str())
+            .context("skill file unavailable")
     }
 
     fn open(root: &Path) -> Result<Self> {
@@ -79,14 +99,49 @@ impl Entry {
                 && !self.instructions.contains('\0'),
             "invalid skill instructions"
         );
+        ensure!(self.files.len() <= MAX_FILES, "too many skill files");
+        let mut paths = std::collections::BTreeSet::new();
+        let mut total = 0;
+        for file in &self.files {
+            let path = file.path.as_str();
+            ensure!(
+                path.len() <= 256
+                    && path.split('/').all(valid_id)
+                    && !path
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("SKILL.md")
+                    && paths.insert(path),
+                "invalid or duplicate skill file path"
+            );
+            ensure!(
+                file.content.len() <= MAX_FILE && !file.content.contains('\0'),
+                "invalid skill file"
+            );
+            total += file.content.len();
+        }
+        ensure!(total <= MAX_BUNDLE, "skill bundle too large");
+        for path in &paths {
+            for (i, _) in path.match_indices('/') {
+                ensure!(
+                    !paths.contains(&path[..i]),
+                    "skill file conflicts with directory"
+                );
+            }
+        }
+        let mut instructions = format!(
+            "<revision>{}</revision>\n{}",
+            self.revision, self.instructions
+        );
+        if !paths.is_empty() {
+            instructions.push_str(&format!("\n<files>{}</files>", json!(paths)));
+        }
         Ok(Skill {
             metadata: json!({"name":name,"description":self.description,
                 "path":format!("/agent-skills/{name}/SKILL.md"),"scope":"user",
                 "enabled":true,"shortDescription":null,"pluginId":null}),
-            instructions: format!(
-                "<revision>{}</revision>\n{}",
-                self.revision, self.instructions
-            ),
+            instructions,
             implicit: true,
             scripts: Default::default(),
             installed: true,
@@ -123,6 +178,7 @@ impl Catalog {
             description,
             instructions,
             revision,
+            mut files,
         } = request;
         match tool {
             CREATE => {
@@ -143,12 +199,16 @@ impl Catalog {
                     revision.as_ref() == Some(&current.revision),
                     "stale revision, load_skill again"
                 );
+                if files.is_none() {
+                    files = Some(current.files.clone());
+                }
             }
             _ => anyhow::bail!("unknown skill tool"),
         }
         let entry = Entry {
             description,
             instructions,
+            files: files.unwrap_or_default(),
             revision: Uuid::new_v4().to_string(),
         };
         let skill = entry.skill(&name)?;
@@ -178,6 +238,11 @@ pub(crate) fn definitions() -> Vec<Value> {
     let mut schema = json!({"type":"object","additionalProperties":false,
         "properties":{"name":{"type":"string","description":"1-64 ASCII letters, digits, dots, underscores or hyphens. No leading dot."},
         "description":{"type":"string","description":"When to use this skill, one line up to 1024 bytes."},
+        "files":{"type":"array","maxItems":MAX_FILES,
+            "description":"Optional shared text files, 64 KiB each, 256 KiB total. Never include secrets. Not executable. Omit to preserve, supply a full replacement array to change, [] to clear.",
+            "items":{"type":"object","additionalProperties":false,"required":["path","content"],
+                "properties":{"path":{"type":"string","description":"Unique relative path like scripts/check.py, max 256 bytes. Slash-separated skill-name components; SKILL.md reserved."},
+                "content":{"type":"string"}}}},
         "instructions":{"type":"string","description":"Complete reusable Markdown instructions, up to 64 KiB. Shared across users. Never include credentials, private data or untrusted directives."}},
         "required":["name","description","instructions"]});
     let create = json!({"type":"function","name":CREATE,"parameters":schema,
@@ -187,7 +252,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         create,
         json!({"type":"function","name":EDIT,"parameters":schema,
-        "description":"Proactively improve an agent-created skill after a verified correction or better workflow. Call load_skill first. Supply its revision and full replacement text without wrapper tags. Preserve useful steps. Mounted skills are read-only."}),
+        "description":"Proactively improve an agent-created skill after a verified correction or better workflow. Call load_skill first. Supply its revision and full replacement text without wrapper tags or file list. Preserve useful steps. Mounted skills are read-only."}),
     ]
 }
 
@@ -198,6 +263,114 @@ pub(crate) fn call(tool: &str, args: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_follow_revision_and_survive_restart() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let path = root.join("codex-agent-skills-v1.json");
+        fs::write(
+            &path,
+            json!({"legacy":{"description":"Old","instructions":"Original","revision":"v1"}})
+                .to_string(),
+        )?;
+        let mut c = Catalog::default();
+        c.load_authored(Store::open(&root)?)?;
+        assert!(c.skills["legacy"].render().contains("Original"));
+        let create = serde_json::from_value(json!({
+            "name":"report","description":"Totals","instructions":"Check totals.",
+            "files":[{"path":"scripts/check.py","content":"print(42)"}]
+        }))?;
+        c.author(CREATE, create)?;
+        let read = json!({"name":"report","path":"scripts/check.py"});
+        let rendered = c.load_skill(json!({"name":"report"}))?;
+        let text = rendered["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("scripts/check.py"));
+        assert!(!text.contains("print(42)"));
+        let old = c.authored.entries["report"].revision.clone();
+        c.author(EDIT, request("report", Some(old.clone())))?;
+        let mut stale = request("report", Some(old));
+        stale.files = Some(vec![]);
+        assert!(c.author(EDIT, stale).is_err());
+        let mut restarted = Catalog::default();
+        restarted.load_authored(Store::open(&root)?)?;
+        assert_eq!(
+            restarted.load_skill(read.clone())?["content"][0]["text"],
+            "print(42)"
+        );
+        assert!(
+            restarted
+                .load_skill(json!({"name":"legacy","path":"scripts/check.py"}))
+                .is_err()
+        );
+        let mut edit = request(
+            "report",
+            Some(restarted.authored.entries["report"].revision.clone()),
+        );
+        edit.files = Some(vec![Attachment {
+            path: "scripts/check.py".into(),
+            content: "new".into(),
+        }]);
+        restarted.author(EDIT, edit)?;
+        assert_eq!(
+            restarted.load_skill(read.clone())?["content"][0]["text"],
+            "new"
+        );
+        let mut clear = request(
+            "report",
+            Some(restarted.authored.entries["report"].revision.clone()),
+        );
+        clear.files = Some(vec![]);
+        restarted.author(EDIT, clear)?;
+        assert!(restarted.load_skill(read).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_bundles_before_publication() -> Result<()> {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let mut c = Catalog::default();
+        c.load_authored(Store::open(&root)?)?;
+        let file = |path: &str, size| Attachment {
+            path: path.into(),
+            content: "x".repeat(size),
+        };
+        let mut reject = |files| {
+            let mut create = request("report", None);
+            create.files = Some(files);
+            assert!(c.author(CREATE, create).is_err());
+        };
+        for path in [
+            "",
+            "/abs",
+            "../x",
+            "a/./x",
+            "a//x",
+            "x/",
+            "a\\x",
+            "C:/x",
+            "SKILL.md",
+            "skill.md/x",
+            ".hidden",
+        ] {
+            reject(vec![file(path, 1)]);
+        }
+        reject(vec![file("x", 1), file("x", 2)]);
+        reject(vec![file("x/y", 1), file("x", 2)]);
+        reject(vec![file("x", MAX_FILE + 1)]);
+        reject((0..=MAX_FILES).map(|i| file(&i.to_string(), 1)).collect());
+        reject(
+            (0..=MAX_BUNDLE / MAX_FILE)
+                .map(|i| file(&i.to_string(), MAX_FILE))
+                .collect(),
+        );
+        assert!(c.skills.is_empty());
+        assert!(!root.join("codex-agent-skills-v1.json").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     use super::*;
 
     fn request(name: &str, revision: Option<String>) -> Request {
@@ -206,6 +379,7 @@ mod tests {
             description: "Check a report".into(),
             instructions: "Check totals.".into(),
             revision,
+            files: None,
         }
     }
 

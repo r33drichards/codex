@@ -79,6 +79,22 @@ turns. Use one writer per volume. Keep secrets and private data out of skills.
   background training or review job. Mounted skills, plugins and scripts
   remain read-only. Disabled or uninstalled skills cannot be edited.
 
+Both authoring tools accept an optional `files` array, for example
+`[{"path":"scripts/check.py","content":"print(42)"}]`. Omit it on edit
+to preserve existing files, supply the entire array to replace them, or
+send `[]` to clear them. Files and instructions share one revision.
+Name-only `load_skill` lists bundled paths in a separate `<files>` block;
+do not copy this block into edited instructions. Call `load_skill` with
+`{"name":"totals","path":"scripts/check.py"}` to read the exact text.
+These are virtual UTF-8 files, not filesystem paths or executable entries
+for `run_skill_script`. They are shared just like instructions.
+
+Each skill can have 32 files, up to 64 KiB each and 256 KiB combined,
+without NUL characters. Paths are unique, relative, at most 256 bytes,
+with slash-separated components of 1–64 ASCII letters, digits, dots,
+underscores or hyphens and no leading dot. Root `SKILL.md` is reserved.
+A file cannot also be a directory.
+
 Successful writes appear in `skills/list` immediately. Refresh the list after
 a turn. Model tool descriptions refresh on the next turn. The path
 `/agent-skills/<name>/SKILL.md` is a virtual selector for explicit skill input.

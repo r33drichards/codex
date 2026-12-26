@@ -646,23 +646,37 @@ pub fn definition() -> Option<Value> {
         return None;
     }
     Some(json!({"type":"function","name":TOOL,
-        "description":format!("Read an installed skill's instructions when relevant. Available skills by name and description: {}",json!(available)),
-        "parameters":{"type":"object","properties":{"name":{"type":"string","enum":available.keys().collect::<Vec<_>>() }},
+        "description":format!("Read an installed skill's instructions and file list, or supply path to read one listed agent skill file as text. Available skills by name and description: {}",json!(available)),
+        "parameters":{"type":"object","properties":{"name":{"type":"string","enum":available.keys().collect::<Vec<_>>() }, "path":{"type":"string"}},
             "required":["name"],"additionalProperties":false}}))
 }
 
 pub fn call(args: Value) -> Result<Value> {
-    ensure!(
-        args.as_object().is_some_and(|a| a.len() == 1),
-        "expected only a skill name"
-    );
-    let catalog = catalog()?;
-    let skill = args["name"]
-        .as_str()
-        .and_then(|n| catalog.skills.get(n))
-        .filter(|s| s.enabled() && s.implicit)
-        .context("skill unavailable")?;
-    Ok(json!({"content":[{"type":"text","text":skill.render()}]}))
+    catalog()?.load_skill(args)
+}
+
+impl Catalog {
+    fn load_skill(&self, args: Value) -> Result<Value> {
+        ensure!(
+            args.as_object()
+                .is_some_and(|a| a.keys().all(|k| k == "name" || k == "path")),
+            "unexpected skill argument"
+        );
+        let name = args["name"].as_str().context("missing skill name")?;
+        let skill = self
+            .skills
+            .get(name)
+            .filter(|s| s.enabled() && s.implicit)
+            .context("skill unavailable")?;
+        let text = match args.get("path") {
+            None => skill.render(),
+            Some(path) => self
+                .authored
+                .file(name, path.as_str().context("invalid skill file path")?)?
+                .to_owned(),
+        };
+        Ok(json!({"content":[{"type":"text","text":text}]}))
+    }
 }
 
 #[cfg(test)]
