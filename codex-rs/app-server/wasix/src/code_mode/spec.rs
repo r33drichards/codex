@@ -46,7 +46,10 @@ pub(super) fn definitions() -> [Value; 2] {
         }
         None => "There is no execution time limit.".to_string(),
     };
-    let exec_description = format!("{EXEC_DESCRIPTION} {limit}{pipe}");
+    let exec_description = format!(
+        "{EXEC_DESCRIPTION} {limit}{}{pipe}",
+        crate::quickjs::fetch::description()
+    );
     let wait_description = format!(
         "Waits on a yielded `{PUBLIC_TOOL_NAME}` cell and returns new output or completion.\n{}",
         build_wait_tool_description().trim()

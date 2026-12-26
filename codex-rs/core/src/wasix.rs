@@ -303,6 +303,11 @@ pub trait RemoteTools: Send {
         self.before_tools()
     }
 
+    /// A persistent batch must retain its pending call until an operator resolves it.
+    fn requires_mcp_resolution(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
+
     /// An unconfirmed dispatch may need reconciliation before the next sample.
     fn mcp_outcome_unknown(&self, _error: &anyhow::Error) -> bool {
         false
@@ -567,6 +572,9 @@ impl NestedTools {
                 // dead letter. Only hook/claim errors abort via `?` above.
                 Some(match tools.call(name, args).await {
                     Ok(value) => value,
+                    // Preserve the pending dispatch. Recording a synthetic error as a
+                    // confirmed result would allow the model to retry a possible write.
+                    Err(err) if tools.requires_mcp_resolution(&err) => return None,
                     // Upstream-style aborted recovery: an unconfirmed
                     // dispatch returns a synthetic aborted result and
                     // the model proceeds, verifying state before any

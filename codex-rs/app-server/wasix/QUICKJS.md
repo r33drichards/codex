@@ -1,6 +1,6 @@
 # Embedded QuickJS
 
-The WASIX binary embeds [mcp-js-runtime 0.25.0](https://crates.io/crates/mcp-js-runtime/0.25.0)
+The WASIX binary embeds [a pinned mcp-js-runtime revision](https://github.com/r33drichards/mcp-js/tree/fc9a2bcc2c41f640f78793616774bf0e61de1639/mcp-js-runtime)
 with support for live cells. The model still runs at the configured provider.
 No JavaScript service, native V8 binary or gRPC host is required.
 
@@ -214,7 +214,7 @@ through the script source and its output.
   Child agents do not have QuickJS tools.
 - The guest receives no app credentials, environment variables, host
   filesystem, subprocess API, arbitrary network fetch or remote imports.
-  The opt-in self-pipe is the one exception to the network boundary: it
+  The optional [fetch grants](#authenticated-fetch) permit specific origins and methods. The opt-in self-pipe
   reaches only this app server, with full client trust.
   The local Rego policy grants the host catalog and calls to its tools.
   The catalog excludes `run_js` itself, other host functions and subagents.
@@ -276,3 +276,55 @@ case-insensitive substring scan over every `record` file, returning
 paths and snippets. Paths cannot escape the store root. Read-only by
 design: records are immutable and checksum-sealed, so raw writes could
 only corrupt history — mutation goes through `thread/*` methods.
+
+## Authenticated fetch
+
+Leave `CODEX_QUICKJS_FETCH` unset to keep fetch unavailable. To enable it,
+set that variable to this JSON and provide `CODEX_FETCH_SECRET_ISSUES`
+separately in the private deployment environment.
+
+```json
+[{
+  "origin": "https://issues.example.org",
+  "methods": ["GET"],
+  "headers": [{
+    "type": "static",
+    "name": "Authorization",
+    "prefix": "Bearer ",
+    "valueEnv": "CODEX_FETCH_SECRET_ISSUES"
+  }]
+}]
+```
+
+Use `await fetch("https://issues.example.org/issues")` from a cell or
+one-shot script. The host overwrites any caller Authorization value. For
+an API key, set `name` to `X-Api-Key` and omit `prefix`. Omit `headers` for
+unauthenticated access. Secret variable names must start with
+`CODEX_FETCH_SECRET_` and contain only uppercase ASCII letters, digits
+and underscores. Missing secrets and invalid rules prevent startup.
+
+For OAuth, replace the header object with the following and supply
+`CODEX_FETCH_SECRET_CLIENT` privately.
+
+```json
+{
+  "type": "oauth",
+  "tokenUrl": "https://auth.example.org/token",
+  "clientId": "issues-reader",
+  "clientSecretEnv": "CODEX_FETCH_SECRET_CLIENT",
+  "scope": "issues.read"
+}
+```
+
+The host uses the client credentials grant with `client_secret_post`.
+An existing Authorization header suppresses OAuth. The token endpoint needs
+no guest grant. Each grant covers **every path** on one canonical HTTPS
+origin (HTTP is available on loopback). List each origin once, omit default
+ports and use uppercase methods. Redirects are never followed. The runtime
+uses its own direct HTTP transport and does not use the MCP proxy settings.
+
+These grants apply deployment-wide wherever the same QuickJS tools run,
+including scheduled and webhook turns and scripts using the one-shot runner.
+They are independent of MCP allowlists and approvals. Use narrowly scoped
+credentials and trusted APIs. A service can reflect request headers in a
+response, and guest code can read and return response data.
