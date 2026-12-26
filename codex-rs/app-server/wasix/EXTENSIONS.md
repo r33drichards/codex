@@ -217,3 +217,43 @@ Run the packaged [integration test](test_extensions.py) after building.
 ```sh
 WASM=target/codex-mcp.webc python3 test_extensions.py
 ```
+
+## RCC wiki bundle (operator opt-in)
+
+From this directory, fetch the pinned [wiki](https://github.com/r33drichards/rcc-agent-wiki/blob/f261fd99ebc908f8b6b787cce9408ed87f5897f5/wiki/Skills.md)
+archive. Review the instructions before exposing them to a model. The installer
+checks the archive SHA-256 before writing and refuses an existing destination.
+
+```sh
+rev=f261fd99ebc908f8b6b787cce9408ed87f5897f5
+curl -fLsS "https://codeload.github.com/r33drichards/rcc-agent-wiki/tar.gz/$rev" -o "wiki-$rev.tgz"
+python3 test_wiki_skills.py "wiki-$rev.tgz"
+python3 install_wiki_skills.py "wiki-$rev.tgz" "/srv/bundles/rcc-$rev"
+```
+
+Use an existing operator-owned persistent parent instead of /srv/bundles
+if needed. Only mount after successful staging. Review all 20 folders (82 files).
+The mount preserves references and scripts, but `load_skill` returns SKILL.md
+only. Python, Lua and Picat helpers are not WASIX skill tools. Keep script
+execution off. Installation grants no permission for server access, turtle
+jobs or spending.
+
+With the same Wasmer, WASM and Python prerequisites as test_extensions.py,
+run `python3 test_wiki_skills.py "wiki-$rev.tgz" --wasix`. This uses a loopback
+model to check skills/list and load_skill for every name twice, starting a
+fresh server on the same mount. It does not verify a production redeploy.
+
+Before rollout compare existing skills/list names and the 64-entry budget.
+Do not obscure existing extensions: if needed, stage the existing trusted
+bundles alongside these in a new release tree after checking for path and
+name conflicts. Stop on any conflict. Configure the deployment to mount
+the versioned tree read-only at /extensions on every start, retaining the
+prior mount for rollback. Do not rely on the instance filesystem or /data.
+
+Before and after a production redeploy, save the release ID and skills/list
+response. Verify all 20 names from install_wiki_skills.py are enabled at
+/extensions/skills/NAME/SKILL.md and existing entries remain. In a parent turn
+request only load_skill for minecraft-fabric-mod-bridge and
+minecraft-portal-inventory; verify the returned headings “Minecraft Fabric mod
+bridge” and “Minecraft portal inventory”. Record any failures by name. Do not
+close #147 until production evidence is available (related #98–#101).
