@@ -32,6 +32,7 @@ mod webhook;
 mod webhook_ack;
 mod webhook_control;
 mod webhook_progress;
+mod webhook_secret;
 use anyhow::{Result, ensure};
 use axum::{
     Router,

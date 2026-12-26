@@ -217,3 +217,20 @@ Run the packaged [integration test](test_extensions.py) after building.
 ```sh
 WASM=target/codex-mcp.webc python3 test_extensions.py
 ```
+
+### Parent-turn dead-letter reports
+
+Set `CODEX_AGENT_DEAD_LETTERS=1` with persistent `CODEX_STATE_DIR` on a
+trusted agent deployment. The parent can call `report_dead_letter` with
+`reason`, `context` (2048 UTF-8 bytes), `task_ref` and `idempotency_key`
+(256 bytes each). Never submit credentials: recognized shapes are rejected,
+not a substitute for keeping secrets out of model inputs and history.
+
+The tool returns `entry_id` for an immutable, non-replayable record under
+`codex-threads-v1/webhook-dead-letter-v1/<entry_id>/record`. Poll and
+acknowledge as usual, retaining records: the contiguous UUID slots are also
+the dedupe and quota ledger. Lookup scans previous self-reports, not harness
+jobs. The same key or exact task/reason/context returns the original ID.
+Limits: 4096 encoded bytes, three new reports per turn and twenty per UTC
+day across the store. For `source=self_report`, check partial completion
+before any manual resend. There is no event to replay.

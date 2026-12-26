@@ -1,4 +1,5 @@
 //! One bounded tool set per parent turn. Children get MCP and bounded delegation.
+mod report;
 use crate::{
     agents::Agents,
     code_mode::CodeMode,
@@ -23,6 +24,8 @@ type FollowUps<'a> = Box<
 pub struct Tools<'a> {
     follow_ups: Option<FollowUps<'a>>,
     parent: ThreadId,
+    store: Option<crate::storage::Store>,
+    turn: String,
     pipes: Option<SelfPipe>,
     remote: Mcp,
     agents: Agents,
@@ -39,6 +42,7 @@ impl<'a> Tools<'a> {
         // Muse: the running turn's model, inherited by child agents
         // (an explicit turn/start selection is not on the thread yet).
         model: &str,
+        turn: &str,
         run: &'a mut Execution,
     ) -> Result<Self> {
         let guard = run.guard(thread);
@@ -61,6 +65,8 @@ impl<'a> Tools<'a> {
         Ok(Self {
             follow_ups: None,
             parent: thread.core.id,
+            store: thread.store.clone().filter(|_| report::enabled()),
+            turn: turn.to_owned(),
             pipes: pipes.clone(),
             selected_skills: scripts::Selection::default(),
             remote,
@@ -163,6 +169,9 @@ impl RemoteTools for Tools<'_> {
         definitions.extend(self.agents.definitions());
         definitions.extend(extensions::definition());
         definitions.extend(author::definitions());
+        if self.store.is_some() {
+            definitions.push(report::definition());
+        }
         definitions.extend(scripts::definition(&self.selected_skills));
         if quickjs::enabled() {
             definitions.push(quickjs::definition());
@@ -224,6 +233,11 @@ impl RemoteTools for Tools<'_> {
             self.code_mode
                 .call(call_id, name, args, &self.remote, nested)
                 .await
+        } else if name == report::TOOL && report::enabled() {
+            match &self.store {
+                Some(store) => report::enqueue(store, self.parent, &self.turn, args, crate::millis()),
+                None => Err(anyhow::anyhow!("durable storage required")),
+            }
         } else if author::handles(name) {
             author::call(name, args)
         } else if name == scripts::TOOL {
@@ -284,5 +298,6 @@ fn dynamic_tool(name: &str) -> bool {
         || (CodeMode::handles(name) && quickjs::cells_enabled())
         || (name == scripts::TOOL && quickjs::skill_scripts_enabled())
         || author::handles(name)
+        || (name == report::TOOL && report::enabled())
         || (name == extensions::TOOL && extensions::enabled())
 }
