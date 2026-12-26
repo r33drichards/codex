@@ -38,7 +38,23 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const LEASE_SECS: i64 = 15;
-const MAX_RECOVERIES: u32 = 3;
+/// Crash-loop budget for one checkpoint. A resumed turn that records
+/// a new tool answer resets it (see `Fence::update_progress`): the
+/// budget bounds repeated failure at the same checkpoint, not the
+/// length of a long turn that keeps making progress. 2026-12-25
+/// dead letter 111 burned all 3 attempts in under a minute when each
+/// aborted resume failed immediately (issue #134), so resumable
+/// drops also back off (`resume_backoff_secs`) instead of retrying
+/// in seconds.
+const MAX_RECOVERIES: u32 = 8;
+
+/// Delay before a resumable checkpoint may be claimed again, by
+/// recovery attempt: 30s doubling to a 480s cap. Transient provider
+/// or catalog failures get minutes to clear instead of exhausting
+/// the budget in one burst.
+fn resume_backoff_secs(attempts: u32) -> i64 {
+    30i64 << attempts.saturating_sub(1).min(4)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +185,26 @@ pub(crate) struct Fence(Arc<Mutex<Journal>>);
 
 impl Fence {
     fn update(&self, phase: Option<Phase>, payload: Option<&[u8]>) -> Result<()> {
+        self.update_inner(phase, payload, false)
+    }
+
+    /// Record durable progress past the recovered checkpoint (a tool
+    /// answer recorded before the next dispatch). Resets the
+    /// crash-loop budget: later failures are at a new checkpoint.
+    pub(super) fn update_progress(
+        &self,
+        phase: Option<Phase>,
+        payload: Option<&[u8]>,
+    ) -> Result<()> {
+        self.update_inner(phase, payload, true)
+    }
+
+    fn update_inner(
+        &self,
+        phase: Option<Phase>,
+        payload: Option<&[u8]>,
+        progress: bool,
+    ) -> Result<()> {
         let mut journal = self.0.lock().map_err(|_| anyhow::anyhow!("journal lock"))?;
         journal.check_revision()?;
         let mut entry = journal.active().context("inactive recovery")?.clone();
@@ -178,6 +214,9 @@ impl Fence {
         );
         if let Some(p) = phase {
             entry.phase = p;
+        }
+        if progress {
+            entry.attempts = 0;
         }
         entry.lease_until = Utc::now().timestamp() + LEASE_SECS;
         journal.write(entry, payload)
@@ -292,7 +331,10 @@ impl Drop for Lease {
                 Phase::Ready
             };
             entry.lease_until = if resumable {
-                Utc::now().timestamp()
+                // Back off before the next claim: an immediate retry
+                // loop burned the whole recovery budget in under a
+                // minute on dead letter 111 (issue #134).
+                Utc::now().timestamp() + resume_backoff_secs(entry.attempts)
             } else {
                 Utc::now().timestamp() + i64::from(entry.attempts) * 5
             };
@@ -1265,6 +1307,16 @@ mod tests {
             lease_until: 100,
             attempts: 0,
         }
+    }
+
+    #[test]
+    fn resume_backoff_spreads_attempts_over_minutes() {
+        // Dead letter 111 burned 3 attempts in under a minute.
+        assert_eq!(
+            (0..=8).map(resume_backoff_secs).collect::<Vec<_>>(),
+            vec![30, 30, 60, 120, 240, 480, 480, 480, 480]
+        );
+        assert!(MAX_RECOVERIES >= 8);
     }
 
     #[test]

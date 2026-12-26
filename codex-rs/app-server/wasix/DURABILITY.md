@@ -22,8 +22,12 @@ that call is answered `aborted` (outcome unknown; verify current state before
 repeating any side effect), later calls in the step are skipped, recorded
 answers are kept, and nothing is re-dispatched. A live unconfirmed MCP
 dispatch returns the same aborted result in-turn. Recovery attempts remain
-bounded; exhausting them, a changed thread revision, or a missing/tombstoned
-job still dead-letters rather than replaying.
+bounded per checkpoint (8, with 30s–480s backoff between claims; recording
+a new tool answer resets the budget, so a long turn that keeps progressing
+is not bounded by it); exhausting them, a changed thread revision, or a
+missing/tombstoned job still dead-letters rather than replaying. Resume
+failures are logged (`webhook resume-pending ... error=`) so an exhausted
+budget is diagnosable.
 
 [Persistent mode](PERSISTENT.md) also saves checkpoints for unfinished
 interactive turns. A disconnect can leave work running. Use

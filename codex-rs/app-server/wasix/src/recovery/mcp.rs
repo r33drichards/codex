@@ -265,7 +265,7 @@ impl Execution {
         };
         lease
             .fence
-            .update(Some(phase), Some(&serde_json::to_vec(saved)?))
+            .update_progress(Some(phase), Some(&serde_json::to_vec(saved)?))
     }
 
     /// A live unconfirmed MCP dispatch on an ordinary webhook turn
@@ -304,7 +304,7 @@ impl Execution {
             // recoverable, even before the follow-up prompt is constructed.
             lease
                 .fence
-                .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))?;
+                .update_progress(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))?;
         }
         Ok(())
     }
