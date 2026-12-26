@@ -72,6 +72,30 @@ pub(super) fn prepare(prompt: &mut Value) -> Result<()> {
         .get_mut("input")
         .and_then(Value::as_array_mut)
         .context("invalid Responses input")?;
+    // Provider switch: other Responses providers (DeepSeek via
+    // OpenRouter) return reasoning items carrying plaintext
+    // `content: [{type: reasoning_text}]`, and history replayed to
+    // ChatGPT rejects every such item ("input[N].content: array too
+    // long, expected maximum length 0", 2026-12-26). Native reasoning
+    // continuity rides in `encrypted_content`/`summary`, so strip
+    // plaintext content here, and drop reasoning items left carrying
+    // neither — they convey nothing on this wire. Saved history is
+    // untouched; only this request projection changes.
+    input.retain_mut(|item| {
+        if item["type"] != "reasoning" {
+            return true;
+        }
+        if let Some(object) = item.as_object_mut() {
+            object.remove("content");
+        }
+        let encrypted = item["encrypted_content"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
+        let summary = item["summary"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty());
+        encrypted || summary
+    });
     input.splice(0..0, prefix);
     body.insert("parallel_tool_calls".into(), Value::Bool(false));
     let reasoning = body.entry("reasoning").or_insert(Value::Null);
@@ -162,6 +186,40 @@ mod tests {
         assert_eq!(input[0]["tools"][0]["name"], "functions");
         assert_eq!(input[0]["tools"][0]["tools"], tools);
         assert_eq!(&input[1..], history.as_array().unwrap().as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_reasoning_content_is_stripped_or_dropped() -> Result<()> {
+        // DeepSeek-era history replayed to ChatGPT: plaintext
+        // reasoning_text content must never reach the wire.
+        let history = json!([
+            {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"hi"}]},
+            {"type":"reasoning", "id":"rs_1", "summary":[],
+             "content":[{"type":"reasoning_text", "text":"private chain"}],
+             "encrypted_content":null},
+            {"type":"reasoning", "id":"rs_2", "summary":[],
+             "content":[{"type":"reasoning_text", "text":"private chain"}],
+             "encrypted_content":"opaque"},
+            {"type":"reasoning", "id":"rs_3",
+             "summary":[{"type":"summary_text", "text":"did things"}],
+             "content":[{"type":"reasoning_text", "text":"private chain"}],
+             "encrypted_content":null},
+            {"type":"message", "role":"assistant",
+             "content":[{"type":"output_text", "text":"done"}]}
+        ]);
+        let mut body = json!({"input":history, "tools":[]});
+        prepare(&mut body)?;
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert!(
+            input
+                .iter()
+                .all(|item| item["type"] != "reasoning" || item.get("content").is_none())
+        );
+        assert_eq!(input[1]["id"], "rs_2");
+        assert_eq!(input[1]["encrypted_content"], "opaque");
+        assert_eq!(input[2]["id"], "rs_3");
         Ok(())
     }
 }

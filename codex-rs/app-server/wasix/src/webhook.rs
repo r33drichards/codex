@@ -441,7 +441,12 @@ fn idle_block(
     let next = entry.revision.checked_add(1).context("invalid revision")?;
     let advanced = store.root().join(thread.to_string()).join(next.to_string()).try_exists()?;
     if webhook_control::superseded(store, &turn)?
-        || (advanced && store.load(thread)?.receipts.iter().any(|r| r == turn.as_str()))
+        || (advanced
+            && store
+                .load_receipts(thread)?
+                .0
+                .iter()
+                .any(|r| r == turn.as_str()))
     {
         if claim { journal.clear()?; }
         return Ok(Some((turn, Notice::Reconciled)));
@@ -1179,6 +1184,16 @@ impl Receiver {
             Some((job["acceptedAt"].as_u64().unwrap_or_default(), turn, job))
         }).collect();
         jobs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // One receipts load for the whole sweep, not one full record
+        // scan per job (eight scans of a 103 MB thread, concurrent
+        // with the head turn's own load, OOM-aborted the instance
+        // 2026-12-26). Receipts are also cached per revision in the
+        // store; this keeps the sweep correct even on a cold cache.
+        let receipts = self
+            .store
+            .load_receipts(self.thread_id)
+            .map(|(receipts, _)| receipts)
+            .unwrap_or_default();
         for (_, turn, job) in jobs {
             if job["scope"] != self.scope().as_str() {
                 continue;
@@ -1191,7 +1206,7 @@ impl Receiver {
             }
             match sweep_decision(
                 webhook_control::stopped(&self.store, &turn),
-                self.committed(&turn).unwrap_or(false),
+                receipts.iter().any(|r| r == turn.as_str()),
                 if crate::recovery::has_terminal_checkpoint(&self.store, self.thread_id, &turn) {
                     0
                 } else {
@@ -1218,6 +1233,14 @@ impl Receiver {
                     let hash = receipt_hash(&turn);
                     println!("webhook sweep-replay source={} receipt={hash}", self.source);
                     self.spawn_turn(turn, job["event"].clone(), trust, hash);
+                    // Spawn at most one replay per sweep. Turns are
+                    // serialized on the active lock anyway; spawning
+                    // the whole queue at once only stacked heartbeat
+                    // tasks and concurrent thread loads behind the
+                    // head turn. Remaining jobs stay persisted and
+                    // claimed-or-stale for the next sweep, in
+                    // acceptance order.
+                    return;
                 }
                 Ok(false) => {}
                 Err(_) => {}

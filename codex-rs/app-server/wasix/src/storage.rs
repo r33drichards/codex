@@ -11,8 +11,9 @@ use serde_json::value::RawValue;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub(crate) const MAX_TURNS: usize = 1024;
 const MAX_ITEMS: usize = 32_768;
@@ -32,6 +33,21 @@ pub(crate) const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    // Serializes heavyweight thread loads (full display load and
+    // execution load) across every clone of this store. Concurrent
+    // loads of the huge #codex thread (103 MB of records) each
+    // materialized tens of MB; together they exceeded the WASIX
+    // memory ceiling and the allocator aborted the instance
+    // (2026-12-26 OOM loop). One load at a time keeps peak bounded
+    // by a single load. Never held across a nested load: load paths
+    // only call read_delta/read_projection internally.
+    load_gate: Arc<Mutex<()>>,
+    // Receipts are immutable per (thread, revision): records never
+    // change and every append/rollback publishes a new revision, so
+    // a cached entry keyed by the latest revision is exact. This
+    // stops every webhook sweep/turn from rescanning all records
+    // just to check whether a receipt already committed.
+    receipts_cache: Arc<Mutex<HashMap<ThreadId, (usize, Vec<Value>)>>>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -335,7 +351,11 @@ impl Store {
         let root = root.join("codex-threads-v1");
         fs::create_dir_all(&root)?;
         directory(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            load_gate: Arc::new(Mutex::new(())),
+            receipts_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     #[cfg(test)]
@@ -421,6 +441,10 @@ impl Store {
     }
 
     pub fn load(&self, id: ThreadId) -> Result<Snapshot> {
+        let _gate = self
+            .load_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (path, header) = self.thread_path(id)?;
         let (created_at, effort, model) = (header.created_at, header.effort, header.model);
         // Visit every slot through the highest one seen. A missing record or
@@ -521,6 +545,7 @@ impl Store {
             snapshot.apply(delta);
         }
         snapshot.revision = latest;
+        self.cache_receipts(id, latest, &snapshot.receipts);
         Ok(snapshot)
     }
 
@@ -555,6 +580,10 @@ impl Store {
     /// only from the latest live checkpoint onward. Full-fidelity load()
     /// remains for display, rollback, fork, and search paths.
     pub fn load_execution(&self, id: ThreadId) -> Result<Snapshot> {
+        let _gate = self
+            .load_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let started = std::time::Instant::now();
         let (path, header) = self.thread_path(id)?;
         let latest = self.latest_revision(&path, &header)?;
@@ -731,15 +760,34 @@ impl Store {
             stats.duration_ms
         );
         snapshot.load_stats = Some(stats);
+        self.cache_receipts(id, latest, &snapshot.receipts);
         Ok(snapshot)
     }
 
     /// Receipts and revision only, via the projection scan. Webhook,
     /// scheduler, and recovery callers check this on every turn and must
     /// not pay a full-history parse for it.
+    fn cache_receipts(&self, id: ThreadId, revision: usize, receipts: &[Value]) {
+        if let Ok(mut cache) = self.receipts_cache.lock() {
+            cache.insert(id, (revision, receipts.to_vec()));
+        }
+    }
+
     pub fn load_receipts(&self, id: ThreadId) -> Result<(Vec<Value>, usize)> {
         let (path, header) = self.thread_path(id)?;
         let latest = self.latest_revision(&path, &header)?;
+        // A cached entry is exact only while every revision slot is
+        // still present: a gap (deleted record) must fail like the
+        // uncached scan, never serve receipts for a truncated thread.
+        let slots = fs::read_dir(&path)?.count();
+        let complete = slots == latest + 1 + usize::from(header.fork_context.is_some());
+        if complete
+            && let Ok(cache) = self.receipts_cache.lock()
+            && let Some((revision, receipts)) = cache.get(&id)
+            && *revision == latest
+        {
+            return Ok((receipts.clone(), latest));
+        }
         let mut receipts = Vec::new();
         for revision in (1..=latest).rev() {
             let proj = read_projection(&path, id, revision)?;
@@ -756,6 +804,7 @@ impl Store {
             }
         }
         receipts.reverse();
+        self.cache_receipts(id, latest, &receipts);
         Ok((receipts, latest))
     }
 
@@ -836,6 +885,8 @@ impl Store {
         let target = ThreadId::new();
         let stage = Store {
             root: self.root.join(format!(".fork-{target}")),
+            load_gate: Arc::new(Mutex::new(())),
+            receipts_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         fs::create_dir(&stage.root)?;
         let result = (|| -> Result<()> {
@@ -1590,15 +1641,43 @@ fn restore_flags(items: &mut [ResponseItem], flags: Vec<Option<bool>>) -> Result
     Ok(())
 }
 
+/// Reader that hashes everything pulled through it, so a projection
+/// scan can validate the record checksum without materializing the
+/// record. The huge thread's largest single record is 14 MB and the
+/// scan touches 103 MB; buffering each record (plus IgnoredAny
+/// string copies) under concurrent loads OOM-aborted the instance
+/// (2026-12-26).
+struct HashReader<R> {
+    inner: R,
+    // Shared because serde_json::Deserializer does not hand its
+    // reader back after parsing.
+    state: Arc<Mutex<(Sha1, u64)>>,
+}
+
+impl<R: Read> Read for HashReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Ok(mut state) = self.state.lock() {
+            state.0.update(&buf[..n]);
+            state.1 += n as u64;
+        }
+        Ok(n)
+    }
+}
+
 fn read_projection(path: &Path, id: ThreadId, revision: usize) -> Result<Projection> {
-    let bytes = read_record(&path.join(revision.to_string()), MAX_BYTES)?;
-    let (checksum, payload) = bytes
-        .split_at_checked(CHECKSUM_BYTES)
-        .context("truncated record")?;
+    let directory_path = path.join(revision.to_string());
+    directory(&directory_path)?;
+    let record_path = directory_path.join("record");
+    let meta = fs::symlink_metadata(&record_path)?;
     ensure!(
-        checksum == &Sha1::digest(payload)[..],
-        "corrupt thread record"
+        meta.is_file() && meta.len() <= MAX_BYTES as u64 && meta.len() > CHECKSUM_BYTES as u64,
+        "invalid record"
     );
+    let record_bytes = meta.len() as usize;
+    let mut file = File::open(&record_path)?;
+    let mut checksum = [0u8; CHECKSUM_BYTES];
+    file.read_exact(&mut checksum).context("truncated record")?;
     // Items and flags are counted, never retained; the turn is projected
     // to execution fields. This is the bulky-field stripping step.
     // Legacy records have six fields; the Code Mode snapshot is optional.
@@ -1610,16 +1689,37 @@ fn read_projection(path: &Path, id: ThreadId, revision: usize) -> Result<Project
         Vec<serde::de::IgnoredAny>,
         Vec<serde::de::IgnoredAny>,
         TurnProjection,
-        #[serde(default)] Option<Box<RawValue>>,
+        #[serde(default)] Option<serde::de::IgnoredAny>,
     );
+    let state = Arc::new(Mutex::new((Sha1::new(), 0u64)));
+    let reader = HashReader {
+        inner: BufReader::with_capacity(64 * 1024, file),
+        state: state.clone(),
+    };
+    let mut de = serde_json::Deserializer::from_reader(reader);
     let ProjectedRecord(thread, number, metadata, items, _flags, turn, snapshot) =
-        serde_json::from_slice(payload)?;
+        serde::Deserialize::deserialize(&mut de)?;
+    // end() rejects trailing non-whitespace and forces consumption to
+    // EOF, so the hash covers the whole payload.
+    de.end()?;
+    let (hasher, read) = {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.0.clone(), state.1)
+    };
+    ensure!(
+        read == meta.len() - CHECKSUM_BYTES as u64,
+        "record length changed"
+    );
+    ensure!(
+        checksum[..] == hasher.finalize()[..],
+        "corrupt thread record"
+    );
     let before = (metadata.bytes, metadata.items);
     ensure!(
         thread == id.to_string() && number == revision,
         "misplaced thread record"
     );
-    ensure!(before.0 <= MAX_BYTES - bytes.len(), "invalid thread size");
+    ensure!(before.0 <= MAX_BYTES - record_bytes, "invalid thread size");
     let active = if turn.retain.is_some() {
         ensure!(items.is_empty(), "invalid thread control");
         turn.active.context("missing active count")? as usize
@@ -1631,8 +1731,8 @@ fn read_projection(path: &Path, id: ThreadId, revision: usize) -> Result<Project
     Ok(Projection {
         revision,
         before,
-        after: (before.0 + bytes.len(), active),
-        record_bytes: bytes.len(),
+        after: (before.0 + record_bytes, active),
+        record_bytes,
         effort: metadata.effort,
         model: metadata.model,
         settings_generation: metadata.settings_generation,
@@ -2396,6 +2496,41 @@ pub(crate) mod tests {
             expected.extend(messages()?);
             assert_eq!(snap.history, expected);
             assert_eq!(snap.turns.len(), 3);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn projection_streams_large_records_and_receipts_cache_tracks_revision() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            // One bulky record with escaped text: the projection scan
+            // must stream it (checksum included), not buffer it whole.
+            let bulky: Vec<ResponseItem> = serde_json::from_value(json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"line\n\"quoted\" ".repeat(50_000)}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+            ]))?;
+            let mut turn = completed(1);
+            turn["items"] = json!([{"id":"a","type":"agentMessage","text":"z\n".repeat(50_000)}]);
+            store.append(id, 0, &bulky, &turn)?;
+            let (receipts, revision) = store.load_receipts(id)?;
+            assert_eq!(revision, 1);
+            assert_eq!(receipts, vec![turn["id"].clone()]);
+            // Cached at revision 1; a new append publishes revision 2
+            // and the cache must not serve the stale receipt list.
+            store.append(id, 1, &messages()?, &completed(2))?;
+            let (receipts, revision) = store.load_receipts(id)?;
+            assert_eq!(revision, 2);
+            assert_eq!(receipts.len(), 2);
+            // Corrupting a record still fails the streaming checksum.
+            let record = store.thread_path(id)?.0.join("1").join("record");
+            let mut bytes = fs::read(&record)?;
+            let last = bytes.len() - 2;
+            bytes[last] = if bytes[last] == b'x' { b'y' } else { b'x' };
+            fs::write(&record, bytes)?;
+            let fresh = Store::new(store.root().parent().unwrap().to_path_buf())?;
+            assert!(fresh.load_receipts(id).is_err());
+            assert!(fresh.load_execution(id).is_err());
             Ok(())
         })
     }
