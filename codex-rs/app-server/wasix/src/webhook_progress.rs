@@ -21,6 +21,7 @@ pub(crate) enum Notice {
     Reconciled,
     Stalled,
     UncertainPending,
+    SpawnLimit,
     ContextFull,
 }
 
@@ -32,6 +33,7 @@ impl Notice {
             Self::Reconnecting => "reconnecting to model",
             Self::Working => "still working",
             Self::Completed => "finished",
+            Self::SpawnLimit => "turn dead-lettered: execution spawn limit reached; check tool effects and resend only unfinished work",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
             Self::ContextFull => "context full: run thread/compact/start, check tool effects and resend only unfinished work",
