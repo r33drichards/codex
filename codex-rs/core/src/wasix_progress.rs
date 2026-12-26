@@ -239,10 +239,25 @@ impl TurnProgress {
         let mut count = 0;
         let mut bytes = 0;
         for step in &mut self.steps {
+            // Steering holds two shapes, both written by this same code:
+            // user messages from `steer` and folded MCP follow-up events
+            // from `steer_event` (FunctionCallOutput, namespace "mcp",
+            // name "event", no call_id — the `is_mcp_event` shape).
+            // Rejecting the event shape here made every checkpoint that
+            // had folded a follow-up unresumable, deterministically.
             ensure!(
-                step.steering
-                    .iter()
-                    .all(|item| matches!(item,ResponseItem::Message{role,..} if role=="user")),
+                step.steering.iter().all(|item| matches!(
+                    item,
+                    ResponseItem::Message { role, .. } if role == "user"
+                ) || matches!(
+                    item,
+                    ResponseItem::FunctionCallOutput {
+                        call_id: None,
+                        namespace: Some(ns),
+                        name: Some(name),
+                        ..
+                    } if ns == "mcp" && name == "event"
+                )),
                 "invalid checkpoint steering"
             );
             // No per-step tool-call cap (stock parity): a step may record
@@ -372,6 +387,38 @@ mod tests {
         let resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&active)?)?;
         assert_eq!(resumed.event_receipts(), vec![String::from("b")]);
         assert_eq!(resumed.items().last(), Some(&event));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_with_folded_event_steering_restores() -> Result<()> {
+        // Regression (dead letter 112): a turn that folded a follow-up
+        // MCP event into steering checkpointed fine, but restore only
+        // accepted user-message steering, so every resume failed with
+        // "invalid checkpoint steering" until the budget burned out.
+        let (tx, _) = mpsc::channel(1);
+        let mut nested = tools(&tx);
+        let mut active = checkpoint()?;
+        active.steer_event(
+            "b".into(),
+            serde_json::from_value(json!({
+                "type":"function_call_output","namespace":"mcp","name":"event","output":"follow-up"
+            }))?,
+        )?;
+        let mut resumed: TurnProgress = serde_json::from_slice(&serde_json::to_vec(&active)?)?;
+        resumed.restore(&mut nested, &mut HashSet::new()).await?;
+        assert_eq!(resumed.event_receipts(), vec![String::from("b")]);
+        // A steering item that is neither shape still fails closed.
+        let mut forged = checkpoint()?;
+        forged.steps[0].steering.push(serde_json::from_value(json!({
+            "type":"function_call_output","namespace":"mcp","name":"other","output":"x"
+        }))?);
+        assert!(
+            forged
+                .restore(&mut nested, &mut HashSet::new())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
