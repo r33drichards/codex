@@ -27,7 +27,7 @@ jobs:
   - name: heartbeat
     trigger: "* * * * *"
     retries: 0
-    timeout: 240s
+    timeout: 900s
     action:
       fetch:
         path: /internal/heartbeat

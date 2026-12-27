@@ -13,8 +13,9 @@ use std::fs;
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, timeout_at};
 
-const TICK_BUDGET: Duration = Duration::from_secs(1800);
-const CLAIM_SECONDS: i64 = 300;
+// Leave room for dispatch, outcome publication and the HTTP response.
+const JOB_SECONDS: i64 = 900;
+const TICK_BUDGET: Duration = Duration::from_secs((JOB_SECONDS - 60) as u64);
 const MAX_RUNS_PER_TICK: usize = 8;
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +59,8 @@ enum Status {
 struct Run {
     due_at: i64,
     claimed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_until: Option<i64>,
     turn_id: String,
     status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,7 +103,11 @@ struct State {
 impl State {
     fn busy(&self, now: i64) -> bool {
         self.last_run.as_ref().is_some_and(|run| {
-            run.status == Status::Running && now < run.claimed_at.saturating_add(CLAIM_SECONDS)
+            run.status == Status::Running
+                && now
+                    < run
+                        .claim_until
+                        .unwrap_or_else(|| run.claimed_at.saturating_add(JOB_SECONDS))
         })
     }
 
@@ -244,18 +251,22 @@ impl Scheduler {
     }
 
     pub async fn tick(&self) -> Result<()> {
+        let claim_until = Utc::now().timestamp() + JOB_SECONDS;
         let deadline = Instant::now() + TICK_BUDGET;
         // Cold Edge instances may be suspended as soon as the request ends.
         // Give previously interrupted turns a bounded chance to finish here.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(600),
+        let _ = timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(600)),
             crate::recovery::scan(&self.store, &self.provider, &self.hooks),
         )
         .await;
         let store = self.store.clone();
         let now = Utc::now().timestamp();
-        let (mut due, mut failed) =
-            tokio::task::spawn_blocking(move || scan(&store, now, deadline)).await??;
+        let (mut due, mut failed) = timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || scan(&store, now, deadline)),
+        )
+        .await???;
         // Give threads that have waited longest a chance before frequent jobs.
         due.sort_by_key(|(_, journal)| journal.state.last_run.as_ref().map(|run| run.claimed_at));
         for (due_at, mut journal) in due.into_iter().take(MAX_RUNS_PER_TICK) {
@@ -263,7 +274,11 @@ impl Scheduler {
                 failed = true;
                 break;
             }
-            if self.run(&mut journal, due_at, deadline).await.is_err() {
+            if self
+                .run(&mut journal, due_at, deadline, claim_until)
+                .await
+                .is_err()
+            {
                 failed = true;
             }
         }
@@ -271,12 +286,19 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn run(&self, journal: &mut Journal, due_at: i64, deadline: Instant) -> Result<()> {
+    async fn run(
+        &self,
+        journal: &mut Journal,
+        due_at: i64,
+        deadline: Instant,
+        claim_until: i64,
+    ) -> Result<()> {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let claimed_at = Utc::now().timestamp();
         journal.state.last_run = Some(Run {
             due_at,
             claimed_at,
+            claim_until: Some(claim_until),
             turn_id: turn_id.clone(),
             status: Status::Running,
             reason: None,
@@ -289,9 +311,14 @@ impl Scheduler {
             .schedule
             .as_ref()
             .context("missing schedule")?;
-        let work = self.invoke(task, &turn_id, claimed_at);
-        let outcome = timeout_at(deadline, work).await;
+        let outcome = before_deadline(deadline, self.invoke(task, &turn_id, claimed_at)).await;
         let run = journal.state.last_run.as_mut().context("missing claim")?;
+        // A lifecycle callback can time out after the turn committed.
+        let outcome = if outcome.is_err() && committed(&self.store, task.thread_id, &turn_id)? {
+            Ok(Ok(()))
+        } else {
+            outcome
+        };
         let result = run.finish(outcome);
         ensure!(journal.publish(&self.store)?, "stale claim");
         result
@@ -341,6 +368,49 @@ impl Scheduler {
     }
 }
 
+// timeout_at polls its inner future even when already expired. Do not
+// start a turn if publishing its claim exhausted the shared budget.
+async fn before_deadline<F: std::future::Future>(
+    deadline: Instant,
+    work: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    timeout_at(deadline, async {
+        if Instant::now() >= deadline {
+            return std::future::pending().await;
+        }
+        work.await
+    })
+    .await
+}
+
+fn committed(store: &Store, id: ThreadId, turn_id: &str) -> Result<bool> {
+    Ok(store
+        .load_receipts(id)?
+        .0
+        .iter()
+        .any(|turn| turn == turn_id))
+}
+
+// Read only the matching header, never the payload or provider error.
+fn interruption(store: &Store, id: ThreadId, turn: &str) -> &'static str {
+    use crate::journal::Phase;
+    let Ok(journal) = crate::journal::Journal::open(store, id) else {
+        return "interrupted-journal-unavailable";
+    };
+    match journal
+        .active()
+        .filter(|entry| entry.turn_id == turn)
+        .map(|entry| entry.phase)
+    {
+        Some(Phase::Ready) => "interrupted-ready",
+        Some(Phase::Running) => "interrupted-running",
+        Some(Phase::Tools) => "interrupted-tools",
+        Some(Phase::Committing) => "interrupted-committing",
+        Some(Phase::Blocked) => "interrupted-blocked",
+        None => "interrupted-no-matching-journal",
+    }
+}
+
 fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal)>, bool)> {
     let mut due = Vec::new();
     let mut failed = false;
@@ -361,15 +431,15 @@ fn scan(store: &Store, now: i64, deadline: Instant) -> Result<(Vec<(i64, Journal
                 && let Some(run) = &mut journal.state.last_run
                 && run.status == Status::Running
             {
-                run.status = if store
-                    .load_receipts(id)?
-                    .0
-                    .iter()
-                    .any(|turn| turn == run.turn_id.as_str())
-                {
+                run.status = if committed(store, id, &run.turn_id)? {
                     Status::Completed
                 } else {
-                    run.reason = Some("expired-claim".into());
+                    let reason = interruption(store, id, &run.turn_id);
+                    eprintln!(
+                        "heartbeat turn={} status=Failed reason={reason}",
+                        run.turn_id
+                    );
+                    run.reason = Some(reason.into());
                     Status::Failed
                 };
                 if !journal.publish(store)? {
@@ -395,6 +465,79 @@ mod tests {
         json!({"threadId":id,"instructions":"check status","rrule":"FREQ=DAILY","startAt":60})
     }
 
+    #[tokio::test]
+    async fn exhausted_budget_never_starts_work() {
+        let outcome =
+            before_deadline(Instant::now(), async { panic!("started after cutoff") }).await;
+        assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn job_matches_scheduler() -> Result<()> {
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../app.durable.edge.yaml"))?;
+        let job = &manifest["jobs"][0];
+        assert_eq!(job["name"], "heartbeat");
+        assert_eq!(
+            job["timeout"].as_str(),
+            Some(format!("{JOB_SECONDS}s").as_str())
+        );
+        assert!(TICK_BUDGET > Duration::from_secs(300));
+        assert!(TICK_BUDGET + Duration::from_secs(60) <= Duration::from_secs(JOB_SECONDS as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn late_claim_survives_competing_scan_and_reports_interruption() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            manage(store, id, "heartbeat/set", &set(id))?;
+            let deadline = Instant::now() + TICK_BUDGET;
+            assert!(scan(store, 60, Instant::now())?.1);
+            let mut rival = Journal::open(store, id)?;
+            let mut owner = Journal::open(store, id)?;
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            owner.state.last_run = Some(Run {
+                due_at: 60,
+                claimed_at: 400,
+                claim_until: Some(60 + JOB_SECONDS),
+                turn_id: turn_id.clone(),
+                status: Status::Running,
+                reason: None,
+            });
+            assert!(owner.publish(store)?);
+            assert!(!rival.publish(store)?);
+            let mut recovery = crate::journal::Journal::open(store, id)?;
+            let entry = crate::journal::Entry {
+                turn_id,
+                revision: 0,
+                phase: crate::journal::Phase::Blocked,
+                lease_until: 800,
+                attempts: 1,
+                admission_only: false,
+                checkpointed: true,
+            };
+            recovery.write(entry.clone(), Some(b"private tool data"))?;
+            assert!(scan(store, 701, deadline)?.0.is_empty());
+            assert!(Journal::open(store, id)?.state.busy(701));
+            assert_eq!(
+                interruption(store, id, "other"),
+                "interrupted-no-matching-journal"
+            );
+            assert!(scan(store, 60 + JOB_SECONDS, deadline)?.0.is_empty());
+            let state = Journal::open(store, id)?.state;
+            let run = state.last_run.as_ref().unwrap();
+            assert_eq!(run.status, Status::Failed);
+            assert_eq!(run.reason.as_deref(), Some("interrupted-blocked"));
+            assert_eq!(
+                crate::journal::Journal::open(store, id)?.active(),
+                Some(&entry)
+            );
+            assert_eq!(state.due(86460)?, Some(86460));
+            Ok(())
+        })
+    }
+
     #[test]
     fn legacy_run_without_reason_is_readable() -> Result<()> {
         let old = json!({"dueAt":60,"claimedAt":61,"turnId":"old","status":"failed"});
@@ -410,6 +553,7 @@ mod tests {
             last_run: Some(Run {
                 due_at: 60,
                 claimed_at: 61,
+                claim_until: None,
                 turn_id: "busy".into(),
                 status: Status::Running,
                 reason: None,
@@ -457,14 +601,15 @@ mod tests {
             journal.state.last_run = Some(Run {
                 due_at: 60,
                 claimed_at: 61,
+                claim_until: None,
                 turn_id: uuid::Uuid::new_v4().to_string(),
                 status: Status::Running,
                 reason: None,
             });
             assert!(journal.publish(store)?);
             let deadline = Instant::now() + TICK_BUDGET;
-            assert!(scan(store, 60 + CLAIM_SECONDS, deadline)?.0.is_empty());
-            assert!(scan(store, 61 + CLAIM_SECONDS, deadline)?.0.is_empty());
+            assert!(scan(store, 60 + JOB_SECONDS, deadline)?.0.is_empty());
+            assert!(scan(store, 61 + JOB_SECONDS, deadline)?.0.is_empty());
             let journal = Journal::open(store, id)?;
             assert_eq!(journal.state.last_run.unwrap().status, Status::Failed);
             manage(store, id, "heartbeat/delete", &json!({"threadId":id}))?;
@@ -486,13 +631,14 @@ mod tests {
             journal.state.last_run = Some(Run {
                 due_at: 60,
                 claimed_at: 60,
+                claim_until: None,
                 turn_id: turn["id"].as_str().unwrap().to_owned(),
                 status: Status::Running,
                 reason: None,
             });
             assert!(journal.publish(store)?);
             store.append(id, 0, &messages()?, &turn)?;
-            let (due, failed) = scan(store, 60 + CLAIM_SECONDS, Instant::now() + TICK_BUDGET)?;
+            let (due, failed) = scan(store, 60 + JOB_SECONDS, Instant::now() + TICK_BUDGET)?;
             assert!(!failed && due.is_empty());
             let state = Journal::open(store, id)?.state;
             assert_eq!(state.last_run.unwrap().status, Status::Completed);

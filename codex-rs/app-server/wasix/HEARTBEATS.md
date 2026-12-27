@@ -26,7 +26,7 @@ jobs:
   - name: heartbeat
     trigger: "* * * * *"
     retries: 0
-    timeout: 240s
+    timeout: 900s
     action:
       fetch:
         path: /internal/heartbeat
@@ -64,7 +64,7 @@ last run records `dueAt`, `claimedAt`, `turnId` and `status` (`running`,
 `completed`, `deferred` or `failed`). A thread with pending recovery records
 `deferred` with `reason: "pending-recovery"` and waits for the next occurrence
 without failing the tick. Failures can include a `reason` of `invoke-error`,
-`timeout` or `expired-claim`; older records may omit it. Times are Unix seconds in UTC.
+`timeout` or `interrupted-*` (matching recovery phase, no matching journal, or unavailable journal; legacy `expired-claim`); older records may omit it. Times are Unix seconds in UTC.
 
 - `heartbeat/set` replaces the definition. Set `enabled` to false to pause
   it. Include the previous `startAt` to preserve the interval anchor on edit.
@@ -96,7 +96,7 @@ The authenticated POST asks the server to check its own UTC clock. Clients
 cannot supply a prompt or invocation time on that route. A tick selects the
 latest missed occurrence per enabled thread, giving priority to threads
 that ran least recently. It processes up to eight runs within a shared
-180-second budget. Other due threads wait for another tick.
+840-second budget (including recovery and scanning), reserving 60 seconds of the 900-second job for dispatch and publication. Other due threads wait for another tick.
 
 Before inference, the worker publishes a durable claim under
 `CODEX_STATE_DIR/codex-threads-v1/heartbeats-v1`. It resumes the thread,
@@ -107,7 +107,7 @@ envelope and saved context. The host keeps the marker in durable history.
 
 Overlapping workers compete for the same revision using the
 [thread store's atomic rename assumptions](DURABILITY.md#residency-concurrency-and-retention).
-A failed run or expired claim consumes that occurrence. After five minutes,
+A failed run or expired claim consumes that occurrence. At the original tick’s 900-second deadline,
 a subsequent scan checks the turn ID in history to reconcile an abandoned
 claim. Remote side effects can survive a failed commit. Check them before
 retrying manually and avoid simultaneous interactive writes to the same
