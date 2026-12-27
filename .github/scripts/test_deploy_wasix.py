@@ -207,7 +207,7 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(deploy.MANIFEST.read_text(), source)
         expected = yaml.safe_load(source)
         self.assertEqual(expected["jobs"], [{
-            "name": "heartbeat", "trigger": "* * * * *", "timeout": "240s", "retries": 0,
+            "name": "heartbeat", "trigger": "* * * * *", "timeout": "900s", "retries": 0,
             "action": {"fetch": {
                 "path": "/internal/heartbeat", "method": "POST", "expect": {"status_codes": [200]},
             }},

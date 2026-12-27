@@ -123,7 +123,7 @@ def heartbeat_job(token=None):
         "name": "heartbeat",
         "trigger": "* * * * *",
         "retries": 0,
-        "timeout": "240s",
+        "timeout": "900s",
         "action": {"fetch": fetch},
     }
 
@@ -225,7 +225,7 @@ def verify_heartbeat(version, heartbeat):
         LIVE_URL + fetch["path"], data=fetch["body"].encode("ascii"), method=fetch["method"]
     )
     try:
-        with build_opener(NoRedirect).open(request, timeout=240) as response:
+        with build_opener(NoRedirect).open(request, timeout=900) as response:
             if response.status == 200 and response.headers.get("X-Edge-App-Version-Id") == version:
                 return
     except (URLError, TimeoutError, ConnectionError):
