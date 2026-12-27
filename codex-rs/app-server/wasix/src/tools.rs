@@ -223,7 +223,7 @@ impl RemoteTools for Tools<'_> {
         nested: &mut NestedTools,
         fork: Option<Vec<codex_protocol::models::ResponseItem>>,
     ) -> Result<Value> {
-        self.run.record_dispatch(name)?;
+        self.run.record_dispatch(name, self.remote.server(name))?;
         let result = if self.agents.handles(name) {
             self.agents.call(name, args, fork).await
         } else if CodeMode::handles(name) && quickjs::cells_enabled() {
@@ -249,7 +249,7 @@ impl RemoteTools for Tools<'_> {
             .as_ref()
             .is_err_and(|error| error.is::<crate::mcp::UnconfirmedCall>())
         {
-            self.run.record_dispatch_returned(name);
+            self.run.record_dispatch_returned(name, self.remote.server(name));
         }
         result
     }
@@ -265,7 +265,7 @@ impl RemoteTools for Tools<'_> {
             );
             Ok(result["content"][0]["text"].clone())
         } else {
-            self.run.record_dispatch(name)?;
+            self.run.record_dispatch(name, self.remote.server(name))?;
             let result = match RemoteTools::call(&mut self.remote, name, args).await {
                 Err(error) if self.run.durable() && error.is::<crate::mcp::ApprovalMissing>() => {
                     Ok(json!({"isError":true, "content":[{
@@ -278,7 +278,7 @@ impl RemoteTools for Tools<'_> {
                 .as_ref()
                 .is_err_and(|error| error.is::<crate::mcp::UnconfirmedCall>())
             {
-                self.run.record_dispatch_returned(name);
+                self.run.record_dispatch_returned(name, self.remote.server(name));
             }
             result
         }

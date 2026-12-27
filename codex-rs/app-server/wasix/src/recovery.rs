@@ -303,12 +303,18 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         self.timer.abort();
+        self.fence.release_with(|| Utc::now().timestamp());
+    }
+}
+
+impl Fence {
+    fn release_with(&self, clock: impl FnOnce() -> i64) {
         // Explicit interrupts and committed turns already cleared their claim.
         // A dropped connection releases immediately. A killed process relies
         // on lease expiry. An ordinary webhook step whose pending call
         // outcome is unrecorded resumes with that call answered
         // `aborted`, never re-dispatched; other Tools-phase turns block.
-        if let Ok(mut journal) = self.fence.0.lock()
+        if let Ok(mut journal) = self.0.lock()
             && let Some(mut entry) = journal.active().cloned()
         {
             if entry.admission_only && !entry.checkpointed && entry.phase != Phase::Tools {
@@ -330,13 +336,14 @@ impl Drop for Lease {
             } else {
                 Phase::Ready
             };
+            let now = clock();
             entry.lease_until = if resumable {
                 // Back off before the next claim: an immediate retry
                 // loop burned the whole recovery budget in under a
                 // minute on dead letter 111 (issue #134).
-                Utc::now().timestamp() + resume_backoff_secs(entry.attempts)
+                now + resume_backoff_secs(entry.attempts)
             } else {
-                Utc::now().timestamp() + i64::from(entry.attempts) * 5
+                now + i64::from(entry.attempts) * 5
             };
             let _ = journal.write(entry, None);
         }
@@ -519,6 +526,34 @@ pub(crate) fn active_turn(store: &Store, id: ThreadId) -> Result<Option<String>>
 
 // Admission-only turns do not need a resumable checkpoint. Keep just
 // the last dispatch name across process loss, never arguments or results.
+// Only identifiers, never arguments, call IDs, results or error text.
+fn diagnostic_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.' | ':'))
+        .take(128)
+        .collect()
+}
+
+fn boundary(stage: &str, server: Option<&str>, tool: Option<&str>) -> Value {
+    json!({
+        "stage":stage,
+        "server":server.map(diagnostic_name),
+        "lastTool":tool.map(diagnostic_name),
+    })
+}
+
+fn last_boundary(journal: &Journal) -> Option<Value> {
+    let data: Value = serde_json::from_slice(&journal.payload().ok()?).ok()?;
+    let stage = match data["stage"].as_str()? {
+        "intent" => "intent",
+        "dispatchEntered" => "dispatchEntered",
+        "returned" => "returned",
+        "commit" => "commit",
+        _ => return None,
+    };
+    Some(boundary(stage, data["server"].as_str(), data["lastTool"].as_str()))
+}
+
 fn last_dispatch(journal: &Journal) -> String {
     journal.payload().ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -895,7 +930,7 @@ impl Execution {
             .update(Some(Phase::Running), Some(&serde_json::to_vec(saved)?))
     }
 
-    pub(crate) fn record_dispatch(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn record_dispatch(&mut self, name: &str, server: Option<&str>) -> Result<()> {
         let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
         if let Some((lease, saved)) = self.checkpoint() {
             if saved.ordinary.is_some() {
@@ -908,13 +943,13 @@ impl Execution {
             return Ok(());
         }
         if let Some((lease, _)) = &self.admission {
-            let data = serde_json::to_vec(&json!({"lastTool":name}))?;
+            let data = serde_json::to_vec(&boundary("dispatchEntered", server, Some(&name)))?;
             lease.fence.update(Some(Phase::Tools), Some(&data))?;
         }
         Ok(())
     }
 
-    pub(crate) fn record_dispatch_returned(&mut self, name: &str) {
+    pub(crate) fn record_dispatch_returned(&mut self, name: &str, server: Option<&str>) {
         let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
         let result = if let Some((lease, saved)) = self.checkpoint() {
             if saved.ordinary.is_none() {
@@ -926,7 +961,8 @@ impl Execution {
                 .map_err(anyhow::Error::from)
                 .and_then(|bytes| lease.fence.update(Some(Phase::Tools), Some(&bytes)))
         } else if let Some((lease, _)) = &self.admission {
-            let data = json!({"lastTool":name,"dispatchReturned":true});
+            let mut data = boundary("returned", server, Some(&name));
+            data["dispatchReturned"] = json!(true);
             serde_json::to_vec(&data)
                 .map_err(anyhow::Error::from)
                 .and_then(|bytes| lease.fence.update(Some(Phase::Tools), Some(&bytes)))
@@ -973,6 +1009,10 @@ impl Execution {
         // Committing back to Tools or recovery would call it uncertain.
         if self.terminal().is_some() {
             return Ok(());
+        }
+        if let Some((lease, None)) = &self.admission {
+            let data = serde_json::to_vec(&boundary("commit", None, None))?;
+            return lease.fence.update(Some(Phase::Tools), Some(&data));
         }
         self.before_effects()
     }
@@ -1150,6 +1190,9 @@ pub(crate) fn manage(thread: &Thread, method: &str, params: &Value) -> Result<Va
                 _ => "running",
             };
             let mut view = json!({"turnId":e.turn_id,"status":status,"attempts":e.attempts});
+            if e.admission_only && !e.checkpointed && let Some(detail) = last_boundary(&journal) {
+                view["lastBoundary"] = detail;
+            }
             if let Some(call) = mcp::pending_call(&journal, &e) {
                 view["pendingCall"] = call;
             }
@@ -1321,6 +1364,30 @@ mod tests {
             vec![30, 30, 60, 120, 240, 480, 480, 480, 480]
         );
         assert!(MAX_RECOVERIES >= 8);
+    }
+
+    #[test]
+    fn admission_drop_shortens_lease_without_proving_dispatch() -> Result<()> {
+        with_store(|store, id| {
+            store.create(id)?;
+            let mut journal = Journal::open(store, id)?;
+            let mut tools = entry(Phase::Tools);
+            tools.admission_only = true;
+            tools.lease_until = 100 + LEASE_SECS;
+            let intent = boundary("intent", Some("cal\nendar"), Some("send"));
+            journal.write(tools.clone(), Some(&serde_json::to_vec(&intent)?))?;
+            let fence = Fence(Arc::new(Mutex::new(journal)));
+            fence.release_with(|| 102);
+            let reopened = Journal::open(store, id)?;
+            let blocked = reopened.active().context("missing turn")?;
+            assert_eq!(blocked.phase, Phase::Blocked);
+            assert_eq!(tools.lease_until - blocked.lease_until, 13);
+            assert_eq!(last_boundary(&reopened), Some(json!({
+                "stage":"intent","server":"calendar","lastTool":"send"
+            })));
+            assert!(mcp::pending_call(&reopened, blocked).is_none());
+            Ok(())
+        })
     }
 
     #[test]

@@ -226,6 +226,10 @@ impl Execution {
                     .update(Some(Phase::Tools), Some(&serde_json::to_vec(saved)?));
             }
         }
+        if let Some((lease, None)) = &self.admission {
+            let detail = super::boundary("intent", item["server"].as_str(), item["tool"].as_str());
+            return lease.fence.update(Some(Phase::Tools), Some(&serde_json::to_vec(&detail)?));
+        }
         self.before_effects()
     }
 
