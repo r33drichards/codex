@@ -98,6 +98,12 @@ latest missed occurrence per enabled thread, giving priority to threads
 that ran least recently. It processes up to eight runs within a shared
 840-second budget (including recovery and scanning), reserving 60 seconds of the 900-second job for dispatch and publication. Other due threads wait for another tick.
 
+The server runs each authenticated tick in a separate Tokio task and waits
+for its outcome before responding. Disconnecting the HTTP client stops
+waiting but does not cancel the task. The existing tick deadline and claim
+still apply. This does not protect against instance suspension or shutdown,
+and an uncertain tool outcome still requires the usual recovery checks.
+
 Before inference, the worker publishes a durable claim under
 `CODEX_STATE_DIR/codex-threads-v1/heartbeats-v1`. It resumes the thread,
 builds the [native heartbeat envelope](../../history/src/heartbeat.rs),
