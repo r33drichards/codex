@@ -117,3 +117,21 @@ A thread can hold at most 1,024 committed turns.
 Run `WASM=target/codex-mcp.webc python3 test_heartbeat.py` after the
 [build](README.md#build-and-verify). The test races two Wasmer processes
 against the same volume with loopback MCP and Responses fixtures.
+
+### Diagnosing a blocked heartbeat
+
+For an uncheckpointed admission, `thread/recovery/get` may include
+`recovery.lastBoundary`: `stage`, `server` and `lastTool`. Names are filtered
+ASCII identifiers (128 characters maximum), or null. Older or generic
+fences may have no detail. The stage is the last recorded named boundary:
+
+- `intent`: the item passed the journal guard, before the call.
+- `dispatchEntered`: the local handler was entered, not proof of network I/O.
+- `returned`: the handler returned, possibly with an error.
+- `commit`: the turn reached the publication guard, also a Tools write.
+
+None proves a remote effect or authorizes replay. At attempt zero the lease
+drop handler writes the current second, whereas a Tools renewal writes
+now + 15 seconds. A decrease of 13 seconds therefore fits a drop two seconds
+later, not expiry. Check scheduler outcomes and storage errors as well as
+request logs; the scheduler deadline is shared across the tick.
