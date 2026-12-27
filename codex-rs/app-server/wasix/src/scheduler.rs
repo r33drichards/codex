@@ -238,6 +238,15 @@ pub struct Scheduler {
     hooks: Hooks,
 }
 
+// Keep the HTTP request open for Edge residency and accurate status codes.
+// If the fetch disconnects, dropping the JoinHandle detaches the bounded tick
+// instead of cancelling its turn and losing the scheduler outcome.
+async fn drive_tick(
+    work: impl std::future::Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    tokio::spawn(work).await.context("heartbeat task failed")?
+}
+
 impl Scheduler {
     pub fn new(store: Store, provider: Provider, hooks: Hooks) -> Result<Self> {
         let root = store.heartbeat_root();
@@ -250,7 +259,11 @@ impl Scheduler {
         })
     }
 
-    pub async fn tick(&self) -> Result<()> {
+    pub async fn tick(self) -> Result<()> {
+        drive_tick(async move { self.run_tick().await }).await
+    }
+
+    async fn run_tick(&self) -> Result<()> {
         let claim_until = Utc::now().timestamp() + JOB_SECONDS;
         let deadline = Instant::now() + TICK_BUDGET;
         // Cold Edge instances may be suspended as soon as the request ends.
@@ -470,6 +483,37 @@ mod tests {
         let outcome =
             before_deadline(Instant::now(), async { panic!("started after cutoff") }).await;
         assert!(outcome.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnected_request_does_not_cancel_tick() -> Result<()> {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let (published, outcome) = tokio::sync::oneshot::channel();
+        {
+            let request = drive_tick(async move {
+                let _ = started.send(());
+                paused.await?;
+                let _ = published.send(());
+                Ok(())
+            });
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => panic!("tick finished before release: {result:?}"),
+                result = ready => result?,
+            }
+        } // Drop the request while the tick is suspended.
+        assert!(resume.send(()).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), outcome).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connected_request_receives_tick_result() -> Result<()> {
+        drive_tick(async { Ok(()) }).await?;
+        let error = drive_tick(async { anyhow::bail!("tick failure") }).await.unwrap_err();
+        assert_eq!(error.to_string(), "tick failure");
+        Ok(())
     }
 
     #[test]
