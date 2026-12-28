@@ -111,6 +111,7 @@ impl McpEventStreamOpener {
                     event_name,
                     arguments,
                     request_meta,
+                    /*attach*/ None,
                 ).await
             } => result,
         }

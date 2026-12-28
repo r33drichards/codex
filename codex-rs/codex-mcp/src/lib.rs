@@ -21,6 +21,7 @@ pub use ema_auth::ema_auth_scope;
 pub use event_stream::McpEventStreamOpener;
 pub use parent_socket::ParentMcpBindings;
 pub use resource_client::CodexAppsResourceListParams;
+pub use resource_client::EventStreamAttach;
 pub use resource_client::McpEventCatalogSnapshot;
 pub use resource_client::McpEventDefinition;
 pub use resource_client::McpEventNotification;

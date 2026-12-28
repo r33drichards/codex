@@ -81,6 +81,22 @@ pub struct McpEventNotification {
     pub params: Option<Value>,
 }
 
+/// Client-side attach state for one logical event consumer.
+///
+/// `consumer` and `epoch` are presented inside the subscription arguments
+/// of an inbox stream so the server can tell a reconnect of the same
+/// consumer from a second consumer: the reconnect supersedes the previous
+/// connection instead of failing behind its stale registration. `cursor`
+/// is presented as the stream request cursor and carries the newest event
+/// position the client actually received, per channel, so the server can
+/// replay anything it handed to a connection the client never saw.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventStreamAttach {
+    pub cursor: Option<String>,
+    pub consumer: Option<String>,
+    pub epoch: Option<u64>,
+}
+
 /// Owns an MCP event subscription and cancels its request when dropped.
 pub struct McpEventStream {
     request: Option<CancellableEventStreamRequest>,
@@ -98,8 +114,25 @@ impl McpEventStream {
         event_name: &str,
         arguments: &Value,
         request_meta: Option<&Map<String, Value>>,
+        attach: Option<&EventStreamAttach>,
     ) -> Result<Self> {
+        let mut arguments = arguments.clone();
+        if let Some(attach) = attach
+            && let Some(consumer) = &attach.consumer
+            && let Some(fields) = arguments.as_object_mut()
+            && fields.contains_key("inbox")
+        {
+            // Consumer identity only exists for named-inbox streams; the
+            // fixed-filter form has no registration to supersede.
+            fields.insert("consumer".to_string(), json!(consumer));
+            if let Some(epoch) = attach.epoch {
+                fields.insert("epoch".to_string(), json!(epoch));
+            }
+        }
         let mut params = json!({ "name": event_name, "arguments": arguments });
+        if let Some(cursor) = attach.and_then(|attach| attach.cursor.as_ref()) {
+            params["cursor"] = json!(cursor);
+        }
         if let Some(request_meta) = request_meta {
             params["_meta"] = Value::Object(request_meta.clone());
         }
@@ -434,6 +467,7 @@ impl McpResourceClient {
             arguments,
             request_meta,
             /*expected*/ None,
+            /*attach*/ None,
         )
         .await
     }
@@ -442,6 +476,7 @@ impl McpResourceClient {
     pub async fn open_automatic_event_stream(
         &self,
         watch: &AutomaticMcpSubscription,
+        attach: Option<&EventStreamAttach>,
     ) -> Result<McpEventStream> {
         self.open_subscription(
             &watch.server,
@@ -449,6 +484,7 @@ impl McpResourceClient {
             &json!(watch.subscription.arguments),
             /*request_meta*/ None,
             Some(watch),
+            attach,
         )
         .await
     }
@@ -460,6 +496,7 @@ impl McpResourceClient {
         arguments: &Value,
         request_meta: Option<&Map<String, Value>>,
         expected: Option<&AutomaticMcpSubscription>,
+        attach: Option<&EventStreamAttach>,
     ) -> Result<McpEventStream> {
         let binding = self
             .runtime
@@ -476,6 +513,7 @@ impl McpResourceClient {
             event_name,
             arguments,
             request_meta,
+            attach,
         )
         .await
     }
