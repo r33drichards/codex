@@ -1882,7 +1882,8 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
+    // Not test-only: `core::mcp_subscriptions` reads the session's
+    // home in production to persist subscription cursors.
     pub(crate) async fn codex_home(&self) -> AbsolutePathBuf {
         let state = self.state.lock().await;
         state.session_configuration.codex_home().clone()
