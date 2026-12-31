@@ -15,6 +15,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cli::CliConfigOverrides;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::io::Write;
@@ -46,7 +47,10 @@ use crate::transport::start_remote_control;
 use crate::transport::start_stdio_connection;
 use crate::transport::start_websocket_acceptor;
 use codex_analytics::AppServerRpcTransport;
+use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::InitializeCapabilities;
+use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::MESSAGE_BOARD_CLIENT_NAME;
 use codex_app_server_protocol::ServerNotification;
@@ -54,6 +58,7 @@ use codex_app_server_protocol::TextPosition as AppTextPosition;
 use codex_app_server_protocol::TextRange as AppTextRange;
 use codex_app_server_transport::WebSocketCompression;
 use codex_app_server_transport::daemon_recovery_file_path;
+use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLoadError;
 use codex_config::TextRange as CoreTextRange;
@@ -147,6 +152,7 @@ mod request_processors;
 mod request_serialization;
 mod server_request_error;
 mod skills_watcher;
+mod standalone_host;
 mod startup_error;
 mod startup_warnings;
 mod thread_image_references;
@@ -470,6 +476,109 @@ pub async fn run_main(
     )
     .await
     .map(|_| ())
+}
+
+/// SPIKE: run the app-server as a standalone host — its own client,
+/// hosting one persistent thread with no external process attached.
+/// See `app-server/STANDALONE_HOST_SCOPE.md` for the assessment this
+/// spike belongs to, and [`crate::standalone_host`] for the host
+/// loop itself. The assembly mirrors `run_main_with_transport_options`
+/// up to the `MessageProcessor` inputs, then hands them to the
+/// in-process client instead of a transport; where the two diverge
+/// (managed-config fallbacks, OTEL setup, log DB), the spike takes
+/// the simpler path and the scope doc says so.
+pub async fn run_standalone_host(
+    arg0_paths: Arg0DispatchPaths,
+    cli_config_overrides: CliConfigOverrides,
+    loader_overrides: LoaderOverrides,
+    strict_config: bool,
+    session_source: SessionSource,
+) -> IoResult<()> {
+    let cli_kv_overrides = cli_config_overrides.parse_overrides().map_err(|e| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("error parsing -c overrides: {e}"),
+        )
+    })?;
+    let codex_home = find_codex_home()?.as_path().to_path_buf();
+    let startup_cwd = std::env::current_dir().ok();
+    let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
+        arg0_paths.codex_self_exe.clone(),
+        arg0_paths.codex_linux_sandbox_exe.clone(),
+    )?;
+    let config_manager = ConfigManager::new(
+        codex_home.clone(),
+        cli_kv_overrides.clone(),
+        loader_overrides.clone(),
+        strict_config,
+        Default::default(),
+        arg0_paths.clone(),
+        Arc::new(NoopThreadConfigLoader),
+    )
+    .with_mcp_launch_settings(PluginMcpLaunchArgs::default().into_settings()?);
+    let startup = config_manager
+        .load_managed_startup_config(startup_cwd, /*previous*/ None)
+        .await?;
+    let mut config = startup.config.map_err(|err| {
+        IoError::new(
+            ErrorKind::InvalidData,
+            format!("error loading config for standalone host: {err}"),
+        )
+    })?;
+    let embedded_network_policy =
+        crate::in_process::EmbeddedNetworkPolicy::load(&loader_overrides).await;
+    embedded_network_policy.activate(&mut config);
+    let environment_http_client_factory = config
+        .http_client_factory()
+        .with_network_policy(config.application_network_policy.clone());
+    let environment_manager = EnvironmentManager::from_codex_home(
+        codex_home.clone(),
+        Some(local_runtime_paths),
+        environment_http_client_factory,
+    )
+    .await
+    .map(Arc::new)
+    .map_err(IoError::other)?;
+    let state_db = init_sqlite_state_db_with_fresh_start_on_corruption(&config)
+        .await
+        .map_err(IoError::other)?
+        .state_db;
+    let args = in_process::InProcessStartArgs {
+        arg0_paths,
+        config: Arc::new(config),
+        cli_overrides: cli_kv_overrides,
+        loader_overrides,
+        strict_config,
+        cloud_config_bundle: CloudConfigBundleLoader::default(),
+        embedded_network_policy,
+        thread_config_loader: Arc::new(NoopThreadConfigLoader),
+        feedback: CodexFeedback::new(),
+        log_db: None,
+        state_db: Some(state_db),
+        environment_manager,
+        config_warnings: Vec::new(),
+        session_source,
+        enable_codex_api_key_env: false,
+        initialize: InitializeParams {
+            client_info: ClientInfo {
+                // The backend adopts the first client's name as the
+                // originator; anything else is served a different
+                // model catalog. The standalone host is the stock
+                // CLI's deployment shape, so it uses its name — the
+                // same reason the external driver does.
+                name: "codex_cli_rs".to_string(),
+                title: Some("Standalone Host".to_string()),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            capabilities: Some(InitializeCapabilities {
+                experimental_api: true,
+                ..Default::default()
+            }),
+        },
+        channel_capacity: in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
+    };
+    let client = in_process::start(args).await?;
+    standalone_host::run(client, codex_home).await
 }
 
 /// Reports whether shutdown finished or the managed daemon must exit without waiting for I/O.

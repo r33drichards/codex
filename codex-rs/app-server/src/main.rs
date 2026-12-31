@@ -82,6 +82,12 @@ struct AppServerArgs {
     #[arg(long, hide = true)]
     managed_daemon: bool,
 
+    /// SPIKE: run as a standalone host — the app-server hosts one
+    /// persistent thread in-process, with no external client, instead
+    /// of serving a transport. See app-server/STANDALONE_HOST_SCOPE.md.
+    #[arg(long = "standalone-host", default_value_t = false)]
+    standalone_host: bool,
+
     #[command(flatten)]
     plugin_mcp_launch: PluginMcpLaunchArgs,
 }
@@ -102,6 +108,7 @@ fn main() -> anyhow::Result<()> {
             disable_plugin_startup_tasks_for_tests,
             remote_control,
             managed_daemon,
+            standalone_host,
             plugin_mcp_launch,
         } = AppServerArgs::parse();
         let log_dir_requested = server_startup.log_dir_requested();
@@ -135,6 +142,18 @@ fn main() -> anyhow::Result<()> {
                 (false, true) => codex_app_server::RemoteControlStartupMode::DisabledEphemeral,
                 (false, false) => codex_app_server::RemoteControlStartupMode::ResolvePersisted,
             };
+
+        if standalone_host {
+            return codex_app_server::run_standalone_host(
+                arg0_paths,
+                config_overrides,
+                loader_overrides,
+                strict_config,
+                session_source,
+            )
+            .await
+            .map_err(anyhow::Error::from);
+        }
 
         let exit = run_main_with_transport_options(
             arg0_paths,
